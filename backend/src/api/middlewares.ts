@@ -39,6 +39,7 @@ import { refuseServerOwnedCustomerMetadata } from "./middlewares/server-owned-cu
 import { refuseUnfinishedCartCompletion } from "./middlewares/cart-completion-finished";
 import { refuseGuardedCartCompletion } from "./middlewares/cart-completion-guards";
 import { cartPaymentMiddlewareRoutes } from "./middlewares/cart-payment-refresh";
+import { paymentWebhookMiddlewareRoutes } from "./middlewares/payment-webhook-filter";
 import { refuseCoreStoreReturnCreate } from "./middlewares/refuse-core-store-return";
 import { refuseTakenEmailRegistration } from "./middlewares/refuse-taken-email-registration";
 import {
@@ -1281,6 +1282,15 @@ export default defineMiddlewares({
     ...mutualAidMiddlewareRoutes,
     ...storePublicFieldsMiddlewares,
     ...deliveryMiddlewareRoutes,
+    // Medusa's payment webhook, POST /hooks/payment/:provider: the Stripe
+    // events its handler would act on (payment_intent created, processing,
+    // amount_capturable_updated, succeeded) are answered 200 and dropped
+    // before it runs, because its processPaymentWorkflow completes a cart
+    // Mercur already completed again and refunds it on the failure
+    // (src/api/middlewares/payment-webhook-filter.ts). Every other event, the
+    // failure, refund and dispute ones FBM's subscribers read included,
+    // reaches Medusa's route with its raw body untouched.
+    ...paymentWebhookMiddlewareRoutes,
     // The main checkout, POST /store/carts/:id/complete (Mercur's route), has
     // three middlewares of FBM's, and they run in the order this file declares
     // them (one matcher and method: the route sorter keeps declaration order).
