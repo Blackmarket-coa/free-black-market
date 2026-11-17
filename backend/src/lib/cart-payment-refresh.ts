@@ -4,6 +4,7 @@ import {
   deletePaymentSessionsWorkflow,
   refreshCartItemsWorkflow,
   refreshPaymentCollectionForCartWorkflow,
+  updateTaxLinesWorkflow,
 } from "@medusajs/medusa/core-flows"
 import { type CartPaymentAmounts, paymentsLeftWithoutSession, sessionsNotForCartTotal } from "./cart-payment-amount"
 
@@ -187,6 +188,50 @@ export async function refreshCartPaymentCollection(scope: MedusaContainer, cartI
     await refreshPaymentCollectionForCartWorkflow(scope).run({ input: { cart_id: cartId } })
     await deleteSessionsNotForCartTotal(scope, cartId)
   })
+}
+
+/**
+ * Recompute the cart's tax lines, items and shipping methods alike, with
+ * Medusa's cart tax-lines workflow (`updateTaxLinesWorkflow`), for a write
+ * that put shipping methods on the cart without theirs: Mercur's `POST
+ * /store/carts/:id/shipping-methods` (`api/middlewares/cart-payment-refresh.ts`),
+ * run before the payment refresh so that the collection takes the taxed
+ * total.
+ *
+ * Why. Mercur's `addSellerShippingMethodToCartWorkflow` runs Medusa's
+ * `addShippingMethodToCartWorkflow`, which removes every method on the cart,
+ * adds the one picked, and taxes only that one (`refreshCartItemsWorkflow`
+ * upserts tax lines for the created method). Mercur then adds the other
+ * sellers' methods back with the bare `addShippingMethodToCartStep` and
+ * nothing after it, so they come back with no tax lines. Measured on Postgres
+ * through the storefront's own calls, two sellers, a 10% US tax, seller A's
+ * shipping 5.00 picked first and seller B's 7.00 second: tax 2.70 (items
+ * 2.00 and B's shipping 0.70), A's shipping untaxed, and the card charged the
+ * 34.70 shown. Only the method picked last is ever taxed.
+ *
+ * Only in a region with `automatic_taxes` on, which is where Medusa's add
+ * computes a method's tax lines at all. Elsewhere the add computes none, and
+ * this workflow without `force_tax_calculation` would set every item's and
+ * method's tax lines to the nothing it computes, deleting lines a client
+ * computed on demand through `POST /store/carts/:id/taxes`; there the cart is
+ * left as the route left it. Where it runs it gives each line what Medusa
+ * computes for it now: the methods Mercur put back get theirs, and the item
+ * lines and the method just picked get the lines they already had.
+ *
+ * Throws when the read or the workflow fails.
+ */
+export async function recomputeCartTaxLines(scope: MedusaContainer, cartId: string): Promise<void> {
+  const query = scope.resolve(ContainerRegistrationKeys.QUERY) as unknown as QueryLike
+  const { data } = await query.graph({
+    entity: "cart",
+    fields: ["id", "completed_at", "region.automatic_taxes", "shipping_methods.id"],
+    filters: { id: cartId },
+  })
+  const cart = data[0] as
+    | { completed_at?: unknown; region?: { automatic_taxes?: unknown } | null; shipping_methods?: unknown[] | null }
+    | undefined
+  if (!cart || cart.completed_at || cart.region?.automatic_taxes !== true || !cart.shipping_methods?.length) return
+  await updateTaxLinesWorkflow(scope).run({ input: { cart_id: cartId } })
 }
 
 /**

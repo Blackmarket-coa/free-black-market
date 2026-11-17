@@ -9,7 +9,7 @@ import {
   judgeCartPaymentAmount,
   paymentsLeftWithoutSession,
 } from "../../lib/cart-payment-amount"
-import { refreshCartPaymentCollection, retireOrphanedPayments } from "../../lib/cart-payment-refresh"
+import { recomputeCartTaxLines, refreshCartPaymentCollection, retireOrphanedPayments } from "../../lib/cart-payment-refresh"
 
 const log = createLogger("api/middlewares/cart-payment-refresh")
 
@@ -28,6 +28,12 @@ const log = createLogger("api/middlewares/cart-payment-refresh")
  * is one step). So these sit in front of the routes, as
  * `refuseUnfinishedCartCompletion` does, and act once the handler has
  * answered.
+ *
+ * Mercur's add leaves the cart's tax behind too: the other sellers' methods
+ * it puts back carry no tax lines, so only the method picked last was ever
+ * taxed. On that route the cart's tax lines are recomputed first
+ * (`recomputeCartTaxLines`), so that the payment refresh after it takes the
+ * taxed total.
  */
 
 const statusOf = (res: MedusaResponse): number => (res as unknown as { statusCode?: number }).statusCode ?? 200
@@ -96,11 +102,14 @@ const cartsOfNamedShippingMethods: CartsOf = async (req) => {
  * middleware refreshes its payment collection, so the collection (its amount,
  * and sessions the refresh has just deleted) would otherwise go out as it was
  * a moment ago. A cart with no collection has nothing the refresh could have
- * changed and is sent as the handler read it.
+ * changed and is sent as the handler read it, unless `taxesRecomputed`: then
+ * its totals may have changed with its tax lines, collection or not, and it
+ * is read again either way.
  */
-async function withCartReadAgain(req: MedusaRequest, cartId: string, body: unknown): Promise<unknown> {
+async function withCartReadAgain(req: MedusaRequest, cartId: string, body: unknown, taxesRecomputed: boolean): Promise<unknown> {
   const answered = (body as { cart?: { id?: string; payment_collection?: unknown } } | null)?.cart
-  if (!answered || typeof answered !== "object" || answered.id !== cartId || !answered.payment_collection) return body
+  if (!answered || typeof answered !== "object" || answered.id !== cartId) return body
+  if (!answered.payment_collection && !taxesRecomputed) return body
   const fields = (req as { queryConfig?: { fields?: string[] } }).queryConfig?.fields
   try {
     if (!fields?.length) throw new Error("the request carries no field list")
@@ -108,8 +117,10 @@ async function withCartReadAgain(req: MedusaRequest, cartId: string, body: unkno
     if (!data[0]) throw new Error("the cart was not found")
     return { ...(body as object), cart: data[0] }
   } catch (error) {
-    // The refresh went through; only the second read failed. Nothing stale
-    // is sent: the collection is left out, and a client reads it with the cart.
+    // The refresh went through; only the second read failed. The collection
+    // is left out rather than sent stale, and a client reads it with the cart
+    // (the storefront reads the cart again after every delivery pick). The
+    // totals, when the tax lines were recomputed, are the handler's.
     log.error(
       `[cart-payment] cart ${cartId}: refreshed, but the cart could not be read again for the response, so its payment collection is left out: ${(error as Error)?.message ?? error}`
     )
@@ -150,8 +161,20 @@ async function withCartReadAgain(req: MedusaRequest, cartId: string, body: unkno
  * then answer an error, the cart in the path is refreshed without the
  * comparison: an unneeded refresh changes nothing, a missed one leaves a
  * stale session.
+ *
+ * With `taxes` (Mercur's add, whose re-added methods carry no tax lines),
+ * each cart's tax lines are recomputed before its payment refresh
+ * (`recomputeCartTaxLines`), on both paths, so that the collection takes the
+ * taxed total; and a success is answered with the cart read again whether or
+ * not it has a collection, since its totals changed with its tax. A
+ * recompute that fails is logged with the cart and the payment refresh still
+ * runs, so the card is charged the total the buyer is shown, as before this
+ * repair existed; it does not fail the request, because nothing the buyer
+ * could do next would reach it again (Mercur refuses the same delivery
+ * option twice, "doubled", before it writes), and the route's own write
+ * stands either way.
  */
-export function refreshCartPaymentAfter(cartsOf: CartsOf) {
+export function refreshCartPaymentAfter(cartsOf: CartsOf, followUp: { taxes?: boolean } = {}) {
   return async function refreshCartPaymentAfterWrite(
     req: MedusaRequest,
     res: MedusaResponse,
@@ -172,6 +195,16 @@ export function refreshCartPaymentAfter(cartsOf: CartsOf) {
     const refresh = async (cartIds: string[]): Promise<string[]> => {
       const failed: string[] = []
       for (const cartId of cartIds) {
+        if (followUp.taxes) {
+          try {
+            await recomputeCartTaxLines(req.scope, cartId)
+          } catch (error) {
+            log.error(
+              `[cart-payment] cart ${cartId}: its tax lines could not be recomputed after ${req.method} ${req.path}, so a seller's shipping may be left untaxed in its total (the payment is still brought to that total): ${(error as Error)?.message ?? error}`,
+              { cart_id: cartId }
+            )
+          }
+        }
         try {
           await refreshCartPaymentCollection(req.scope, cartId)
         } catch (error) {
@@ -215,7 +248,7 @@ export function refreshCartPaymentAfter(cartsOf: CartsOf) {
           res.status(refusal.status)
           return refusal.body
         }
-        return carts.includes(pathCart) ? withCartReadAgain(req, pathCart, body) : body
+        return carts.includes(pathCart) ? withCartReadAgain(req, pathCart, body, !!followUp.taxes) : body
       }
       void settle()
         .catch((error: unknown) => {
@@ -433,7 +466,11 @@ export function settleCartPaymentAfterRefusedCompletion(cartOf: CartOf) {
  *
  * Which writers are here, and which are not:
  *  - Mercur's `POST` and `DELETE /store/carts/:id/shipping-methods` leave the
- *    collection behind on every multi-seller cart (measured, SD-115).
+ *    collection behind on every multi-seller cart (measured, SD-115). The
+ *    `POST` also leaves every other seller's shipping untaxed (it puts their
+ *    methods back without tax lines), so there the cart's tax lines are
+ *    recomputed before the refresh; the `DELETE` only removes, and the
+ *    methods it leaves keep theirs.
  *  - Mercur's `DELETE /store/carts/:id/line-items/:line_id` removes the
  *    seller's shipping method and runs Medusa's `deleteLineItemsWorkflow`
  *    side by side (`parallelize`), and the refresh inside that workflow reads
@@ -493,7 +530,7 @@ export const cartPaymentMiddlewareRoutes: MiddlewareRoute[] = [
   {
     matcher: "/store/carts/:id/shipping-methods",
     method: "POST",
-    middlewares: [refreshCartPaymentAfter(cartInPath)],
+    middlewares: [refreshCartPaymentAfter(cartInPath, { taxes: true })],
   },
   {
     matcher: "/store/carts/:id/shipping-methods",
