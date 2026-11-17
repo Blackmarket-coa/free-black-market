@@ -1,5 +1,5 @@
 import type { MedusaNextFunction, MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
-import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
+import { ContainerRegistrationKeys, MathBN, MedusaError } from "@medusajs/framework/utils"
 import {
   CART_COMPLETION_INCOMPLETE,
   type CartCompletionEvidence,
@@ -77,8 +77,14 @@ const log = createLogger("api/middlewares/cart-completion-guards")
  *   core-flows' `update-carts.js`).
  * - A cart that does not exist: Mercur's route answers for it, as before.
  *
- * Fails closed. When the cart, its order sets, a completed cart's order link
- * or that order cannot be read, or a guard fails without refusing (anything
+ * A cart that has neither an order set nor `completed_at`, and owes nothing
+ * (its total zero or less), is refused before the guards run: 409
+ * `cart_nothing_to_pay`, because Mercur's workflow fails on every such cart
+ * after its order-set step is handed no payment collection
+ * (`CART_NOTHING_TO_PAY` says how). A free checkout is not supported yet.
+ *
+ * Fails closed. When the cart, its order sets, its total, a completed cart's
+ * order link or that order cannot be read, or a guard fails without refusing (anything
  * but its `not_allowed` or `invalid_data` refusal), the completion does not
  * run and the buyer is answered 409 `cart_completion_check_failed`: the
  * order was not placed, try again shortly. Never "already placed" on
@@ -153,6 +159,27 @@ export async function refuseGuardedCartCompletion(
     return
   }
 
+  // A cart that owes nothing cannot be completed by Mercur at all (see
+  // `CART_NOTHING_TO_PAY`), so it is answered here, before anything runs.
+  let owes: Owes
+  try {
+    owes = await whatTheCartOwes(query, cartId)
+  } catch (error) {
+    return answerCheckFailed(res, cartId, "its total could not be read", error)
+  }
+  if (owes === "unknown") {
+    return answerCheckFailed(res, cartId, "its total could not be read", new Error("the cart's total is not a number"))
+  }
+  if (owes === "nothing") {
+    const refusal = cartNothingToPayResponse()
+    log.warn(
+      `[cart-completion] cart ${cartId}: POST /store/carts/:id/complete on a cart whose total is zero or less; answered ${refusal.status} ${refusal.body.code}, Mercur not called`,
+      { cart_id: cartId }
+    )
+    res.status(refusal.status).json(refusal.body)
+    return
+  }
+
   try {
     await runMainCheckoutGuards({ input: { id: cartId }, cart: { id: cartId, completed_at: null } }, { container: req.scope })
   } catch (error) {
@@ -160,6 +187,73 @@ export async function refuseGuardedCartCompletion(
     return answerCheckFailed(res, cartId, "a guard failed without refusing", error)
   }
   next()
+}
+
+/**
+ * The `code` of a main-checkout completion refused because the cart owes
+ * nothing (its total is zero or less). Stable: clients and tests key on it.
+ *
+ * Why it is refused. Mercur's `split-and-complete-cart` cannot complete such
+ * a cart. Medusa's `validateCartPaymentsStep`, which it runs, skips payment
+ * for a total of zero or less and hands back no session; Mercur then
+ * authorizes `paymentSessions[0].id`, which is undefined, so
+ * `authorizePaymentSessionStep` returns no payment, and `createOrderSetStep`
+ * is given `payment_collection_id: undefined` and fails: 500 "Value for
+ * OrderSet.payment_collection_id is required", with no order. Measured on
+ * Postgres for a free cart with the manual provider's session, with a card
+ * session and with none. Nothing is authorized on the way (there is no
+ * session to authorize), so refusing here changes the answer, not what is
+ * left behind.
+ *
+ * The test is Mercur's own (`validateCartPaymentsStep`: the credit-line
+ * total at least zero and the total at most zero; Mercur's cart read asks for
+ * no credit-line total, which Medusa's arithmetic then counts as zero), so
+ * exactly the carts Mercur would fail on are refused. Supporting free orders
+ * is a follow-up.
+ */
+export const CART_NOTHING_TO_PAY = "cart_nothing_to_pay"
+
+/** 409: the cart's state, not the request, is what cannot go through; as this route's other refusals. */
+export const CART_NOTHING_TO_PAY_STATUS = 409
+
+/**
+ * What the buyer is told. True whenever it is sent: nothing past this
+ * middleware ran, and a cart that owes nothing has nothing to charge.
+ */
+export const CART_NOTHING_TO_PAY_MESSAGE =
+  "Your order was not placed: orders with nothing to pay can't be placed yet. You have not been charged."
+
+export function cartNothingToPayResponse(): {
+  status: typeof CART_NOTHING_TO_PAY_STATUS
+  body: { code: typeof CART_NOTHING_TO_PAY; type: typeof CART_NOTHING_TO_PAY; message: string }
+} {
+  return {
+    status: CART_NOTHING_TO_PAY_STATUS,
+    body: { code: CART_NOTHING_TO_PAY, type: CART_NOTHING_TO_PAY, message: CART_NOTHING_TO_PAY_MESSAGE },
+  }
+}
+
+type Owes = "something" | "nothing" | "unknown"
+
+/**
+ * Whether the cart owes anything, by the test Mercur's completion makes
+ * (`CART_NOTHING_TO_PAY`). A total that is missing or not a number is
+ * `unknown`, never "nothing": Medusa's arithmetic would count a missing total
+ * as zero, and the buyer must not be told an order owes nothing on a total
+ * that could not be read. A read that fails throws.
+ */
+async function whatTheCartOwes(query: QueryLike, cartId: string): Promise<Owes> {
+  const { data } = await query.graph({ entity: "cart", fields: ["id", "total"], filters: { id: cartId } })
+  const total = (data[0] as { total?: unknown } | undefined)?.total
+  if (total === null || total === undefined) return "unknown"
+  let amount: ReturnType<typeof MathBN.convert>
+  try {
+    amount = MathBN.convert(total as Parameters<typeof MathBN.convert>[0])
+  } catch {
+    return "unknown"
+  }
+  if (amount.isNaN()) return "unknown"
+  return amount.lte(0) ? "nothing" : "something"
 }
 
 /**

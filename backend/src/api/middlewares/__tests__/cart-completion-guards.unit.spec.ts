@@ -20,6 +20,7 @@ import { runMainCheckoutGuards } from "../../../workflows/hooks/complete-cart-gu
 import {
   CART_ALREADY_COMPLETED_AT_CHECKOUT_MESSAGE,
   CART_COMPLETION_CHECK_FAILED_MESSAGE,
+  CART_NOTHING_TO_PAY_MESSAGE,
   refuseGuardedCartCompletion,
 } from "../cart-completion-guards"
 
@@ -36,9 +37,11 @@ import {
  * `cart_already_completed` only when `judgeCartCompletion` passes the order it
  * is linked to, else 409 `cart_completion_incomplete`), and that a check it
  * cannot make is answered 409
- * `cart_completion_check_failed`, never passed on.
+ * `cart_completion_check_failed`, never passed on. A cart that owes nothing
+ * is refused 409 `cart_nothing_to_pay` before the guards: Mercur's workflow
+ * cannot complete one.
  * `integration-tests/http/main-checkout-guards.spec.ts` runs the real guards
- * through Mercur's real route.
+ * through Mercur's real route, and `storefront-checkout.spec.ts` a free cart.
  */
 
 const guards = jest.mocked(runMainCheckoutGuards)
@@ -54,10 +57,13 @@ type Order = { id: string; total?: number | string | null; payment_collections?:
  */
 function request(opts: {
   cart?: Cart | null
+  /** What the cart's total reads as; 10 unless given (a key given as undefined reads as no total). */
+  total?: unknown
   orderSets?: Array<{ id: string; cart_id: string }>
   orderCarts?: Array<{ cart_id: string; order_id: string }>
   orders?: Order[]
   cartThrows?: boolean
+  totalThrows?: boolean
   orderSetThrows?: boolean
   orderCartThrows?: boolean
   orderThrows?: boolean
@@ -68,7 +74,12 @@ function request(opts: {
     reads.push(q)
     if (q.entity === "cart") {
       if (opts.cartThrows) throw new Error("cart read failed: connection terminated")
-      return { data: opts.cart && q.filters.id === opts.cart.id ? [opts.cart] : [] }
+      const found = opts.cart && q.filters.id === opts.cart.id ? opts.cart : null
+      if (q.fields.includes("total")) {
+        if (opts.totalThrows) throw new Error("cart total read failed: connection terminated")
+        return { data: found ? [{ id: found.id, total: "total" in opts ? opts.total : 10 }] : [] }
+      }
+      return { data: found ? [found] : [] }
     }
     if (q.entity === "order_set") {
       if (opts.orderSetThrows) throw new Error("order set read failed: connection terminated")
@@ -108,6 +119,7 @@ function request(opts: {
 }
 
 const CART_READ: Graph = { entity: "cart", fields: ["id", "completed_at"], filters: { id: "cart_1" } }
+const CART_TOTAL_READ: Graph = { entity: "cart", fields: ["id", "total"], filters: { id: "cart_1" } }
 const ORDER_SET_READ: Graph = { entity: "order_set", fields: ["id"], filters: { cart_id: "cart_1" } }
 const ORDER_CART_READ: Graph = { entity: "order_cart", fields: ["cart_id", "order_id"], filters: { cart_id: "cart_1" } }
 const ORDER_READ: Graph = {
@@ -135,6 +147,11 @@ const checkFailed = {
   type: "cart_completion_check_failed",
   message: CART_COMPLETION_CHECK_FAILED_MESSAGE,
 }
+const nothingToPay = {
+  code: "cart_nothing_to_pay",
+  type: "cart_nothing_to_pay",
+  message: CART_NOTHING_TO_PAY_MESSAGE,
+}
 
 beforeEach(() => {
   guards.mockReset()
@@ -155,7 +172,7 @@ describe("refuseGuardedCartCompletion", () => {
     expect(t.next).toHaveBeenCalledTimes(1)
     expect(t.next).toHaveBeenCalledWith()
     expect(t.res.status).not.toHaveBeenCalled()
-    expect(t.reads).toEqual([CART_READ, ORDER_SET_READ])
+    expect(t.reads).toEqual([CART_READ, ORDER_SET_READ, CART_TOTAL_READ])
     // Only the query, under its real key.
     expect(t.resolve.mock.calls.map((c) => c[0])).toEqual([ContainerRegistrationKeys.QUERY])
   })
@@ -291,6 +308,84 @@ describe("refuseGuardedCartCompletion", () => {
     })
   })
 
+  describe("a cart that owes nothing (Mercur cannot complete it): 409 cart_nothing_to_pay before the guards, never passed to Mercur", () => {
+    it.each([
+      ["a total of 0", 0],
+      ["a negative total", -5],
+      ["a total read as the string \"0\"", "0"],
+      ["a total read as Medusa's raw big number", { value: "0", precision: 20 }],
+    ])("%s: refused, no guard, no route", async (_label, total) => {
+      const t = request({ cart: { id: "cart_1", completed_at: null }, total })
+      await expect(t.run()).resolves.toBeUndefined()
+      expect(t.res.status).toHaveBeenCalledWith(409)
+      expect(t.res.body).toEqual(nothingToPay)
+      expect(guards).not.toHaveBeenCalled()
+      expect(t.next).not.toHaveBeenCalled()
+      expect(t.reads).toEqual([CART_READ, ORDER_SET_READ, CART_TOTAL_READ])
+      expect(logWarn).toHaveBeenCalledWith(expect.stringContaining("total is zero or less"), { cart_id: "cart_1" })
+    })
+
+    it.each([
+      ["one cent", 0.01],
+      ["a string total", "10.00"],
+      ["a raw big number", { value: "34.7", precision: 20 }],
+    ])("a cart that owes something (%s) goes on to the guards and the route", async (_label, total) => {
+      const t = request({ cart: { id: "cart_1", completed_at: null }, total })
+      await t.run()
+      expect(t.res.status).not.toHaveBeenCalled()
+      expect(guards).toHaveBeenCalledTimes(1)
+      expect(t.next).toHaveBeenCalledWith()
+    })
+
+    it("the total is read before the guards run: a free cart that a guard would refuse gets the free-cart answer", async () => {
+      guards.mockRejectedValue(new MedusaError(MedusaError.Types.NOT_ALLOWED, 'The order cycle "Week 1" is closed and is no longer taking orders.'))
+      const t = request({ cart: { id: "cart_1", completed_at: null }, total: 0 })
+      await t.run()
+      expect(t.res.body).toEqual(nothingToPay)
+      expect(guards).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ["no total", undefined],
+      ["a null total", null],
+      ["a total that is not a number", "abc"],
+    ])("%s is never read as owing nothing: 409 cart_completion_check_failed", async (_label, total) => {
+      const t = request({ cart: { id: "cart_1", completed_at: null }, total })
+      await t.run()
+      expect(t.res.status).toHaveBeenCalledWith(409)
+      expect(t.res.body).toEqual(checkFailed)
+      expect(guards).not.toHaveBeenCalled()
+      expect(t.next).not.toHaveBeenCalled()
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining("its total could not be read"), { cart_id: "cart_1" })
+    })
+
+    it("a total it cannot read: 409 cart_completion_check_failed, logged with the cart", async () => {
+      const t = request({ cart: { id: "cart_1", completed_at: null }, totalThrows: true })
+      await t.run()
+      expect(t.res.status).toHaveBeenCalledWith(409)
+      expect(t.res.body).toEqual(checkFailed)
+      expect(guards).not.toHaveBeenCalled()
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining("its total could not be read"), { cart_id: "cart_1" })
+    })
+
+    it("a free cart with an order set, or completed by Medusa, keeps its own answer: the total is not read", async () => {
+      const withSet = request({ cart: { id: "cart_1", completed_at: null }, total: 0, orderSets: [{ id: "ordset_1", cart_id: "cart_1" }] })
+      await withSet.run()
+      expect(withSet.next).toHaveBeenCalledWith()
+      expect(withSet.reads).toEqual([CART_READ, ORDER_SET_READ])
+
+      const completed = request({
+        cart: { id: "cart_1", completed_at: "2026-11-17T12:00:00.000Z" },
+        total: 0,
+        orderCarts: [{ cart_id: "cart_1", order_id: "order_1" }],
+        orders: [unpaid("order_1", 0)],
+      })
+      await completed.run()
+      expect(completed.res.body).toEqual(alreadyCompleted("order_1"))
+      expect(completed.reads).not.toContainEqual(CART_TOTAL_READ)
+    })
+  })
+
   it("a cart that does not exist is left to Mercur's route, which answers for it; nothing else is read", async () => {
     const t = request({ cart: null })
     await t.run()
@@ -331,9 +426,11 @@ describe("refuseGuardedCartCompletion", () => {
   })
 
   it("its answers carry no ids but the order's: no cart id, no API path", () => {
-    for (const message of [CART_ALREADY_COMPLETED_AT_CHECKOUT_MESSAGE, CART_COMPLETION_CHECK_FAILED_MESSAGE]) {
+    for (const message of [CART_ALREADY_COMPLETED_AT_CHECKOUT_MESSAGE, CART_COMPLETION_CHECK_FAILED_MESSAGE, CART_NOTHING_TO_PAY_MESSAGE]) {
       expect(message).not.toMatch(/cart_|order_|\/store\//)
     }
+    expect(CART_NOTHING_TO_PAY_MESSAGE).toMatch(/not placed/)
+    expect(CART_NOTHING_TO_PAY_MESSAGE).toMatch(/nothing to pay/)
     expect(CART_COMPLETION_CHECK_FAILED_MESSAGE).toMatch(/not placed/)
     expect(CART_ALREADY_COMPLETED_AT_CHECKOUT_MESSAGE).toMatch(/already been placed/)
   })
