@@ -244,32 +244,15 @@ medusaIntegrationTestRunner({
      * The live path: `POST /store/carts/:id/complete`, Mercur's own route and
      * `split-and-complete-cart`, which creates one order per seller and emits
      * one `order.placed` per order. Fixtures as in
-     * cart-completion-refuses.spec.ts (SD-53), including its order_set
-     * display_id trigger (Mercur 1.5.0's model writes NULL into its own serial
-     * column on a database migrated from scratch) and Stripe replaced on the
-     * registered provider instance. `createNotifications` is stubbed, so no
-     * email is sent.
+     * cart-completion-refuses.spec.ts (SD-53): Stripe replaced on the
+     * registered provider instance, and Mercur's order set written through
+     * FBM's own `order_set.display_id` migration with no fixture of its own.
+     * `createNotifications` is stubbed, so no email is sent.
      */
     describe("a two-seller cart completed through Mercur's checkout", () => {
       let drainSubscribers: () => Promise<void> = async () => {}
       let n = 0
       const uid = () => `${Date.now().toString(36)}${(++n).toString(36)}`
-
-      beforeAll(async () => {
-        await container().resolve(ContainerRegistrationKeys.PG_CONNECTION).raw(`
-          CREATE OR REPLACE FUNCTION fbm_test_order_set_display_id() RETURNS trigger AS $$
-          BEGIN
-            IF NEW.display_id IS NULL THEN
-              NEW.display_id := nextval(pg_get_serial_sequence('order_set', 'display_id'));
-            END IF;
-            RETURN NEW;
-          END
-          $$ LANGUAGE plpgsql;
-          DROP TRIGGER IF EXISTS fbm_test_order_set_display_id ON order_set;
-          CREATE TRIGGER fbm_test_order_set_display_id BEFORE INSERT ON order_set
-            FOR EACH ROW EXECUTE FUNCTION fbm_test_order_set_display_id();
-        `)
-      })
 
       beforeEach(() => {
         drainSubscribers = trackSubscribers(container)

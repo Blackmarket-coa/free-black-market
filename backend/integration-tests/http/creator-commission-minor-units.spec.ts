@@ -36,8 +36,9 @@ const CARD = PHASE0_FEATURE_FLAGS.CARD_ORDER_LEDGER_V1
  * `POST /store/carts/:id/attribution`, then `POST /store/carts/:id/complete`
  * (Mercur's `split-and-complete-cart`, which emits `order.placed`), with the
  * booted app's own subscribers. Fixtures as in order-confirmation-email.spec.ts
- * (Mercur's order_set display_id trigger, Stripe replaced on the registered
- * provider instance). Settlement, the approve-held job and the refund
+ * (Stripe replaced on the registered provider instance; Mercur's order set is
+ * written through FBM's own `order_set.display_id` migration, with no fixture
+ * of its own). Settlement, the approve-held job and the refund
  * reversal are the real subscriber, job and ledger.
  *
  * Before the fix the subscriber passed Medusa's major-unit subtotal (25 for
@@ -59,22 +60,6 @@ medusaIntegrationTestRunner({
     const hawala = () => container().resolve(HAWALA_LEDGER_MODULE)
 
     let drainSubscribers: () => Promise<void> = async () => {}
-
-    beforeAll(async () => {
-      await container().resolve(ContainerRegistrationKeys.PG_CONNECTION).raw(`
-        CREATE OR REPLACE FUNCTION fbm_test_order_set_display_id() RETURNS trigger AS $$
-        BEGIN
-          IF NEW.display_id IS NULL THEN
-            NEW.display_id := nextval(pg_get_serial_sequence('order_set', 'display_id'));
-          END IF;
-          RETURN NEW;
-        END
-        $$ LANGUAGE plpgsql;
-        DROP TRIGGER IF EXISTS fbm_test_order_set_display_id ON order_set;
-        CREATE TRIGGER fbm_test_order_set_display_id BEFORE INSERT ON order_set
-          FOR EACH ROW EXECUTE FUNCTION fbm_test_order_set_display_id();
-      `)
-    })
 
     beforeEach(() => {
       delete process.env[CARD]
