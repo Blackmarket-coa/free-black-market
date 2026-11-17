@@ -40,6 +40,7 @@ import { refuseUnfinishedCartCompletion } from "./middlewares/cart-completion-fi
 import { refuseGuardedCartCompletion } from "./middlewares/cart-completion-guards";
 import { cartPaymentMiddlewareRoutes } from "./middlewares/cart-payment-refresh";
 import { paymentWebhookMiddlewareRoutes } from "./middlewares/payment-webhook-filter";
+import { exceptCommunityReads } from "./middlewares/community-write-gate";
 import { refuseCoreStoreReturnCreate } from "./middlewares/refuse-core-store-return";
 import { refuseTakenEmailRegistration } from "./middlewares/refuse-taken-email-registration";
 import {
@@ -661,16 +662,23 @@ const COMMUNITY_WRITE_PREFIXES = [
   "/store/volunteer-logs",
   "/store/vendor-hype/markets",
 ]
+// A read sent as POST under one of these prefixes is not a write and does not
+// need a login: `COMMUNITY_WRITE_GATE_EXEMPT_READS` names each by method and
+// whole path (today only the storefront's delivery eligibility check, `POST
+// /store/delivery-zones/check`, which guests call while choosing delivery).
+// Every other write under the prefixes is gated as before.
+const communityWriteGate = () =>
+  exceptCommunityReads(authenticate(COMMUNITY_WRITE_ACTORS, ["bearer", "session"]))
 const communityWriteAuthMatchers = COMMUNITY_WRITE_PREFIXES.flatMap((prefix) => [
   {
     matcher: prefix,
     method: COMMUNITY_WRITE_VERBS,
-    middlewares: [authenticate(COMMUNITY_WRITE_ACTORS, ["bearer", "session"])],
+    middlewares: [communityWriteGate()],
   },
   {
     matcher: `${prefix}/**`,
     method: COMMUNITY_WRITE_VERBS,
-    middlewares: [authenticate(COMMUNITY_WRITE_ACTORS, ["bearer", "session"])],
+    middlewares: [communityWriteGate()],
   },
 ])
 
