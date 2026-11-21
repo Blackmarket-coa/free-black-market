@@ -7,6 +7,7 @@ import { addToCartWorkflow, createRegionsWorkflow, createShippingOptionsWorkflow
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { cardOrderFixtures } from "./helpers/card-orders"
 import { trackSubscribers } from "./helpers/drain-subscribers"
+import { allowManualPaymentCheckout } from "./helpers/manual-payment"
 import { clearStalledWorkflows } from "./helpers/stalled-workflows"
 
 jest.setTimeout(300 * 1000)
@@ -45,6 +46,12 @@ jest.setTimeout(300 * 1000)
  * Mercur's order set is written through FBM's own `order_set.display_id`
  * migration (cart-completion-refuses.spec.ts says why it exists), with no
  * fixture of its own.
+ *
+ * The carts here are paid on Medusa's manual provider, `pp_system_default`,
+ * so that the path needs no card stub. FBM refuses a completion on that
+ * provider unless `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1`
+ * (`src/lib/manual-payment-provider.ts`), so this spec asks for it, in its
+ * own `beforeAll`; storefront-checkout.spec.ts pins the refusal.
  */
 
 const STOREFRONT_DATA = path.resolve(__dirname, "../../../storefront/src/lib/data")
@@ -111,6 +118,11 @@ medusaIntegrationTestRunner({
     const orderFields = ORDER_FIELDS as string
 
     let drainSubscribers: () => Promise<void> = async () => {}
+    let refuseManualPaymentAgain: () => void = () => {}
+    beforeAll(() => {
+      refuseManualPaymentAgain = allowManualPaymentCheckout()
+    })
+    afterAll(() => refuseManualPaymentAgain())
     beforeEach(() => {
       drainSubscribers = trackSubscribers(container)
     })

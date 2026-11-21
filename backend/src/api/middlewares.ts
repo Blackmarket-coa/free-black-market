@@ -1302,8 +1302,9 @@ export default defineMiddlewares({
     // The main checkout, POST /store/carts/:id/complete (Mercur's route), has
     // three middlewares of FBM's, and they run in the order this file declares
     // them (one matcher and method: the route sorter keeps declaration order).
-    // 1. FBM's cart-completion guards, the tier, Coalition Credits and
-    //    order-cycle ones, which Mercur's workflow never runs (SD-54,
+    // 1. FBM's cart-completion guards, the tier, Coalition Credits,
+    //    order-cycle and manual-payment-provider ones, which Mercur's workflow
+    //    never runs (SD-54,
     //    SD-72 (a); src/api/middlewares/cart-completion-guards.ts). It also
     //    answers 409 itself for a cart Medusa's own workflow completed (which
     //    Mercur's run would cancel the payment of) and for a cart it cannot

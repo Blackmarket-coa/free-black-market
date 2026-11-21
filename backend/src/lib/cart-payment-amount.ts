@@ -292,6 +292,26 @@ const PAID_WITH: ReadonlySet<string> = new Set<string>([
   PaymentSessionStatus.CAPTURED,
 ])
 
+/** Whether a completion would pay with a session of this status (`PAID_WITH`). */
+export const completionPaysWith = (status: unknown): boolean => PAID_WITH.has(String(status ?? ""))
+
+/**
+ * What a cart's total says the cart owes, by the test Medusa's
+ * `validateCartPaymentsStep` makes before it asks for a payment session: at a
+ * total of zero or less it skips payment, so no session is used whatever the
+ * cart holds. `unknown` when the total is missing or not a number, never
+ * `nothing`: Medusa's own arithmetic counts a missing total as zero, and no
+ * caller here may tell a buyer, or itself, that a cart owes nothing on a
+ * total it could not read.
+ */
+export type CartOwes = "something" | "nothing" | "unknown"
+
+export function whatCartTotalOwes(total: unknown): CartOwes {
+  const amount = amountOf(total)
+  if (amount === null) return "unknown"
+  return amount <= 0 ? "nothing" : "something"
+}
+
 type Session = { id?: string | null; amount?: unknown; status?: string | null }
 
 /** A payment on the cart's collection, as far as the decision and `paymentsLeftWithoutSession` read it. */

@@ -1,12 +1,12 @@
 import type { MedusaNextFunction, MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
-import { ContainerRegistrationKeys, MathBN, MedusaError } from "@medusajs/framework/utils"
+import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
 import {
   CART_COMPLETION_INCOMPLETE,
   type CartCompletionEvidence,
   cartCompletionIncompleteResponse,
   judgeCartCompletion,
 } from "../../lib/cart-completion"
-import { CART_ALREADY_COMPLETED } from "../../lib/cart-payment-amount"
+import { CART_ALREADY_COMPLETED, type CartOwes, whatCartTotalOwes } from "../../lib/cart-payment-amount"
 import { createLogger } from "../../shared/logger"
 import { runMainCheckoutGuards } from "../../workflows/hooks/complete-cart-guards"
 
@@ -27,7 +27,9 @@ const log = createLogger("api/middlewares/cart-completion-guards")
  * Which guards: `MAIN_CHECKOUT_GUARDS`, the hook's own list less the ones
  * `NOT_RUN_ON_MAIN_CHECKOUT` names with their reasons
  * (`workflows/hooks/complete-cart-guards.ts`): the sliding-scale tier, the
- * Coalition Credits reservation and the order cycle. Each refuses with
+ * Coalition Credits reservation, the order cycle, and the manual payment
+ * provider (a cart that would pay on Medusa's `pp_system_default`, which
+ * charges nobody, unless the environment allows it). Each refuses with
  * `MedusaError` (`not_allowed` or `invalid_data`), which this does not catch:
  * the framework wraps route middlewares and hands the throw to the error
  * handler, which answers both types with 400 and the guard's message, shown
@@ -161,7 +163,7 @@ export async function refuseGuardedCartCompletion(
 
   // A cart that owes nothing cannot be completed by Mercur at all (see
   // `CART_NOTHING_TO_PAY`), so it is answered here, before anything runs.
-  let owes: Owes
+  let owes: CartOwes
   try {
     owes = await whatTheCartOwes(query, cartId)
   } catch (error) {
@@ -233,27 +235,15 @@ export function cartNothingToPayResponse(): {
   }
 }
 
-type Owes = "something" | "nothing" | "unknown"
-
 /**
  * Whether the cart owes anything, by the test Mercur's completion makes
- * (`CART_NOTHING_TO_PAY`). A total that is missing or not a number is
- * `unknown`, never "nothing": Medusa's arithmetic would count a missing total
- * as zero, and the buyer must not be told an order owes nothing on a total
- * that could not be read. A read that fails throws.
+ * (`CART_NOTHING_TO_PAY`; the reading is `whatCartTotalOwes`). A total that
+ * is missing or not a number is `unknown`, never "nothing". A read that
+ * fails throws.
  */
-async function whatTheCartOwes(query: QueryLike, cartId: string): Promise<Owes> {
+async function whatTheCartOwes(query: QueryLike, cartId: string): Promise<CartOwes> {
   const { data } = await query.graph({ entity: "cart", fields: ["id", "total"], filters: { id: cartId } })
-  const total = (data[0] as { total?: unknown } | undefined)?.total
-  if (total === null || total === undefined) return "unknown"
-  let amount: ReturnType<typeof MathBN.convert>
-  try {
-    amount = MathBN.convert(total as Parameters<typeof MathBN.convert>[0])
-  } catch {
-    return "unknown"
-  }
-  if (amount.isNaN()) return "unknown"
-  return amount.lte(0) ? "nothing" : "something"
+  return whatCartTotalOwes((data[0] as { total?: unknown } | undefined)?.total)
 }
 
 /**

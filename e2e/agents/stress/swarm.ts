@@ -25,6 +25,10 @@
  *   • STUB-ONLY SIDE EFFECTS. No real payment gateway: local `pp_system_default`
  *     only (`LOCAL_PAYMENT_PROVIDER`); a live Stripe key aborts the build. Email
  *     is a no-op locally (no SMTP provider) so a flood sends ZERO outbound mail.
+ *     The backend refuses a checkout on that provider unless it runs with
+ *     `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1` (never set in production), so the
+ *     local backend the swarm targets needs it; without it every completion
+ *     is a 400 `manual_payment_not_allowed`.
  *   • NO LLM, NO HOSTED CALLS. The swarm is pure deterministic logic + loopback
  *     HTTP; it never calls a model or any third-party host.
  *   • RESOURCE-CAPPED, NO SILENT CAPS. Actor count / concurrency / duration are

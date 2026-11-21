@@ -7,8 +7,10 @@ import { createRegionsWorkflow, createShippingOptionsWorkflow } from "@medusajs/
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { CART_NOTHING_TO_PAY, CART_NOTHING_TO_PAY_MESSAGE } from "../../src/api/middlewares/cart-completion-guards"
 import { STRIPE_EVENTS_DROPPED_AT_PAYMENT_WEBHOOK } from "../../src/api/middlewares/payment-webhook-filter"
+import { MANUAL_PAYMENT_CHECKOUT_ENV, MANUAL_PAYMENT_NOT_ALLOWED, MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE } from "../../src/lib/manual-payment-provider"
 import { FOOD_DISTRIBUTION_MODULE } from "../../src/modules/food-distribution"
 import { trackSubscribers } from "./helpers/drain-subscribers"
+import { allowManualPaymentCheckout } from "./helpers/manual-payment"
 import { clearStalledWorkflows } from "./helpers/stalled-workflows"
 import { createPublishableKeyToken } from "./_publishable-key"
 
@@ -34,6 +36,11 @@ jest.setTimeout(300 * 1000)
  *  3. A cart with nothing to pay could never complete (Mercur's 500).
  *  4. Shipping tax was lost for every seller but the one picked last.
  *  5. The delivery step's eligibility check was refused to a guest.
+ *  6. Any store client could place a paid, captured order for free on
+ *     Medusa's manual payment provider, whatever the region lists. This spec
+ *     does not set `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT`, so it runs as
+ *     production does, and the one case that needs the provider to work
+ *     sets the switch for itself.
  *
  * The storefront's field lists and its pay-button check are read out of its
  * source, so a change there is tested here.
@@ -150,14 +157,18 @@ medusaIntegrationTestRunner({
       byId.set(intentId, { ...(byId.get(intentId) ?? {}), id: intentId, status: "requires_capture" })
     }
 
-    type Opts = { taxRate?: number; priceA?: number; priceB?: number; shipA?: number; shipB?: number }
-    /** Two sellers in one US region, each with a $10.00 crate (unless given) and a flat shipping option (5.00 and 7.00). */
+    type Opts = { taxRate?: number; priceA?: number; priceB?: number; shipA?: number; shipB?: number; providers?: string[] }
+    /**
+     * Two sellers in one US region, each with a $10.00 crate (unless given)
+     * and a flat shipping option (5.00 and 7.00). The region lists the card
+     * and the manual provider unless `providers` says otherwise.
+     */
     async function world(opts: Opts = {}) {
       const link = container().resolve(ContainerRegistrationKeys.LINK)
       const query = container().resolve(ContainerRegistrationKeys.QUERY)
       const fulfillment = container().resolve(Modules.FULFILLMENT)
       const { result: regions } = await createRegionsWorkflow(container()).run({
-        input: { regions: [{ name: `United States ${uid()}`, currency_code: "usd", countries: ["us"], payment_providers: [CARD, MANUAL] }] },
+        input: { regions: [{ name: `United States ${uid()}`, currency_code: "usd", countries: ["us"], payment_providers: opts.providers ?? [CARD, MANUAL] }] },
       })
       const region = regions[0]
       if (opts.taxRate) {
@@ -590,6 +601,75 @@ medusaIntegrationTestRunner({
 
         expect(await zones.retrieveDeliveryZone(zone.id)).toEqual(before)
         expect(await zones.listDeliveryZones({})).toHaveLength(1)
+      })
+    })
+
+    describe("6. Medusa's manual payment provider at the main checkout", () => {
+      afterEach(settle)
+
+      /** What a refused cart is left with: no order set, not completed, its session as it was, no payment. */
+      async function expectNothingPlaced(cartId: string, collectionId: string) {
+        expect(await orderSetsOfCart(cartId)).toEqual([])
+        expect((await container().resolve(Modules.CART).retrieveCart(cartId)).completed_at ?? null).toBeNull()
+        const sessions = await container().resolve(Modules.PAYMENT).listPaymentSessions({ payment_collection_id: collectionId })
+        expect(sessions.map((s: any) => [s.provider_id, s.status])).toEqual([[MANUAL, "pending"]])
+        expect(await paymentsOfCollection(collectionId)).toEqual([])
+      }
+
+      withStorefront("a paid cart on a manual session is refused 400 manual_payment_not_allowed before Mercur authorizes anything; nothing is written", async () => {
+        expect(process.env[MANUAL_PAYMENT_CHECKOUT_ENV]).toBeUndefined()
+        const w = await world()
+        const { cartId, cart, session, h } = await shop(w, { lines: ["A"], ship: ["A"], provider: MANUAL })
+        expect(num(cart.total)).toBe(15)
+        expect({ provider: session.provider_id, amount: num(session.amount), status: session.status }).toEqual({ provider: MANUAL, amount: 15, status: "pending" })
+
+        const res = await placeOrder(cartId, h)
+        await drainSubscribers()
+        expect(res).toEqual({ status: 400, data: { code: MANUAL_PAYMENT_NOT_ALLOWED, type: "not_allowed", message: MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE } })
+        await expectNothingPlaced(cartId, cart.payment_collection.id)
+
+        // The buyer's next step works: choosing the card replaces the session, and that cart completes.
+        await ok("POST payment-sessions (card)", api.post(`/store/payment-collections/${cart.payment_collection.id}/payment-sessions`, { provider_id: CARD }, h))
+        const paying = (await ok("GET cart", api.get(`/store/carts/${cartId}?fields=${encodeURIComponent(CART_FIELDS as string)}`, h))).cart
+        const cardSession = paying.payment_collection.payment_sessions.find((s: any) => s.status === "pending")
+        expect(cardSession.provider_id).toBe(CARD)
+        confirmCard(cardSession.data.id)
+        const placed = await placeOrder(cartId, h)
+        await drainSubscribers()
+        expect(placed.status).toBe(200)
+        expect(await paymentsOfCollection(cart.payment_collection.id)).toEqual([{ amount: 15, captured: 15, refunded: 0, canceled: false }])
+        expect(stripe.capture).toHaveBeenCalledTimes(1)
+      })
+
+      withStorefront("the region's provider list is no control: in a region that lists only the card, a manual session still opens, and the completion is refused", async () => {
+        const w = await world({ providers: [CARD] })
+        const h = keyed(w)
+        const offered = (await ok("GET /store/payment-providers", api.get(`/store/payment-providers?region_id=${w.region.id}`, h))).payment_providers
+        expect(offered.map((p: any) => p.id)).toEqual([CARD])
+
+        const { cartId, cart, session } = await shop(w, { lines: ["A"], ship: ["A"], provider: MANUAL })
+        expect({ provider: session.provider_id, amount: num(session.amount), status: session.status }).toEqual({ provider: MANUAL, amount: 15, status: "pending" })
+
+        const res = await placeOrder(cartId, h)
+        await drainSubscribers()
+        expect(res.status).toBe(400)
+        expect(res.data.code).toBe(MANUAL_PAYMENT_NOT_ALLOWED)
+        await expectNothingPlaced(cartId, cart.payment_collection.id)
+      })
+
+      withStorefront("what the refusal stops: with FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1 the same calls place an order recorded as paid and captured, and no card is ever asked", async () => {
+        const refuseAgain = allowManualPaymentCheckout()
+        try {
+          const w = await world()
+          const { cartId, cart, h } = await shop(w, { lines: ["A"], ship: ["A"], provider: MANUAL })
+          const res = await placeOrder(cartId, h)
+          await drainSubscribers()
+          expect(res.status).toBe(200)
+          expect(await paymentsOfCollection(cart.payment_collection.id)).toEqual([{ amount: 15, captured: 15, refunded: 0, canceled: false }])
+          for (const call of Object.values(stripe)) expect(call).not.toHaveBeenCalled()
+        } finally {
+          refuseAgain()
+        }
       })
     })
   },
