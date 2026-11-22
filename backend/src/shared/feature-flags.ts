@@ -325,6 +325,21 @@ export const PHASE0_FEATURE_FLAGS = {
   // reads `covered`. The vendor-panel twin VITE_FF_PLATES_V1 arrives with the
   // panel phases; set the backend flag first.
   PLATES_V1: "FF_PLATES_V1",
+  // The unified member portal's first release (R1) in the storefront's
+  // `/user`: GET /store/portal/context, GET/PUT /store/portal/build and
+  // POST /store/portal/build/apply (docs/contracts/unified-portal-v1.md,
+  // docs/UNIFIED_MEMBER_PORTAL_R1_PLAN.md). Default off. Off, each of those
+  // routes answers 404 `feature_disabled` BEFORE auth or a rate limiter runs,
+  // so a signed-out and a signed-in caller get the same answer, and the
+  // storefront renders today's `/user`. The `portal-build` module and its two
+  // tables load whatever this says: they hold only what a member saved through
+  // those routes, and are erased with the customer (lib/customer-data-registry).
+  // R1 writes only the member's portal composition: no store, no entitlement,
+  // no purchase or upgrade prompt, no XP. The storefront twin is
+  // NEXT_PUBLIC_FF_UNIFIED_PORTAL_V1 (plan phase S5); set both together.
+  // Before setting it: the playbook registry holds its 11 rows
+  // (`SELECT count(*) FROM playbook`) and SD-144's pre-deploy query has run.
+  UNIFIED_PORTAL_V1: "FF_UNIFIED_PORTAL_V1",
 } as const
 
 export type Phase0FeatureFlag = keyof typeof PHASE0_FEATURE_FLAGS
