@@ -67,12 +67,18 @@ export async function requireLivePortalLogin(
   if (!actorId || !authIdentityId) {
     return res.status(401).json(LOGIN_UNLINKED)
   }
-  const [identity] = await req.scope.resolve(Modules.AUTH).listAuthIdentities({ id: [authIdentityId] })
+  const [identity] = await req.scope
+    .resolve(Modules.AUTH)
+    .listAuthIdentities({ id: [authIdentityId] }, { relations: ["provider_identities"] })
   const appMetadata = (identity?.app_metadata ?? null) as Record<string, unknown> | null
   if (!identity || appMetadata?.customer_id !== actorId) {
     return res.status(401).json(LOGIN_UNLINKED)
   }
-  ;(req as PortalRequest).portal_login = { id: identity.id, app_metadata: appMetadata }
+  ;(req as PortalRequest).portal_login = {
+    id: identity.id,
+    app_metadata: appMetadata,
+    provider_identity_ids: (identity.provider_identities ?? []).map((p: { id: string }) => p.id),
+  }
   return next()
 }
 

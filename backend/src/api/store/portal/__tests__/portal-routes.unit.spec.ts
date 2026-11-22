@@ -110,11 +110,19 @@ describe("requireLivePortalLogin", () => {
   }
 
   it("a login that still links this customer goes through, carrying the identity it read", async () => {
-    const { req, res, next, listAuthIdentities } = await run({ id: "authid_1", app_metadata: { customer_id: "cus_1", seller_id: "sel_9" } })
-    expect(listAuthIdentities).toHaveBeenCalledWith({ id: ["authid_1"] })
+    const { req, res, next, listAuthIdentities } = await run({
+      id: "authid_1",
+      app_metadata: { customer_id: "cus_1", seller_id: "sel_9" },
+      provider_identities: [{ id: "provid_email" }, { id: "provid_other" }],
+    })
+    expect(listAuthIdentities).toHaveBeenCalledWith({ id: ["authid_1"] }, { relations: ["provider_identities"] })
     expect(next).toHaveBeenCalledTimes(1)
     expect(res.body).toBeUndefined()
-    expect(req.portal_login).toEqual({ id: "authid_1", app_metadata: { customer_id: "cus_1", seller_id: "sel_9" } })
+    expect(req.portal_login).toEqual({
+      id: "authid_1",
+      app_metadata: { customer_id: "cus_1", seller_id: "sel_9" },
+      provider_identity_ids: ["provid_email", "provid_other"],
+    })
   })
 
   it.each([
@@ -167,7 +175,7 @@ describe("GET /store/portal/build", () => {
     expect(res.body).toEqual({
       build: {
         scope: "member",
-        draft: { revision: 1, answers, updated_at: NOW.toISOString() },
+        draft: { revision: 1, answers, dropped: [], updated_at: NOW.toISOString() },
         preview: { digest: decisionDigest(decide(answers)), apply_ready: true, missing: [], decision: decide(answers) },
         applied: null,
       },
@@ -178,10 +186,22 @@ describe("GET /store/portal/build", () => {
     const res = response()
     await getBuild(request({ service: serviceStub({ retrieveForCustomer: jest.fn(async () => ({ build: null, applied: null })) }) }), res as never)
     const body = res.body as { build: { draft: unknown; preview: { apply_ready: boolean; missing: string[]; decision: { reasons: Array<{ code: string }> } } } }
-    expect(body.build.draft).toEqual({ revision: 0, answers: {}, updated_at: null })
+    expect(body.build.draft).toEqual({ revision: 0, answers: {}, dropped: [], updated_at: null })
     expect(body.build.preview.apply_ready).toBe(false)
     expect(body.build.preview.missing).toEqual(["goals.main"])
     expect(body.build.preview.decision.reasons.map((r) => r.code)).toEqual(["no_answers"])
+  })
+
+  it("a stored draft the vocabulary has partly outgrown: the rest shown, the dropped paths named, the preview from what remains", async () => {
+    const stored = { goals: { main: "grow_or_make" }, resources: { selected: ["land", "retired_key"] }, participation: { time: "forever" } }
+    const res = response()
+    await getBuild(request({ service: serviceStub({ retrieveForCustomer: jest.fn(async () => ({ build: buildRow(2, stored), applied: null })) }) }), res as never)
+    const remaining = parsePortalAnswers({ goals: { main: "grow_or_make" }, resources: { selected: ["land"] }, participation: {} })
+    const body = res.body as { build: { draft: { answers: unknown; dropped: string[] }; preview: { digest: string } } }
+    expect(body.build.draft.answers).toEqual(remaining)
+    expect(body.build.draft.dropped).toEqual(["participation.time", "resources.selected"])
+    expect(body.build.preview.digest).toBe(decisionDigest(decide(remaining)))
+    expect(JSON.stringify(body)).not.toContain("retired_key")
   })
 
   it("the applied version is the stored snapshot, not a recomputation", async () => {
@@ -233,6 +253,13 @@ describe("PUT /store/portal/build", () => {
     await putBuild(request({ service, body: { base_revision: 3, answers: {} } }), res as never)
     expect(res.statusCode).toBe(409)
     expect(res.body).toEqual({ type: "revision_conflict", message: REVISION_CONFLICT_MESSAGE, current_revision: 7 })
+  })
+
+  it("answers 401 login_unlinked when the service refuses the save because the account was deleted", async () => {
+    const service = serviceStub({ saveDraft: jest.fn(async () => ({ ok: false, reason: "account_closed" })) })
+    const res = response()
+    await putBuild(request({ service, body: { base_revision: 1, answers: {} } }), res as never)
+    expect([res.statusCode, res.body]).toEqual([401, LOGIN_UNLINKED])
   })
 
   it.each([

@@ -69,6 +69,12 @@ export type PortalContext = {
 export type PortalLogin = {
   id: string
   app_metadata?: Record<string, unknown> | null
+  /**
+   * Its provider identities' ids: Mercur's `POST /vendor/sellers` records one
+   * of these as a request's `submitter_id`, where FBM's registration records
+   * the auth identity's (`lib/login-shared.ts` `inspectLogin`).
+   */
+  provider_identity_ids?: string[]
 }
 
 type Rows<T> = { rows?: T[] }
@@ -119,11 +125,12 @@ async function liveStore(
 
 async function newestSellerApplication(
   scope: MedusaContainer,
-  authIdentityId: string
+  login: PortalLogin
 ): Promise<PortalApplication | null> {
+  const submitterIds = [login.id, ...(login.provider_identity_ids ?? [])]
   const requests = (await scope
     .resolve<RequestModuleService>(REQUEST_MODULE)
-    .listRequests({ submitter_id: authIdentityId }, { order: { created_at: "DESC" } })) as Array<{
+    .listRequests({ submitter_id: submitterIds }, { order: { created_at: "DESC" } })) as Array<{
     type: string
     status: string
     created_at: Date | string
@@ -144,7 +151,7 @@ export async function buildPortalContext(
   const [email, linked, application, build] = await Promise.all([
     loginAddressOf(scope, login.id),
     resolveLinkedStore(scope, login.app_metadata ?? null, login.id),
-    newestSellerApplication(scope, login.id),
+    newestSellerApplication(scope, login),
     scope.resolve<PortalBuildModuleService>(PORTAL_BUILD_MODULE).retrieveForCustomer(customerId),
   ])
 

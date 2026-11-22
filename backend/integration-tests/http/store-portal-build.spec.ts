@@ -97,7 +97,7 @@ medusaIntegrationTestRunner({
       expect(res.status).toBe(200)
       expect(res.data.build).toEqual({
         scope: "member",
-        draft: { revision: 0, answers: {}, updated_at: null },
+        draft: { revision: 0, answers: {}, dropped: [], updated_at: null },
         preview: { digest: digestOf({}), apply_ready: false, missing: ["goals.main"], decision: JSON.parse(JSON.stringify(decide({}))) },
         applied: null,
       })
@@ -235,7 +235,7 @@ medusaIntegrationTestRunner({
       expect((await apply(a.token, { revision: 1, preview_digest: digestOf(SELLER) }, key)).status).toBe(201)
 
       const bRead = await get(b.token)
-      expect(bRead.data.build.draft).toEqual({ revision: 0, answers: {}, updated_at: null })
+      expect(bRead.data.build.draft).toEqual({ revision: 0, answers: {}, dropped: [], updated_at: null })
       expect(bRead.data.build.applied).toBeNull()
       // A's revision, digest and even key mean nothing for B.
       const bApply = await apply(b.token, { revision: 1, preview_digest: digestOf(SELLER) }, key)
@@ -243,6 +243,40 @@ medusaIntegrationTestRunner({
       expect(bApply.data).toMatchObject({ type: "revision_conflict", current_revision: 0 })
       expect(await rowsOf(b.customerId)).toEqual({ builds: 0, versions: 0 })
       expect(await rowsOf(a.customerId)).toEqual({ builds: 1, versions: 1 })
+    })
+
+    it("a deletion whose login step failed: the customer record's marker still refuses a save, and nothing is recreated", async () => {
+      // Deletion step 2 marks the customer record and step 3 erases the
+      // build; if step 4 (revoke or unlink the login) then fails, the login
+      // still links the customer and passes the live-login check.
+      const me = await shopper("half-deleted")
+      await put(me.token, { base_revision: 0, answers: SELLER })
+      await container().resolve(Modules.CUSTOMER).updateCustomers(me.customerId, {
+        metadata: { deleted_at: new Date().toISOString(), deletion_reason: "customer_self_service" },
+      })
+      await pg().raw(`DELETE FROM portal_build WHERE customer_id = ?`, [me.customerId])
+
+      const res = await put(me.token, { base_revision: 0, answers: SELLER })
+      expect({ status: res.status, code: res.data.code }).toEqual({ status: 401, code: "login_unlinked" })
+      expect(await rowsOf(me.customerId)).toEqual({ builds: 0, versions: 0 })
+    })
+
+    it("a stored draft the vocabulary has partly outgrown opens with what remains, names what was dropped, and applies as previewed", async () => {
+      const me = await shopper("outgrown")
+      await put(me.token, { base_revision: 0, answers: SELLER })
+      await pg().raw(
+        `UPDATE portal_build SET draft_answers = jsonb_set(draft_answers, '{resources,selected}', '["land","retired_key"]') WHERE customer_id = ?`,
+        [me.customerId]
+      )
+      const read = await get(me.token)
+      expect(read.status).toBe(200)
+      expect(read.data.build.draft.dropped).toEqual(["resources.selected"])
+      const remaining = { ...SELLER, resources: { selected: ["land" as const] } }
+      expect(read.data.build.draft.answers).toEqual(parsePortalAnswers(remaining))
+      expect(read.data.build.preview.digest).toBe(digestOf(remaining))
+      const applied = await apply(me.token, { revision: 1, preview_digest: read.data.build.preview.digest }, newKey())
+      expect(applied.status).toBe(201)
+      expect(applied.data.build.applied.answers).toEqual(parsePortalAnswers(remaining))
     })
 
     it("a deleted account's leftover token gets 401 login_unlinked and writes nothing", async () => {

@@ -89,7 +89,11 @@ function scopeFor(f: Fixture) {
   return { scope: scope as never, resolved, requestFilters, sql }
 }
 
-const LOGIN = { id: "authid_ada", app_metadata: { customer_id: "cus_ada", seller_id: "sel_x" } }
+const LOGIN = {
+  id: "authid_ada",
+  app_metadata: { customer_id: "cus_ada", seller_id: "sel_x" },
+  provider_identity_ids: ["provid_ada_email"],
+}
 const SELLER = { id: "sel_x", name: "Ada's Garden", handle: "adas-garden" }
 
 const contextFor = async (f: Fixture = {}) => {
@@ -207,7 +211,11 @@ describe("buildPortalContext", () => {
         { type: "seller", status: "pending", created_at: new Date("2026-11-20T10:00:00Z") },
       ],
     })
-    expect(requestFilters).toEqual([{ filters: { submitter_id: "authid_ada" }, config: { order: { created_at: "DESC" } } }])
+    // Filed under the auth identity (FBM's registration) or a provider
+    // identity (Mercur's POST /vendor/sellers): both are this login's.
+    expect(requestFilters).toEqual([
+      { filters: { submitter_id: ["authid_ada", "provid_ada_email"] }, config: { order: { created_at: "DESC" } } },
+    ])
     expect(context.application).toEqual({ status: "rejected", submitted_at: "2026-11-21T10:00:00.000Z" })
   })
 

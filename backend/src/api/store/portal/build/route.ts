@@ -13,7 +13,9 @@ import { parseSaveDraftBody } from "../validators"
  * is read from the path or the body. Behind FF_UNIFIED_PORTAL_V1, a customer
  * bearer and the live-login check (`../_middlewares.ts`).
  *
- * PUT replaces the whole draft if it is still at `base_revision`. A refused
+ * PUT replaces the whole draft if it is still at `base_revision`; once the
+ * customer record carries the account deletion's marker the service refuses
+ * it (`account_closed`) and this answers 401 `login_unlinked`. A refused
  * save is answered here, not thrown: Medusa's error handler rewrites the
  * message and code of every CONFLICT (`@medusajs/framework` error-handler.js),
  * which would erase which 409 this is. Nothing here logs a body.
@@ -41,6 +43,9 @@ export const PUT = async (req: PortalRequest, res: MedusaResponse) => {
 
   const service = req.scope.resolve<PortalBuildModuleService>(PORTAL_BUILD_MODULE)
   const saved = await service.saveDraft(customerId, parsed.value)
+  // The customer record carries the account deletion's marker: the account is
+  // gone, whatever the login still says (contract §1, the deletion window).
+  if (!saved.ok && saved.reason === "account_closed") return res.status(401).json(LOGIN_UNLINKED)
   if (!saved.ok) {
     return res.status(409).json({
       type: "revision_conflict",

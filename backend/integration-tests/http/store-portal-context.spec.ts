@@ -231,6 +231,22 @@ medusaIntegrationTestRunner({
         expect(res.data.application).toEqual({ status: "pending", submitted_at: new Date(request.created_at).toISOString() })
       })
 
+      it("an application Mercur's route filed under the login's provider identity counts as the login's", async () => {
+        const login = await plainLogin("mercur-filed")
+        const { token } = await shopperOf(login)
+        const [provider] = await auth().listProviderIdentities({ entity_id: login.email, provider: "emailpass" })
+        const [request] = await container().resolve(REQUEST_MODULE).createRequests([
+          {
+            type: "seller",
+            status: "pending",
+            submitter_id: provider.id,
+            data: { member: { name: "A", email: login.email }, seller: { name: `Mercur ${uid()}` } },
+          },
+        ])
+        const res = await context(token)
+        expect(res.data.application).toEqual({ status: "pending", submitted_at: new Date(request.created_at).toISOString() })
+      })
+
       it("an owner linked by seller id (what approval writes), read live after a token minted before the link", async () => {
         const login = await plainLogin("owner-sid")
         const { token } = await shopperOf(login)
