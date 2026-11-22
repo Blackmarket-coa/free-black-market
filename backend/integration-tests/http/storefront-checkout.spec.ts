@@ -11,7 +11,6 @@ import {
   CART_SELLER_INACTIVE,
   cartSellerInactiveMessage,
 } from "../../src/api/middlewares/cart-completion-guards"
-import { STRIPE_EVENTS_DROPPED_AT_PAYMENT_WEBHOOK } from "../../src/api/middlewares/payment-webhook-filter"
 import {
   MANUAL_PAYMENT_CHECKOUT_ENV,
   MANUAL_PAYMENT_NOT_ALLOWED,
@@ -513,7 +512,15 @@ medusaIntegrationTestRunner({
         return { session, collectionId, orderSetId: res.data.order_set.id as string }
       }
 
-      withStorefront.each(STRIPE_EVENTS_DROPPED_AT_PAYMENT_WEBHOOK.map((type) => [type]))(
+      // Written out, not read from the filter's own list: a type dropped from
+      // that list must fail its case here (the refund), not take the case
+      // away with it.
+      withStorefront.each([
+        ["payment_intent.created"],
+        ["payment_intent.processing"],
+        ["payment_intent.amount_capturable_updated"],
+        ["payment_intent.succeeded"],
+      ])(
         "%s, signed, is acknowledged with 200 and never handled: the payment stays captured and unrefunded, one order set, no other order",
         async (type: string) => {
           const { session, collectionId, orderSetId } = await checkout()
