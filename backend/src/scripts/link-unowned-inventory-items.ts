@@ -33,9 +33,19 @@ import { APPLY_OR_DRY_RUN, parseScriptArgs } from "../shared/exec-args"
  * they are (ticket seats at the platform's default location, an open owner
  * question).
  *
+ * A requirement is not proof of ownership. Until `fix/p0-onboarding-backend`
+ * is deployed, `POST /vendor/seller-products` and `/vendor/products` let a
+ * store name any unlinked item in a variant (measured in review: the item is
+ * then linked to that store), so a store could have made its product require
+ * someone else's item. The dry run therefore prints, for each planned link,
+ * the products whose variants require the item, for the operator to check.
+ * Run `apply` only once that fix and this one are both deployed.
+ *
  * `apply` checks each item again just before linking it, links one item per
- * call, and reports every link made and every one that failed; a second run
- * finds nothing left to link.
+ * call, and reports every link made and every one that failed. Items are read
+ * a page at a time in id order; an item deleted during the read can shift a
+ * page and be skipped, and a second run picks up anything skipped. A run that
+ * finds nothing left to link has nothing more to do.
  */
 
 type Row = Record<string, unknown>
@@ -44,7 +54,7 @@ type QueryGraph = {
     entity: string
     fields: string[]
     filters?: Record<string, unknown>
-    pagination?: { skip: number; take: number }
+    pagination?: { skip: number; take: number; order?: Record<string, "ASC" | "DESC"> }
   }) => Promise<{ data: Row[] }>
 }
 type LinkService = { create: (link: Record<string, Record<string, string>>) => Promise<unknown> }
@@ -54,8 +64,15 @@ const PAGE = 500
 
 export type Requirement = { inventory_item_id: string; variant_id: string }
 
+export type PlannedLink = {
+  inventory_item_id: string
+  seller_id: string
+  /** The products whose live variants require the item, for the operator to check. */
+  product_ids: string[]
+}
+
 export type OwnershipPlan = {
-  link: Array<{ inventory_item_id: string; seller_id: string }>
+  link: PlannedLink[]
   leftAlone: Array<{ inventory_item_id: string; reason: string }>
 }
 
@@ -72,14 +89,17 @@ export function planInventoryItemOwners(
   const plan: OwnershipPlan = { link: [], leftAlone: [] }
   for (const itemId of [...new Set(unlinkedItemIds)].sort()) {
     const stores = new Set<string>()
+    const products = new Set<string>()
     for (const r of requirements) {
       if (r.inventory_item_id !== itemId) continue
       const productId = productOfVariant.get(r.variant_id)
       if (!productId) continue
-      for (const store of storesOfProduct.get(productId) ?? []) stores.add(store)
+      const owners = storesOfProduct.get(productId) ?? []
+      if (owners.length) products.add(productId)
+      for (const store of owners) stores.add(store)
     }
     if (stores.size === 1) {
-      plan.link.push({ inventory_item_id: itemId, seller_id: [...stores][0] })
+      plan.link.push({ inventory_item_id: itemId, seller_id: [...stores][0], product_ids: [...products].sort() })
     } else if (stores.size === 0) {
       plan.leftAlone.push({ inventory_item_id: itemId, reason: "no live variant of a store's product requires it" })
     } else {
@@ -112,7 +132,7 @@ async function rowsWhere(query: QueryGraph, entity: string, fields: string[], fi
 async function unlinkedItems(query: QueryGraph): Promise<string[]> {
   const items: string[] = []
   for (let skip = 0; ; skip += PAGE) {
-    const { data } = await query.graph({ entity: "inventory_item", fields: ["id"], pagination: { skip, take: PAGE } })
+    const { data } = await query.graph({ entity: "inventory_item", fields: ["id"], pagination: { skip, take: PAGE, order: { id: "ASC" } } })
     items.push(...stringsOf(data ?? [], "id"))
     if ((data ?? []).length < PAGE) break
   }
@@ -142,8 +162,8 @@ async function planFor(query: QueryGraph, itemIds: string[]): Promise<OwnershipP
 
 export type LinkSummary = OwnershipPlan & {
   apply: boolean
-  linked: Array<{ inventory_item_id: string; seller_id: string }>
-  failed: Array<{ inventory_item_id: string; seller_id: string; error: string }>
+  linked: PlannedLink[]
+  failed: Array<PlannedLink & { error: string }>
 }
 
 /** Plan, or with `apply` make, the links. Prints as it goes. */
@@ -156,7 +176,9 @@ export async function linkUnownedInventoryItems(
   const unlinked = await unlinkedItems(query)
   const plan = await planFor(query, unlinked)
   log(`${unlinked.length} live inventory items have no live seller link`)
-  for (const l of plan.link) log(`${options.apply ? "link" : "would link"} ${l.inventory_item_id} -> ${l.seller_id}`)
+  for (const l of plan.link) {
+    log(`${options.apply ? "link" : "would link"} ${l.inventory_item_id} -> ${l.seller_id} (required by products ${l.product_ids.join(", ")})`)
+  }
   for (const a of plan.leftAlone) log(`left alone ${a.inventory_item_id}: ${a.reason}`)
 
   const summary: LinkSummary = { ...plan, apply: options.apply, linked: [], failed: [] }

@@ -3,6 +3,8 @@ import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { createSellerWorkflow } from "@mercurjs/b2c-core/workflows"
+import { ENTITLEMENT_MODULE } from "../../src/modules/entitlement"
+import { LISTING_TYPE_MODULE } from "../../src/modules/listing-type"
 import { TICKET_BOOKING_MODULE } from "../../src/modules/ticket-booking"
 import { linkUnownedInventoryItems } from "../../src/scripts/link-unowned-inventory-items"
 import { assignSellerPlan, ensureStoreInfra } from "./helpers/seller-auth"
@@ -399,6 +401,79 @@ medusaIntegrationTestRunner({
         expect((await liveLevel(pItem, pLoc))?.stocked).toBe(28)
         expect(await liveLevel(fItem, fLoc)).toEqual({ id: fLevel, stocked: 50 })
       })
+
+      it("a line naming another store's product by product_id, on a title line or the store's own variant line, is refused before anything is written; a variant line takes its own variant's product", async () => {
+        const p = await team(`POS Product P ${uid()}`)
+        const f = await team(`POS Product F ${uid()}`)
+        /** A published product of the store, one variant requiring `item` when given. */
+        const published = async (storeId: string, item?: string) => {
+          const [product] = await container()
+            .resolve(Modules.PRODUCT)
+            .createProducts([{ title: `Thing ${uid()}`, status: "published", options: [{ title: "Size", values: ["One"] }], variants: [{ title: "One", options: { Size: "One" }, manage_inventory: !!item }] }])
+          await link().create({ [SELLER_MODULE]: { seller_id: storeId }, [Modules.PRODUCT]: { product_id: product.id } })
+          if (item) await link().create({ [Modules.PRODUCT]: { variant_id: product.variants[0].id }, [Modules.INVENTORY]: { inventory_item_id: item } })
+          return { productId: product.id as string, variantId: product.variants[0].id as string }
+        }
+
+        // F's one-of-a-kind product, its one unit in stock.
+        const fLoc = await locationOf(f.store.id)
+        const fItem = await itemOf(f.store.id)
+        const fLevel = await levelAt(fItem, fLoc, 1)
+        const fUnique = await published(f.store.id, fItem)
+        const listingTypes = container().resolve(LISTING_TYPE_MODULE)
+        const [existing] = await listingTypes.listListingTypes({ catalog_id: "unique_inventory" })
+        const uniqueType = existing ?? (await listingTypes.createListingTypes([{ catalog_id: "unique_inventory", display_name: "One of a kind", description: "One unit", unique_inventory: true }]))[0]
+        await link().create({ [Modules.PRODUCT]: { product_id: fUnique.productId }, [LISTING_TYPE_MODULE]: { listing_type_id: uniqueType.id } })
+        const { data: typed } = await query().graph({ entity: "product", fields: ["listing_type.catalog_id"], filters: { id: fUnique.productId } })
+        expect(typed[0]?.listing_type?.catalog_id).toBe("unique_inventory")
+        // F's product that grants an entitlement, and a customer P picks.
+        const fGated = await published(f.store.id)
+        const entitlements = container().resolve(ENTITLEMENT_MODULE)
+        await entitlements.createEntitlementGrantRules([{ seller_id: f.store.id, product_id: fGated.productId, feature_key: `course-${uid()}`, kind: "digital" }])
+        const [customer] = await container().resolve(Modules.CUSTOMER).createCustomers([{ email: `friend-${uid()}@example.com` }])
+        // P's own stocked variant, and another product of P's.
+        const pLoc = await locationOf(p.store.id)
+        const pItem = await itemOf(p.store.id)
+        await levelAt(pItem, pLoc, 9)
+        const pStocked = await published(p.store.id, pItem)
+        const pOther = await published(p.store.id)
+        const ordersBefore = await orderCount()
+        const productRow = async (id: string) => (await pg().raw(`SELECT status, metadata FROM product WHERE id = ?`, [id])).rows[0]
+        const before = { unique: await productRow(fUnique.productId) }
+        const sale = (body: Record<string, unknown>, token: string) => api.post("/vendor/pos/orders", body, bearer(token))
+
+        const attacks: Attack[] = [
+          ["a title line naming F's one-of-a-kind product", () => sale({ items: [{ title: "Gift", product_id: fUnique.productId, quantity: 1, unit_price: 0 }] }, p.owner)],
+          ["a title line naming F's entitlement product, for a customer P picked", () => sale({ items: [{ title: "Course", product_id: fGated.productId, quantity: 1, unit_price: 0 }], customer_id: customer.id }, p.member)],
+          ["P's own variant line carrying F's product_id", () => sale({ items: [{ variant_id: pStocked.variantId, product_id: fUnique.productId, quantity: 1, unit_price: 3 }] }, p.owner)],
+          ["a title line naming a product that does not exist", () => sale({ items: [{ title: "Ghost", product_id: "prod_does_not_exist", quantity: 1, unit_price: 1 }] }, p.owner)],
+        ]
+        const outcomes = await outcomesOf(attacks)
+        // Give order.placed subscribers time to act, had any order been made.
+        const end = Date.now() + 3000
+        while (Date.now() < end) {
+          const changed = (await productRow(fUnique.productId)).status !== "published" || (await entitlements.listEntitlements({ customer_id: customer.id })).length > 0
+          if (changed) break
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        }
+        expect(await productRow(fUnique.productId)).toEqual(before.unique)
+        expect(await entitlements.listEntitlements({ customer_id: customer.id })).toEqual([])
+        expect(await liveLevel(fItem, fLoc)).toEqual({ id: fLevel, stocked: 1 })
+        expect(await liveLevel(pItem, pLoc)).toMatchObject({ stocked: 9 })
+        expect(await orderCount()).toBe(ordersBefore)
+        expect(outcomes).toEqual(allRefused(attacks))
+
+        // The store's own: a variant line takes its variant's product, whatever product_id it carries;
+        // a title line keeps the store's own product_id.
+        const linesOf = async (orderId: string) =>
+          (await query().graph({ entity: "order", fields: ["items.product_id", "items.variant_id"], filters: { id: orderId } })).data[0].items
+            .map((i: { product_id: string | null; variant_id: string | null }) => [i.variant_id, i.product_id])
+            .sort()
+        const own = await call(sale({ items: [{ variant_id: pStocked.variantId, product_id: pOther.productId, quantity: 1, unit_price: 3 }, { title: "Jam", product_id: pOther.productId, quantity: 1, unit_price: 2 }] }, p.member))
+        expect(own.status).toBe(201)
+        expect(await linesOf(own.data.order.id)).toEqual([[null, pOther.productId], [pStocked.variantId, pStocked.productId]].sort())
+        expect(await liveLevel(pItem, pLoc)).toMatchObject({ stocked: 8 })
+      })
     })
 
     describe("POST and DELETE /vendor/inventory-items/:id, and ticket products' items", () => {
@@ -482,9 +557,10 @@ medusaIntegrationTestRunner({
             .createProducts([{ title: `Seats ${uid()}`, options: [{ title: "Row", values: ["A"] }], variants: [{ title: "A", options: { Row: "A" }, manage_inventory: true }] }])
           await link().create({ [SELLER_MODULE]: { seller_id: storeId }, [Modules.PRODUCT]: { product_id: product.id } })
           await link().create({ [Modules.PRODUCT]: { variant_id: product.variants[0].id }, [Modules.INVENTORY]: { inventory_item_id: item } })
+          return product.id as string
         }
         const oldTicketItem = await itemOf(null)
-        await requiredBy(p.store.id, oldTicketItem)
+        const oldTicketProduct = await requiredBy(p.store.id, oldTicketItem)
         const shared = await itemOf(null)
         await requiredBy(p.store.id, shared)
         await requiredBy(f.store.id, shared)
@@ -497,7 +573,9 @@ medusaIntegrationTestRunner({
         const lines: string[] = []
 
         const dry = await linkUnownedInventoryItems(container(), { apply: false, log: (line) => lines.push(line) })
-        expect(dry.link.filter((l) => mine.includes(l.inventory_item_id))).toEqual([{ inventory_item_id: oldTicketItem, seller_id: p.store.id }])
+        expect(dry.link.filter((l) => mine.includes(l.inventory_item_id))).toEqual([
+          { inventory_item_id: oldTicketItem, seller_id: p.store.id, product_ids: [oldTicketProduct] },
+        ])
         expect(dry.leftAlone.filter((l) => mine.includes(l.inventory_item_id)).sort((a, b) => a.inventory_item_id.localeCompare(b.inventory_item_id))).toEqual(
           [
             { inventory_item_id: shared, reason: `products of 2 stores require it: ${[p.store.id, f.store.id].sort().join(", ")}` },
@@ -505,10 +583,13 @@ medusaIntegrationTestRunner({
           ].sort((a, b) => a.inventory_item_id.localeCompare(b.inventory_item_id))
         )
         expect(await ownersOf(mine)).toEqual([])
-        expect(lines).toContain(`would link ${oldTicketItem} -> ${p.store.id}`)
+        // The requiring products, for the operator to check before `apply`.
+        expect(lines).toContain(`would link ${oldTicketItem} -> ${p.store.id} (required by products ${oldTicketProduct})`)
 
         const applied = await linkUnownedInventoryItems(container(), { apply: true, log: () => undefined })
-        expect(applied.linked.filter((l) => mine.includes(l.inventory_item_id))).toEqual([{ inventory_item_id: oldTicketItem, seller_id: p.store.id }])
+        expect(applied.linked.filter((l) => mine.includes(l.inventory_item_id))).toEqual([
+          { inventory_item_id: oldTicketItem, seller_id: p.store.id, product_ids: [oldTicketProduct] },
+        ])
         expect(await ownersOf(mine)).toEqual([[oldTicketItem, p.store.id]])
         const again = await linkUnownedInventoryItems(container(), { apply: false, log: () => undefined })
         expect(again.link.filter((l) => mine.includes(l.inventory_item_id))).toEqual([])

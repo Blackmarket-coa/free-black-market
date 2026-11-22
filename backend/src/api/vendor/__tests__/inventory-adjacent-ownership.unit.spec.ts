@@ -6,7 +6,7 @@ import {
   SELLER_INVENTORY_ITEM_ENTRY_POINT,
   SELLER_PRODUCT_ENTRY_POINT,
 } from "../inventory-items/_ownership"
-import { storeOwnsVariants } from "../pos/orders/_ownership"
+import { linesForWorkflow, productsNamed, storeOwnsProducts, storeOwnsVariants } from "../pos/orders/_ownership"
 import { POST as posOrder } from "../pos/orders/route"
 import { vendorReservationOwnershipMiddlewareRoutes } from "../reservations/_middlewares"
 import {
@@ -97,6 +97,35 @@ describe("a POS sale's variants", () => {
   })
 })
 
+describe("a POS sale's product ids", () => {
+  it("names the product_id of every line, title and variant alike", () => {
+    expect(productsNamed([{ product_id: "prod_a" }, {}, { product_id: "prod_a" }, { product_id: null }, { product_id: "prod_b" }])).toEqual(["prod_a", "prod_b"])
+  })
+
+  it.each([
+    ["the store's own product", ["prod_p"], true],
+    ["none", [], true],
+    ["another store's product", ["prod_f"], false],
+    ["a product that does not exist", ["prod_none"], false],
+    ["the store's own and another's together", ["prod_p", "prod_f"], false],
+  ] as const)("%s", async (_label, products, owned) => {
+    const h = request(undefined)
+    expect(await storeOwnsProducts(h.req, STORE, [...products])).toBe(owned)
+  })
+
+  it("drops a variant line's product_id, so the step takes its variant's, and keeps a title line's", () => {
+    expect(
+      linesForWorkflow([
+        { variant_id: "variant_p", product_id: "prod_other", quantity: 1, unit_price: 3 },
+        { title: "Jam", product_id: "prod_p", quantity: 1, unit_price: 2 },
+      ])
+    ).toEqual([
+      { variant_id: "variant_p", quantity: 1, unit_price: 3 },
+      { title: "Jam", product_id: "prod_p", quantity: 1, unit_price: 2 },
+    ])
+  })
+})
+
 describe("the POS route", () => {
   it("answers forbidden() for another store's variant, before the workflow", async () => {
     const h = request({ items: [{ variant_id: "variant_f_untracked", quantity: 1, unit_price: 1 }] })
@@ -110,6 +139,22 @@ describe("the POS route", () => {
     } as unknown as MedusaResponse
     await posOrder(h.req, res)
     expect({ statusCode, body }).toEqual({ statusCode: 403, body: { message: "You do not have access to this record.", type: "not_allowed" } })
+  })
+
+  it.each([
+    ["a title line naming another store's product", { title: "Gift", product_id: "prod_f", quantity: 1, unit_price: 0 }],
+    ["the store's own variant line carrying another store's product_id", { variant_id: "variant_p", product_id: "prod_f", quantity: 1, unit_price: 3 }],
+  ])("answers forbidden() for %s, before the workflow", async (_label, line) => {
+    const h = request({ items: [line] })
+    let statusCode = 0
+    const res = {
+      status: (code: number) => {
+        statusCode = code
+        return { json: () => undefined }
+      },
+    } as unknown as MedusaResponse
+    await posOrder(h.req, res)
+    expect(statusCode).toBe(403)
   })
 })
 

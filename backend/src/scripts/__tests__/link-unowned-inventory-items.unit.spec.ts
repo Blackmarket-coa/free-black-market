@@ -36,9 +36,10 @@ describe("planInventoryItemOwners", () => {
       productOfVariant,
       storesOfProduct
     )
+    // With the products that require each item, for the operator to check.
     expect(plan.link).toEqual([
-      { inventory_item_id: "iitem_one", seller_id: "sel_P" },
-      { inventory_item_id: "iitem_two_variants_one_store", seller_id: "sel_P" },
+      { inventory_item_id: "iitem_one", seller_id: "sel_P", product_ids: ["prod_p"] },
+      { inventory_item_id: "iitem_two_variants_one_store", seller_id: "sel_P", product_ids: ["prod_p", "prod_p2"] },
     ])
     expect(plan.leftAlone).toEqual([
       { inventory_item_id: "iitem_deleted_variant", reason: "no live variant of a store's product requires it" },

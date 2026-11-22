@@ -55,7 +55,10 @@ import { getSellerId } from "../quests/_helpers"
  * deleted a location, its seller link and the store's access to its stock
  * (measured). An item or location with no live seller link is nobody's here,
  * the store it may belong to included; scripts/link-unowned-inventory-items.ts
- * links the items whose owner is unambiguous.
+ * links the items whose owner is unambiguous. For items this holds only once
+ * `fix/p0-onboarding-backend` is deployed too: until then a store that names a
+ * never-linked item, or one whose link was dismissed, in a variant of
+ * `POST /vendor/seller-products` gets it linked to itself (measured in review).
  */
 
 /**
