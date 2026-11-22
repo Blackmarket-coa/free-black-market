@@ -722,15 +722,18 @@ medusaIntegrationTestRunner({
 
         // The swap really landed in the window: after the guard's read, inside Mercur's.
         expect(seen.slice(0, 2)).toEqual(["guard read", "mercur cart read"])
-        expect(swap).toEqual({ status: 400, data: { code: MANUAL_PAYMENT_NOT_ALLOWED, type: "not_allowed", message: MANUAL_PAYMENT_SESSION_NOT_ALLOWED_MESSAGE } })
-        // So Mercur authorized the card session the guard saw, which the buyer never confirmed: no order.
+        // The outcome first, so that whatever lets a swap through fails here on what the review measured
+        // (200, 15.00 captured on pp_system_default): no order, no payment on the manual provider, nothing captured.
+        const payments = await container().resolve(Modules.PAYMENT).listPayments({ payment_collection_id: collectionId }, { relations: ["captures"] })
+        expect(payments.map((p: any) => [p.provider_id, num(p.amount), (p.captures ?? []).length]).filter(([provider]: any) => provider === MANUAL)).toEqual([])
         expect(res!.status).not.toBe(200)
         expect(await orderSetsOfCart(cartId)).toEqual([])
-        const payments = await container().resolve(Modules.PAYMENT).listPayments({ payment_collection_id: collectionId }, { relations: ["captures"] })
-        expect(payments.filter((p: any) => p.provider_id === MANUAL)).toEqual([])
         expect(payments.flatMap((p: any) => p.captures ?? [])).toEqual([])
         expect((await sessionsOf(collectionId)).filter(([provider]) => provider === MANUAL)).toEqual([])
         expect(stripe.capture).not.toHaveBeenCalled()
+        // And why: the session was refused when it was asked for, so Mercur authorized the card session the
+        // guard saw, which the buyer never confirmed.
+        expect(swap).toEqual({ status: 400, data: { code: MANUAL_PAYMENT_NOT_ALLOWED, type: "not_allowed", message: MANUAL_PAYMENT_SESSION_NOT_ALLOWED_MESSAGE } })
       })
 
       withStorefront("a manual session opened while the switch was on is still refused at completion (the backstop): 400 before Mercur authorizes anything, and the card then completes", async () => {
