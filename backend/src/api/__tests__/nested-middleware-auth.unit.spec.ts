@@ -7,7 +7,7 @@ import type { NextFunction, Request, Response } from "express"
 import jwt from "jsonwebtoken"
 import { authenticate } from "@medusajs/framework/http"
 import type { MiddlewareRoute, RouteVerb } from "@medusajs/framework/http"
-import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
+import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { PHASE0_FEATURE_FLAGS } from "../../shared/feature-flags"
 import { RESTAURANT_MODULE } from "../../modules/restaurant"
 import { DELIVERY_MODULE } from "../../modules/delivery"
@@ -45,6 +45,7 @@ const { mutualAidMiddlewareRoutes } = require("../store/mutual-aid/_middlewares"
 const { vendorHawalaMiddlewareRoutes } = require("../vendor/hawala/_middlewares") as typeof import("../vendor/hawala/_middlewares")
 const { vendorWellnessMiddlewareRoutes } = require("../vendor/wellness/_middlewares") as typeof import("../vendor/wellness/_middlewares")
 const { deliveryMiddlewareRoutes } = require("../deliveries/[id]/_middlewares") as typeof import("../deliveries/[id]/_middlewares")
+const { storePortalMiddlewareRoutes, LOGIN_UNLINKED } = require("../store/portal/_middlewares") as typeof import("../store/portal/_middlewares")
 
 const httpDir = path.dirname(require.resolve("@medusajs/framework/http"))
 const { MiddlewareFileLoader } = require(path.join(httpDir, "middleware-file-loader")) as {
@@ -68,11 +69,12 @@ type Verb = RouteVerb
 
 const API_DIR = path.resolve(__dirname, "..")
 const JWT_SECRET = "nested-middleware-auth-spec-secret"
-const SURFACES = ["/store/hawala", "/store/collective", "/store/mutual-aid", "/deliveries"]
+const SURFACES = ["/store/hawala", "/store/collective", "/store/mutual-aid", "/deliveries", "/store/portal"]
 
 const FF_POOLS = PHASE0_FEATURE_FLAGS.INVESTMENT_POOLS_V1
 const FF_PARITY = PHASE0_FEATURE_FLAGS.NONPROFIT_PARITY_V1
 const FF_WALLET = PHASE0_FEATURE_FLAGS.CUSTOMER_WALLET_V1
+const FF_PORTAL = PHASE0_FEATURE_FLAGS.UNIFIED_PORTAL_V1
 
 function token(actorType: string, actorId: string): string {
   return jwt.sign(
@@ -156,6 +158,11 @@ const restaurantAdmins: Record<string, { id: string; restaurant: { id: string } 
   radm_1: { id: "radm_1", restaurant: { id: "res_1" } },
 }
 let resolved: string[] = []
+// The portal's live-login check reads the token's auth identity. A customer
+// token here names `authid_<customer id>` (see `token`), and that identity
+// links its customer unless the spec has unlinked it.
+const unlinkedLogins = new Set<string>()
+let identityReads: string[] = []
 
 function scopeFor() {
   return {
@@ -177,6 +184,17 @@ function scopeFor() {
             if (!restaurantAdmins[id]) throw new Error(`RestaurantAdmin with id: ${id} was not found`)
             return restaurantAdmins[id]
           },
+        }
+      }
+      if (key === Modules.AUTH) {
+        return {
+          listAuthIdentities: async ({ id }: { id: string[] }) =>
+            id
+              .filter((authId) => !unlinkedLogins.has(authId))
+              .map((authId) => {
+                identityReads.push(authId)
+                return { id: authId, app_metadata: { customer_id: authId.replace(/^authid_/, "") } }
+              }),
         }
       }
       if (key === DELIVERY_MODULE) {
@@ -253,12 +271,15 @@ afterAll(async () => {
 
 beforeEach(() => {
   resolved = []
+  identityReads = []
+  unlinkedLogins.clear()
 })
 
 afterEach(() => {
   delete process.env[FF_POOLS]
   delete process.env[FF_PARITY]
   delete process.env[FF_WALLET]
+  delete process.env[FF_PORTAL]
 })
 
 async function call(method: Verb, url: string, bearer?: string) {
@@ -291,6 +312,7 @@ describe("the root file, as Medusa loads it, carries every nested route set", ()
     ["vendor/hawala", vendorHawalaMiddlewareRoutes],
     ["vendor/wellness", vendorWellnessMiddlewareRoutes],
     ["deliveries/[id]", deliveryMiddlewareRoutes],
+    ["store/portal", storePortalMiddlewareRoutes],
   ]
 
   it.each(sets)("%s: every middleware is registered with its matcher and verbs", (_name, routes) => {
@@ -757,7 +779,10 @@ describe("rate limiters: present where declared, with the declared budgets", () 
       .map((chunk) => chunk.match(/keyPrefix: "([^"]+)"/)?.[1])
     // 26th: storeReportRateLimiter, "store-report" (anonymous seller and
     // listing reports; seller-reports/__tests__/rate-limit.unit.spec.ts).
-    expect(prefixes.length).toBe(26)
+    // 27th and 28th: storePortalRateLimiter, "store-portal", and
+    // storePortalApplyRateLimiter, "store-portal-apply" (the unified portal;
+    // the /store/portal describe below).
+    expect(prefixes.length).toBe(28)
     expect(prefixes).not.toContain(undefined)
     expect(new Set(prefixes).size).toBe(prefixes.length)
   })
@@ -779,5 +804,146 @@ describe("rate limiters: present where declared, with the declared budgets", () 
     expect((await call("POST", "/store/hawala/withdraw", a)).status).toBe(200)
     // The contributions route's standardRateLimiter bucket is untouched.
     expect((await call("POST", "/store/hawala/pools/pool_1/contributions", a)).status).toBe(200)
+  })
+})
+
+// ===========================================================================
+describe("/store/portal: FF_UNIFIED_PORTAL_V1 first, then a customer bearer, then the live login, then limiters", () => {
+  // Written out by hand: every portal route file and verb
+  // (docs/contracts/unified-portal-v1.md).
+  const PORTAL: [string, Verb][] = [
+    ["/store/portal/context", "GET"],
+    ["/store/portal/build", "GET"],
+    ["/store/portal/build", "PUT"],
+    ["/store/portal/build/apply", "POST"],
+  ]
+  const DISABLED = {
+    status: 404,
+    body: { type: "feature_disabled", message: "Feature flag FF_UNIFIED_PORTAL_V1 is disabled" },
+  }
+  const unregistered = (authId: string) =>
+    jwt.sign({ actor_id: "", actor_type: "customer", auth_identity_id: authId, app_metadata: {}, user_metadata: {} }, JWT_SECRET)
+
+  it("one method-less /store/portal entry (the sorter's global bucket) runs the flag, then authenticate, then the live login", () => {
+    const gated = storePortalMiddlewareRoutes.filter((r) => verbsOf(r) === undefined)
+    expect(gated.map((r) => r.matcher)).toEqual(["/store/portal"])
+    const [flag, auth, live, ...rest] = gated[0].middlewares ?? []
+    expect((flag as { name?: string }).name).toBe("requireFeatureFlag")
+    expect(isAuthenticate(auth)).toBe(true)
+    expect((live as { name?: string }).name).toBe("requireLivePortalLogin")
+    expect(rest).toEqual([])
+    // Every portal route is under it and points at a real route file exporting
+    // the verb, and that is every route file under /store/portal.
+    for (const [matcher, verb] of PORTAL) {
+      expect(matcher.startsWith("/store/portal/")).toBe(true)
+      expect(exportedVerbs(routeFileForMatcher(matcher))).toContain(verb)
+    }
+    const files = routeFilesUnder("/store/portal").flatMap((r) => exportedVerbs(r.file).map((v) => `${v} ${r.matcher}`))
+    expect(files.sort()).toEqual(PORTAL.map(([m, v]) => `${v} ${m}`).sort())
+  })
+
+  it("each route's limiter is the declared one, verb-specific, in the middleware Medusa loads", () => {
+    const expected: [string, Verb, keyof typeof limiters][] = [
+      ["/store/portal/context", "GET", "storePortalRateLimiter"],
+      ["/store/portal/build", "GET", "storePortalRateLimiter"],
+      ["/store/portal/build", "PUT", "storePortalRateLimiter"],
+      ["/store/portal/build/apply", "POST", "storePortalApplyRateLimiter"],
+    ]
+    for (const [matcher, verb, name] of expected) {
+      const limiter: unknown = limiters[name]
+      expect(typeof limiter).toBe("function")
+      const hit = loaded.find((l) => l.matcher === matcher && JSON.stringify(l.methods) === JSON.stringify([verb]) && l.handler === limiter)
+      expect({ matcher, verb, found: !!hit }).toEqual({ matcher, verb, found: true })
+    }
+    // No portal limiter anywhere else, and nothing else on the portal.
+    const portalLimiters = new Set<unknown>([limiters.storePortalRateLimiter, limiters.storePortalApplyRateLimiter])
+    expect(loaded.filter((l) => portalLimiters.has(l.handler)).length).toBe(4)
+  })
+
+  it("budgets: 120 a minute on the context and the build, 10 on apply, keyed per actor and path, with their own prefixes", () => {
+    const src = fs.readFileSync(path.resolve(__dirname, "../../shared/rate-limiter.ts"), "utf8")
+    const budget = (name: string) => {
+      const m = src.match(
+        new RegExp(`export const ${name} = createRateLimiter\\(\\{\\s*windowMs: ([\\d_]+),\\s*max: (\\d+),\\s*keyPrefix: "([^"]+)",\\s*keyGenerator: actorPathRateLimitKey,`)
+      )
+      expect(m).not.toBeNull()
+      return { windowMs: Number(m![1].replace(/_/g, "")), max: Number(m![2]), keyPrefix: m![3] }
+    }
+    expect(budget("storePortalRateLimiter")).toEqual({ windowMs: 60_000, max: 120, keyPrefix: "store-portal" })
+    expect(budget("storePortalApplyRateLimiter")).toEqual({ windowMs: 60_000, max: 10, keyPrefix: "store-portal-apply" })
+    const prefixes = [...src.matchAll(/keyPrefix: "([^"]+)"/g)].map((m) => m[1])
+    expect(prefixes.filter((p) => p === "store-portal" || p === "store-portal-apply")).toEqual(["store-portal", "store-portal-apply"])
+  })
+
+  it.each(PORTAL)("%s %s with the flag off: the same 404 feature_disabled anonymous, as a seller and as a customer; no login is read", async (matcher, verb) => {
+    const anon = await call(verb, matcher)
+    const seller = await call(verb, matcher, token("seller", "sel_p"))
+    const customer = await call(verb, matcher, token("customer", "cus_p_off"))
+    expect(anon).toEqual(DISABLED)
+    expect(seller).toEqual(anon)
+    expect(customer).toEqual(anon)
+    expect(identityReads).toEqual([])
+  })
+
+  it.each(PORTAL)("%s %s with the flag on: 401 anonymous, as a seller, and for an unregistered customer token", async (matcher, verb) => {
+    process.env[FF_PORTAL] = "true"
+    expect(await call(verb, matcher)).toEqual({ status: 401, body: { message: "Unauthorized" } })
+    expect(await call(verb, matcher, token("seller", "sel_p"))).toEqual({ status: 401, body: { message: "Unauthorized" } })
+    expect(await call(verb, matcher, unregistered("authid_new"))).toEqual({ status: 401, body: { message: "Unauthorized" } })
+    expect(identityReads).toEqual([])
+  })
+
+  it.each(PORTAL)("%s %s with the flag on: a customer whose login no longer links it gets 401 login_unlinked; the handler is not reached", async (matcher, verb) => {
+    process.env[FF_PORTAL] = "true"
+    unlinkedLogins.add("authid_cus_gone")
+    expect(await call(verb, matcher, token("customer", "cus_gone"))).toEqual({ status: 401, body: { ...LOGIN_UNLINKED } })
+  })
+
+  it.each(PORTAL)("%s %s with the flag on and a live login: reached as the customer, after one identity read", async (matcher, verb) => {
+    process.env[FF_PORTAL] = "true"
+    const res = await call(verb, matcher, token("customer", "cus_live"))
+    expect(res).toEqual({ status: 200, body: { reached: `${verb} ${matcher}`, actor: "cus_live" } })
+    expect(identityReads).toEqual(["authid_cus_live"])
+  })
+
+  it("only the literal string \"true\" opens it", async () => {
+    for (const v of ["1", "TRUE", "yes", ""]) {
+      process.env[FF_PORTAL] = v
+      expect(await call("GET", "/store/portal/context", token("customer", "cus_lit"))).toEqual(DISABLED)
+    }
+  })
+
+  it("the context allows 120 a minute per actor; the build's GET and PUT share one 120 bucket; apply allows 10", async () => {
+    process.env[FF_PORTAL] = "true"
+    const who = token("customer", "cus_budget")
+    const context: number[] = []
+    for (let i = 0; i < 121; i++) context.push((await call("GET", "/store/portal/context", who)).status)
+    expect(context.slice(0, 120)).toEqual(Array(120).fill(200))
+    expect(context[120]).toBe(429)
+
+    const build: number[] = []
+    for (let i = 0; i < 60; i++) build.push((await call("GET", "/store/portal/build", who)).status)
+    for (let i = 0; i < 61; i++) build.push((await call("PUT", "/store/portal/build", who)).status)
+    expect(build.slice(0, 120)).toEqual(Array(120).fill(200))
+    expect(build[120]).toBe(429)
+
+    const apply: number[] = []
+    for (let i = 0; i < 11; i++) apply.push((await call("POST", "/store/portal/build/apply", who)).status)
+    expect(apply).toEqual([...Array(10).fill(200), 429])
+
+    // Another customer's buckets are their own.
+    expect((await call("POST", "/store/portal/build/apply", token("customer", "cus_budget_2"))).status).toBe(200)
+  })
+
+  it("a request refused by the flag or by the live login spends no budget", async () => {
+    const who = token("customer", "cus_refused")
+    for (let i = 0; i < 12; i++) expect((await call("POST", "/store/portal/build/apply", who)).status).toBe(404)
+    process.env[FF_PORTAL] = "true"
+    unlinkedLogins.add("authid_cus_refused")
+    for (let i = 0; i < 12; i++) expect((await call("POST", "/store/portal/build/apply", who)).status).toBe(401)
+    unlinkedLogins.delete("authid_cus_refused")
+    const apply: number[] = []
+    for (let i = 0; i < 11; i++) apply.push((await call("POST", "/store/portal/build/apply", who)).status)
+    expect(apply).toEqual([...Array(10).fill(200), 429])
   })
 })

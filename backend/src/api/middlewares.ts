@@ -58,6 +58,7 @@ import { ensureSellerContext } from "./vendor/_middlewares";
 import { deliveryMiddlewareRoutes } from "./deliveries/[id]/_middlewares";
 import { storeCollectiveMiddlewareRoutes } from "./store/collective/_middlewares";
 import { storeHawalaMiddlewareRoutes } from "./store/hawala/_middlewares";
+import { storePortalMiddlewareRoutes } from "./store/portal/_middlewares";
 import { mutualAidMiddlewareRoutes } from "./store/mutual-aid/_middlewares";
 import { storePublicFieldsMiddlewares } from "./middlewares/store-public-fields";
 import { vendorHawalaMiddlewareRoutes } from "./vendor/hawala/_middlewares";
@@ -1285,6 +1286,10 @@ export default defineMiddlewares({
     // also 401s). Deliveries: the only auth `/deliveries/:id/*` has — it is
     // outside every framework default.
     ...storeHawalaMiddlewareRoutes,
+    // The unified member portal (docs/contracts/unified-portal-v1.md):
+    // FF_UNIFIED_PORTAL_V1 first, then a customer bearer, then the live-login
+    // check, then the per-actor limiters (store/portal/_middlewares.ts).
+    ...storePortalMiddlewareRoutes,
     ...vendorHawalaMiddlewareRoutes,
     ...vendorWellnessMiddlewareRoutes,
     ...storeCollectiveMiddlewareRoutes,

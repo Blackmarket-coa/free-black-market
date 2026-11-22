@@ -754,6 +754,28 @@ export const storeHawalaReadRateLimiter = createRateLimiter({
   keyGenerator: actorPathRateLimitKey,
 })
 
+/**
+ * The unified member portal (docs/contracts/unified-portal-v1.md §1): the
+ * context and the build, 120 per minute per actor per endpoint. The key is the
+ * path, so `GET` and `PUT /store/portal/build` share one bucket. Every portal
+ * route requires a customer, so the key is always the actor, never the
+ * storefront server's address (SD-58).
+ */
+export const storePortalRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 120,
+  keyPrefix: "store-portal",
+  keyGenerator: actorPathRateLimitKey,
+})
+
+/** Applying a portal build (`POST /store/portal/build/apply`): 10 per minute per actor. */
+export const storePortalApplyRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 10,
+  keyPrefix: "store-portal-apply",
+  keyGenerator: actorPathRateLimitKey,
+})
+
 /** Vendor payouts, advances, payments and pool withdrawals: 5 per minute. */
 export const vendorHawalaMoneyRateLimiter = createRateLimiter({
   windowMs: 60_000,
