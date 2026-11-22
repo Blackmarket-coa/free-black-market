@@ -167,6 +167,9 @@ export function planPosInventoryAdjustments(
   return { adjustments, skipped }
 }
 
+/** The channel stamp every POS order carries in `metadata.order_channel`. */
+export const POS_ORDER_CHANNEL = "pos"
+
 /**
  * Order-level metadata for a POS sale. The `order_channel: "pos"` stamp is
  * what the `attribute-channel-on-placed` subscriber picks up; the pos_*
@@ -178,7 +181,7 @@ export function buildPosOrderMetadata(args: {
   note?: string | null
 }): Record<string, unknown> {
   return {
-    order_channel: "pos",
+    order_channel: POS_ORDER_CHANNEL,
     pos_seller_id: args.seller_id,
     pos_payment_method: args.payment_method || "cash",
     ...(args.note ? { pos_note: args.note } : {}),

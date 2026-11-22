@@ -32,6 +32,16 @@ describe("vendor pos orders — auth + validation", () => {
     expect(res.body.type).toBe("invalid_request")
   })
 
+  it.each([["a customer id", "cus_1"], ["null", null]])("400s on customer_id (%s): a counter sale is not attached to a customer account", async (_label, customerId) => {
+    // No scope: the refusal comes before any read.
+    const req: any = { body: { items: [{ title: "Coffee", unit_price: 100 }], customer_id: customerId, email: "buyer@example.com" }, ...gateResolved }
+    const res = createRes()
+    await POST(req, res)
+    expect(res.statusCode).toBe(400)
+    expect(res.body.type).toBe("invalid_request")
+    expect(res.body.message).toMatch(/customer_id is not accepted/)
+  })
+
   it("400s when an item has neither variant_id nor title", async () => {
     const req: any = {
       body: { items: [{ unit_price: 100 }] },

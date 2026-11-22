@@ -4,6 +4,7 @@ import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { createSellerWorkflow } from "@mercurjs/b2c-core/workflows"
 import { ENTITLEMENT_MODULE } from "../../src/modules/entitlement"
+import { HAWALA_LEDGER_MODULE } from "../../src/modules/hawala-ledger"
 import { LISTING_TYPE_MODULE } from "../../src/modules/listing-type"
 import { TICKET_BOOKING_MODULE } from "../../src/modules/ticket-booking"
 import { linkUnownedInventoryItems } from "../../src/scripts/link-unowned-inventory-items"
@@ -444,7 +445,8 @@ medusaIntegrationTestRunner({
 
         const attacks: Attack[] = [
           ["a title line naming F's one-of-a-kind product", () => sale({ items: [{ title: "Gift", product_id: fUnique.productId, quantity: 1, unit_price: 0 }] }, p.owner)],
-          ["a title line naming F's entitlement product, for a customer P picked", () => sale({ items: [{ title: "Course", product_id: fGated.productId, quantity: 1, unit_price: 0 }], customer_id: customer.id }, p.member)],
+          // The review's case named a customer too; customer_id is now refused on its own (next test).
+          ["a title line naming F's entitlement product, to the customer's address", () => sale({ items: [{ title: "Course", product_id: fGated.productId, quantity: 1, unit_price: 0 }], email: customer.email }, p.member)],
           ["P's own variant line carrying F's product_id", () => sale({ items: [{ variant_id: pStocked.variantId, product_id: fUnique.productId, quantity: 1, unit_price: 3 }] }, p.owner)],
           ["a title line naming a product that does not exist", () => sale({ items: [{ title: "Ghost", product_id: "prod_does_not_exist", quantity: 1, unit_price: 1 }] }, p.owner)],
         ]
@@ -473,6 +475,53 @@ medusaIntegrationTestRunner({
         expect(own.status).toBe(201)
         expect(await linesOf(own.data.order.id)).toEqual([[null, pOther.productId], [pStocked.variantId, pStocked.productId]].sort())
         expect(await liveLevel(pItem, pLoc)).toMatchObject({ stocked: 8 })
+      })
+
+      it("a counter sale names no customer account: customer_id is refused before anything is written; with only an email the order has no customer, nothing reaches the customer, and nothing settles through the ledger", async () => {
+        const p = await team(`POS Customer P ${uid()}`)
+        const notifications = container().resolve(Modules.NOTIFICATION)
+        const sent: Array<{ to?: string; receiver_id?: string | null; template?: string }> = []
+        jest.spyOn(notifications, "createNotifications").mockImplementation(async (arg: unknown) => {
+          sent.push(...((Array.isArray(arg) ? arg : [arg]) as typeof sent))
+          return [] as never
+        })
+        const [product] = await container()
+          .resolve(Modules.PRODUCT)
+          .createProducts([{ title: `Perk ${uid()}`, status: "published", options: [{ title: "Size", values: ["One"] }], variants: [{ title: "One", options: { Size: "One" }, manage_inventory: false }] }])
+        await link().create({ [SELLER_MODULE]: { seller_id: p.store.id }, [Modules.PRODUCT]: { product_id: product.id } })
+        const entitlements = container().resolve(ENTITLEMENT_MODULE)
+        await entitlements.createEntitlementGrantRules([{ seller_id: p.store.id, product_id: product.id, feature_key: `perk-${uid()}`, kind: "digital" }])
+        const [stranger] = await container().resolve(Modules.CUSTOMER).createCustomers([{ email: `stranger-${uid()}@example.com` }])
+        const receipt = `receipt-${uid()}@example.org`
+        const line = { title: "Perk", product_id: product.id, quantity: 1, unit_price: 250000 }
+        const ordersBefore = await orderCount()
+        const xpOf = async (customerId: string) =>
+          Number((await pg().raw(`SELECT count(*)::int AS n FROM xp_event WHERE customer_id = ?`, [customerId])).rows[0].n)
+
+        const attempts: Attack[] = [
+          ["a customer P picked, with another address", () => api.post("/vendor/pos/orders", { items: [line], customer_id: stranger.id, email: receipt }, bearer(p.owner))],
+          ["a customer id naming nothing", () => api.post("/vendor/pos/orders", { items: [line], customer_id: "cus_does_not_exist" }, bearer(p.member))],
+          ["customer_id null", () => api.post("/vendor/pos/orders", { items: [line], customer_id: null }, bearer(p.owner))],
+        ]
+        const outcomes = await outcomesOf(attempts)
+        expect(outcomes.map(({ label, status, body }) => ({ label, status, type: (body as { type?: string })?.type }))).toEqual(
+          attempts.map(([label]) => ({ label, status: 400, type: "invalid_request" }))
+        )
+        expect(await orderCount()).toBe(ordersBefore)
+
+        // The panel's own shape: an email for the receipt, no customer.
+        const sale = await call(api.post("/vendor/pos/orders", { items: [line], email: receipt, payment_method: "cash" }, bearer(p.member)))
+        expect(sale.status).toBe(201)
+        const orderId: string = sale.data.order.id
+        const { data: orders } = await query().graph({ entity: "order", fields: ["customer_id", "email", "metadata"], filters: { id: orderId } })
+        expect({ customer: orders[0].customer_id, email: orders[0].email, channel: orders[0].metadata?.order_channel }).toEqual({ customer: null, email: receipt, channel: "pos" })
+        // Give order.placed subscribers time to act.
+        const end = Date.now() + 3000
+        while (Date.now() < end && !sent.some((n) => n.to === receipt)) await new Promise((resolve) => setTimeout(resolve, 250))
+        expect(await entitlements.listEntitlements({ customer_id: stranger.id })).toEqual([])
+        expect(await xpOf(stranger.id)).toBe(0)
+        expect(sent.filter((n) => n.receiver_id === stranger.id)).toEqual([])
+        expect(await container().resolve(HAWALA_LEDGER_MODULE).listLedgerEntries({ order_id: orderId })).toEqual([])
       })
     })
 

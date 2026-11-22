@@ -28,6 +28,8 @@ import {
 } from "../lib/card-order-settlement"
 import { reconcileCardOrder } from "../lib/card-order-reconcile"
 import { featureFlagState } from "../shared/feature-flags"
+import { Modules } from "@medusajs/framework/utils"
+import { POS_ORDER_CHANNEL } from "../workflows/pos/pos-helpers"
 import {
   isConsignmentSplitLive,
   resolveOrderConsignment,
@@ -77,6 +79,19 @@ export default async function hawalaOrderPaymentSubscriber({
 }: SubscriberArgs<{ id: string }>) {
   const orderId = event.data.id
 
+  // A counter sale (`POST /vendor/pos/orders`, `metadata.order_channel:
+  // "pos"`) is paid in person, so nothing of it settles through FBM's ledger,
+  // on either path below. Today the wallet path throws on every order
+  // (SD-39), so this changes nothing yet; it must hold before that is fixed,
+  // or a POS order naming a customer would debit the customer's wallet for a
+  // sale paid at the counter (Posture A). The POS route also refuses a
+  // customer_id now. A failed read falls through to the paths below, which
+  // read the order themselves.
+  if (await isCounterSale(container, orderId)) {
+    log.info(`[Hawala] Order ${orderId} is a counter sale (pos), paid in person; nothing settles through the ledger`)
+    return
+  }
+
   // SD-36 (FF_CARD_ORDER_LEDGER_V1, hawala-ledger/card-clearing.ts). With the
   // flag off nothing here runs — no extra read — and settlement is exactly
   // the old path. On: an order paid through FBM's own Stripe account settles
@@ -106,6 +121,23 @@ export default async function hawalaOrderPaymentSubscriber({
   }
 
   await settleOrderPayment(container, orderId, { funding: "wallet" })
+}
+
+/** True when the order carries the POS channel stamp. False when it cannot be read. */
+export async function isCounterSale(
+  container: SubscriberArgs<{ id: string }>["container"],
+  orderId: string
+): Promise<boolean> {
+  try {
+    const orders = container.resolve(Modules.ORDER) as {
+      retrieveOrder: (id: string, config?: { select?: string[] }) => Promise<{ metadata?: Record<string, unknown> | null } | null>
+    }
+    const order = await orders.retrieveOrder(orderId, { select: ["id", "metadata"] })
+    return order?.metadata?.order_channel === POS_ORDER_CHANNEL
+  } catch (error) {
+    log.warn(`[Hawala] Could not read whether order ${orderId} is a counter sale; settling as usual:`, error)
+    return false
+  }
 }
 
 export function cardOrderLedgerEnabled(): boolean {

@@ -24,7 +24,6 @@ const Schema = z.object({
   currency_code: z.string().length(3).optional(),
   region_id: z.string().optional(),
   sales_channel_id: z.string().optional(),
-  customer_id: z.string().optional(),
   email: z.string().email().optional(),
   payment_method: z.enum(["cash", "manual", "card", "other"]).default("cash"),
   note: z.string().max(2000).optional(),
@@ -47,6 +46,19 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
   const sellerId = await getSellerId(req)
   if (!sellerId) {
     return res.status(401).json({ message: "Unauthorized", type: "unauthorized" })
+  }
+
+  // A counter sale is not attached to a customer account. The panel's POS
+  // never sends one; with it, a vendor gave any customer, or an id naming
+  // nobody, its entitlements, XP for any total, and an FBM confirmation
+  // keyed to that customer (measured in review). `email` stays, for the
+  // receipt.
+  const body = req.body
+  if (body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "customer_id")) {
+    return res.status(400).json({
+      message: "A counter sale is not attached to a customer account: customer_id is not accepted. Send email for the receipt.",
+      type: "invalid_request",
+    })
   }
 
   const parsed = Schema.safeParse(req.body ?? {})
@@ -76,7 +88,6 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
         currency_code: parsed.data.currency_code,
         region_id: parsed.data.region_id,
         sales_channel_id: parsed.data.sales_channel_id,
-        customer_id: parsed.data.customer_id,
         email: parsed.data.email,
         payment_method: parsed.data.payment_method,
         note: parsed.data.note,
