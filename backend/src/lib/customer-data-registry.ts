@@ -322,6 +322,24 @@ export const CUSTOMER_DATA_REGISTRY: CustomerDataEntry[] = [
   // A 15-minute bearer link to the Blackout subscription manage page: hashes
   // and timestamps only, nothing anyone else depends on, useless once expired.
   { entity: "blackout_manage_session", module: "marketplace-listing", label: "Blackout subscription manage links", action: "delete" },
+  // The unified member portal (docs/contracts/unified-portal-v1.md): the
+  // member's survey answers and the portal layouts they applied. Read by the
+  // portal routes for that member alone; a filed seller application copies
+  // what it needs into its own request row, so nothing else depends on these.
+  {
+    entity: "portal_build",
+    module: "portal-build",
+    label: "Member portal survey draft",
+    action: "delete",
+    basis: "The member's own survey answers, read only by the portal routes for that member; nothing else depends on them.",
+  },
+  {
+    entity: "portal_build_version",
+    module: "portal-build",
+    label: "Member portal builds applied",
+    action: "delete",
+    basis: "Snapshots of the member's own applied portal builds; they configure only that member's portal, and a seller application keeps its own copy of what it was filed with.",
+  },
 
   // Old password hashes: one row per password change, written by the reuse
   // check on /auth/*/emailpass/update (api/middlewares/password-history.ts),
