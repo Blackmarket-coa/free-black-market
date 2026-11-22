@@ -1,5 +1,5 @@
 import { MedusaError } from "@medusajs/framework/utils"
-import { DISPLAY_NAME_MAX, missingForApply, parsePortalAnswers, safeParsePortalAnswers } from "../answers"
+import { DISPLAY_NAME_MAX, missingForApply, parsePortalAnswers, safeParsePortalAnswers, salvagePortalAnswers } from "../answers"
 
 /**
  * The draft answers are the only shape `portal_build.draft_answers` may hold
@@ -107,5 +107,76 @@ describe("portal draft answers", () => {
     expect(missingForApply({ goals: { others: ["grow_or_make"] } })).toEqual(["goals.main"])
     expect(missingForApply({ goals: { main: "get_needs_met" } })).toEqual([])
     expect(missingForApply({ goals: { main: "grow_or_make" }, resources: { selected: [] } })).toEqual([])
+  })
+
+  describe("reading a stored draft that no longer fits the vocabulary (salvagePortalAnswers)", () => {
+    it("returns valid answers unchanged and canonical, with nothing dropped", () => {
+      expect(salvagePortalAnswers({ resources: { selected: ["time", "land"] }, goals: { main: "organize" } })).toEqual({
+        answers: { resources: { selected: ["land", "time"] }, goals: { main: "organize" } },
+        dropped: [],
+      })
+    })
+
+    it("drops only what the vocabulary no longer has, keeping the rest of each field", () => {
+      const stored = {
+        goals: { main: "get_rich", others: ["grow_or_make", "retired_goal", "grow_or_make"] },
+        resources: { selected: ["land", "vibes", "time"], unsure: "maybe" },
+        participation: { time: "forever", selling_with: "with_others" },
+        stall: { playbook: "harvest", roles: ["cycle", "empire"] },
+        display_name: "Okra Queen",
+        xp: 10,
+      }
+      expect(salvagePortalAnswers(stored)).toEqual({
+        answers: {
+          goals: { others: ["grow_or_make"] },
+          resources: { selected: ["land", "time"] },
+          participation: { selling_with: "with_others" },
+          stall: { playbook: "harvest", roles: ["cycle"] },
+          display_name: "Okra Queen",
+        },
+        dropped: [
+          "goals.main",
+          "goals.others",
+          "participation.time",
+          "resources.selected",
+          "resources.unsure",
+          "stall.roles",
+          "xp",
+        ],
+      })
+    })
+
+    it("drops a stall choice whose playbook no longer exists, and other goals that repeat the main one", () => {
+      expect(salvagePortalAnswers({ goals: { main: "trade_goods", others: ["trade_goods", "organize"] }, stall: { playbook: "empire", roles: ["stall"] } })).toEqual({
+        answers: { goals: { main: "trade_goods", others: ["organize"] } },
+        dropped: ["goals.others", "stall.playbook"],
+      })
+    })
+
+    it("drops unknown nested fields and fields of the wrong shape", () => {
+      expect(salvagePortalAnswers({ goals: "grow", resources: { selected: "land", extra: 1 }, display_name: "two\nlines" })).toEqual({
+        answers: { resources: {} },
+        dropped: ["display_name", "goals", "resources.extra", "resources.selected"],
+      })
+    })
+
+    it("drops a stall choice that names no playbook", () => {
+      expect(salvagePortalAnswers({ goals: { main: "trade_goods" }, stall: { roles: ["stall"] } })).toEqual({
+        answers: { goals: { main: "trade_goods" } },
+        dropped: ["stall"],
+      })
+    })
+
+    it("reads something that is not an object as no answers", () => {
+      for (const stored of [null, "grow_or_make", ["land"], 7]) {
+        expect(salvagePortalAnswers(stored)).toEqual({ answers: {}, dropped: ["answers"] })
+      }
+    })
+
+    it("names paths, never values, and what it keeps passes the strict schema", () => {
+      const result = salvagePortalAnswers({ goals: { main: "my-secret-goal" }, display_name: "Jordan of 14B Elm\u0007" })
+      expect(JSON.stringify(result.dropped)).not.toMatch(/secret|Jordan/)
+      expect(safeParsePortalAnswers(result.answers)).toEqual({ ok: true, answers: result.answers })
+    })
   })
 })

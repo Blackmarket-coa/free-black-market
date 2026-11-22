@@ -1,5 +1,5 @@
 import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
-import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
+import { ContainerRegistrationKeys, MedusaError, Modules } from "@medusajs/framework/utils"
 import { PORTAL_BUILD_MODULE } from "../../src/modules/portal-build"
 import type PortalBuildModuleService from "../../src/modules/portal-build/service"
 import { parsePortalAnswers, type PortalAnswersInput } from "../../src/modules/portal-build/answers"
@@ -390,12 +390,96 @@ medusaIntegrationTestRunner({
           ["createPortalBuildVersions", { customer_id: customer }],
           ["updatePortalBuilds", { id: applied.version.id, draft_revision: 0 }],
           ["softDeletePortalBuilds", [applied.version.id]],
+          ["deletePortalBuilds", [applied.version.id]],
         ] as const) {
           const error = (await rejection(generated[method](arg))) as unknown as MedusaError
           expect([method, error.type]).toEqual([method, MedusaError.Types.NOT_ALLOWED])
         }
         const row = (await pg().raw(`SELECT "version", "deleted_at" FROM "portal_build_version" WHERE "id" = ?`, [applied.version.id])).rows[0]
         expect(row).toEqual({ version: 1, deleted_at: null })
+      })
+
+      it("two customers with the same answers and the same key each get their own version, and only their own answers", async () => {
+        // The key is scoped per customer: B's apply must not find A's version
+        // under the same key, even when B's fingerprint matches it exactly.
+        const svc = service()
+        const a = newCustomer()
+        const b = newCustomer()
+        const key = newKey()
+        const answersA = { goals: { main: "grow_or_make" as const }, display_name: "Private A" }
+        const answersB = { goals: { main: "grow_or_make" as const }, display_name: "Private B" }
+        const digest = digestOf(answersA)
+        expect(digestOf(answersB)).toBe(digest)
+        await svc.saveDraft(a, { base_revision: 0, answers: answersA })
+        await svc.saveDraft(b, { base_revision: 0, answers: answersB })
+        const ra = await svc.applyDraft(a, { revision: 1, preview_digest: digest, idempotency_key: key })
+        const rb = await svc.applyDraft(b, { revision: 1, preview_digest: digest, idempotency_key: key })
+        expect(ra).toMatchObject({ ok: true, replayed: false, version: { customer_id: a, answers: { display_name: "Private A" } } })
+        expect(rb).toMatchObject({ ok: true, replayed: false, version: { customer_id: b, answers: { display_name: "Private B" } } })
+        expect(await versionCount(a)).toBe(1)
+        expect(await versionCount(b)).toBe(1)
+      })
+
+      it("each customer's applied version is their own, though another customer applied the same number first", async () => {
+        const first = await appliedOnce()
+        const second = await appliedOnce()
+        const read = await second.svc.retrieveForCustomer(second.customer)
+        expect(read.applied?.customer_id).toBe(second.customer)
+        expect(read.applied?.id).toBe(second.applied.version.id)
+        expect((await first.svc.retrieveForCustomer(first.customer)).applied?.customer_id).toBe(first.customer)
+      })
+
+      it("apply leaves the draft's updated_at alone", async () => {
+        const customer = newCustomer()
+        const svc = service()
+        await svc.saveDraft(customer, { base_revision: 0, answers: SELLER_ANSWERS })
+        const before = (await pg().raw(`SELECT "updated_at" FROM "portal_build" WHERE "customer_id" = ?`, [customer])).rows[0]
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        const applied = await svc.applyDraft(customer, { revision: 1, preview_digest: digestOf(SELLER_ANSWERS), idempotency_key: newKey() })
+        expect(applied.ok).toBe(true)
+        const after = (await pg().raw(`SELECT "updated_at", "applied_version" FROM "portal_build" WHERE "customer_id" = ?`, [customer])).rows[0]
+        expect(after).toEqual({ updated_at: before.updated_at, applied_version: 1 })
+      })
+
+      it("applies a stored draft the vocabulary has partly outgrown, without the values it no longer has", async () => {
+        const customer = newCustomer()
+        const svc = service()
+        await svc.saveDraft(customer, { base_revision: 0, answers: SELLER_ANSWERS })
+        // As if a resource key and a time answer had since been retired.
+        await pg().raw(
+          `UPDATE "portal_build" SET "draft_answers" = jsonb_set(jsonb_set("draft_answers", '{resources,selected}', '["land","retired_key"]'), '{participation,time}', '"forever"') WHERE "customer_id" = ?`,
+          [customer]
+        )
+        const remaining = { ...SELLER_ANSWERS, resources: { selected: ["land" as const] }, participation: { selling_with: "with_others" as const } }
+        const applied = await svc.applyDraft(customer, { revision: 1, preview_digest: digestOf(remaining), idempotency_key: newKey() })
+        expect(applied).toMatchObject({ ok: true, replayed: false })
+        if (!applied.ok) throw new Error("unreachable")
+        expect(applied.version.answers).toEqual(parsePortalAnswers(remaining))
+      })
+
+      it("refuses a save once the customer record carries the deletion's marker, and writes nothing", async () => {
+        const svc = service()
+        const [closing] = await container().resolve<{ createCustomers: (d: unknown[]) => Promise<Array<{ id: string }>> }>(Modules.CUSTOMER).createCustomers([
+          { email: `closing-${uid()}@example.com` },
+        ])
+        const [closed] = await container().resolve<{ createCustomers: (d: unknown[]) => Promise<Array<{ id: string }>> }>(Modules.CUSTOMER).createCustomers([
+          { email: `closed-${uid()}@example.com` },
+        ])
+        // One with a draft already, one without: the deletion's step 2 then marks both.
+        expect((await svc.saveDraft(closing.id, { base_revision: 0, answers: SELLER_ANSWERS })).ok).toBe(true)
+        const customers = container().resolve<{ updateCustomers: (id: string, d: unknown) => Promise<unknown> }>(Modules.CUSTOMER)
+        for (const id of [closing.id, closed.id]) {
+          await customers.updateCustomers(id, { metadata: { deleted_at: new Date().toISOString(), deletion_reason: "customer_self_service" } })
+        }
+        expect(await svc.saveDraft(closed.id, { base_revision: 0, answers: SELLER_ANSWERS })).toEqual({ ok: false, reason: "account_closed" })
+        expect(await svc.saveDraft(closing.id, { base_revision: 1, answers: {} })).toEqual({ ok: false, reason: "account_closed" })
+        const rows = await pg().raw(`SELECT "customer_id", "draft_revision" FROM "portal_build" WHERE "customer_id" IN (?, ?)`, [closing.id, closed.id])
+        expect(rows.rows).toEqual([{ customer_id: closing.id, draft_revision: 1 }])
+        // A live customer row is not refused.
+        const [live] = await container().resolve<{ createCustomers: (d: unknown[]) => Promise<Array<{ id: string }>> }>(Modules.CUSTOMER).createCustomers([
+          { email: `live-${uid()}@example.com` },
+        ])
+        expect((await svc.saveDraft(live.id, { base_revision: 0, answers: {} })).ok).toBe(true)
       })
 
       it("shows a build only to its own customer", async () => {

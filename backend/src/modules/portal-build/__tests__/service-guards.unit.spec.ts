@@ -80,6 +80,7 @@ describe("portal build service, without a database", () => {
     "updatePortalBuilds",
     "softDeletePortalBuilds",
     "restorePortalBuilds",
+    "deletePortalBuilds",
     "createPortalBuildVersions",
     "updatePortalBuildVersions",
     "softDeletePortalBuildVersions",

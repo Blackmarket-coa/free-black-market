@@ -326,6 +326,13 @@ export const CUSTOMER_DATA_REGISTRY: CustomerDataEntry[] = [
   // member's survey answers and the portal layouts they applied. Read by the
   // portal routes for that member alone; a filed seller application copies
   // what it needs into its own request row, so nothing else depends on these.
+  //
+  // Soft-deleted rows: the export reads these through Query, which leaves out
+  // soft-deleted rows, while the erasure's SQL DELETE removes them too. The
+  // portal-build service refuses every soft delete and restore, so none should
+  // exist; one written by SQL would be erased but not exported (measured by
+  // the C0/B1 review: export 1 row, erasure 2). Not `exportVia: "sql"`: that
+  // list is for tables Query cannot address at all (QUERY_CANNOT_ADDRESS).
   {
     entity: "portal_build",
     module: "portal-build",

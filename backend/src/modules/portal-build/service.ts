@@ -12,6 +12,7 @@ import {
   PORTAL_ANSWERS_SCHEMA_VERSION,
   missingForApply,
   parsePortalAnswers,
+  salvagePortalAnswers,
   type PortalAnswers,
 } from "./answers"
 import { applyFingerprint, decide, decisionDigest, type PortalDecision } from "./decide"
@@ -47,6 +48,7 @@ export type PortalBuildVersionRow = {
 export type SaveDraftResult =
   | { ok: true; build: PortalBuildRow }
   | { ok: false; reason: "revision_conflict"; current_revision: number }
+  | { ok: false; reason: "account_closed" }
 
 export type ApplyDraftResult =
   | { ok: true; version: PortalBuildVersionRow; replayed: boolean }
@@ -58,6 +60,13 @@ export type ApplyDraftResult =
 /** The `Idempotency-Key` an apply must carry (contract, "Apply"). */
 export const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_-]{16,128}$/
 const DIGEST_PATTERN = /^[0-9a-f]{64}$/
+
+/**
+ * Whether the customer record carries the account deletion's marker
+ * (`metadata.deleted_at`, written by its step 2). One bound parameter: the
+ * customer id. A missing customer row is not closed.
+ */
+const CUSTOMER_CLOSED = `EXISTS (SELECT 1 FROM "customer" WHERE "id" = ? AND ("metadata" ->> 'deleted_at') IS NOT NULL)`
 
 const BUILD_COLUMNS = `"id", "customer_id", "schema_version", "draft_revision", "draft_answers", "applied_version", "created_at", "updated_at"`
 const VERSION_COLUMNS = `"id", "customer_id", "version", "idempotency_key", "request_fingerprint", "draft_revision", "schema_version", "answers", "decision", "created_at"`
@@ -160,6 +169,18 @@ class PortalBuildModuleService extends MedusaService({
    * Replace the member's draft answers, if the draft is still at
    * `base_revision` (0 when the member has none yet). One statement, so two
    * saves from the same revision cannot both win.
+   *
+   * Refused (`account_closed`) once the customer record carries the
+   * `metadata.deleted_at` the account deletion writes (its step 2,
+   * `api/store/customers/me/deletion`), checked inside the same statement.
+   * Deletion erases the registry (step 3) before it revokes or unlinks the
+   * login (step 4, best-effort), so without this a save between the two, or
+   * after a failed step 4, would recreate a draft nothing erases. Step 2 is the
+   * deletion's load-bearing write and comes before step 3, so a save that
+   * passes this check commits before the marker exists and is erased by
+   * step 3, and every later save is refused. Read by SQL because a module
+   * cannot resolve another module's service; a customer id with no customer
+   * row (this module's own specs) is not refused.
    */
   async saveDraft(
     customerId: string,
@@ -175,6 +196,7 @@ class PortalBuildModuleService extends MedusaService({
       throw withoutValues("saveDraft", error)
     }
     if (saved) return { ok: true, build: saved }
+    if (await this.customerClosed_(customerId)) return { ok: false, reason: "account_closed" }
     return { ok: false, reason: "revision_conflict", current_revision: await this.currentRevision_(customerId) }
   }
 
@@ -226,13 +248,15 @@ class PortalBuildModuleService extends MedusaService({
   //
   // MedusaService types its generated CRUD as instance properties, so these
   // are properties too (a method here is TS2425). Each shadows the generated
-  // one on every instance. `deletePortalBuilds` stays: a hard delete of a
-  // member's draft is what the erasure does anyway, and leaves no row whose
-  // revision or uniqueness a later save could trip on.
+  // one on every instance.
 
   createPortalBuilds = refusing("createPortalBuilds", "saveDraft")
   updatePortalBuilds = refusing("updatePortalBuilds", "saveDraft")
   softDeletePortalBuilds = refusing("softDeletePortalBuilds")
+  // A hard delete restarted the revision at 0, so a stale client's
+  // `base_revision: 1` was accepted again, and nulled `applied_version` while
+  // version 1 still existed (C0/B1 review). The erasure deletes by SQL.
+  deletePortalBuilds = refusing("deletePortalBuilds")
   restorePortalBuilds = refusing("restorePortalBuilds")
   createPortalBuildVersions = refusing("createPortalBuildVersions", "applyDraft")
   updatePortalBuildVersions = refusing("updatePortalBuildVersions")
@@ -255,10 +279,11 @@ class PortalBuildModuleService extends MedusaService({
       baseRevision === 0
         ? await manager.execute(
             `INSERT INTO "portal_build" ("id", "customer_id", "schema_version", "draft_revision", "draft_answers")
-             VALUES (?, ?, ?, 1, CAST(? AS jsonb))
+             SELECT ?, ?, ?, 1, CAST(? AS jsonb)
+              WHERE NOT ${CUSTOMER_CLOSED}
              ON CONFLICT ("customer_id") WHERE "deleted_at" IS NULL DO NOTHING
              RETURNING ${BUILD_COLUMNS}`,
-            [generateEntityId(undefined, "pbld"), customerId, PORTAL_ANSWERS_SCHEMA_VERSION, json],
+            [generateEntityId(undefined, "pbld"), customerId, PORTAL_ANSWERS_SCHEMA_VERSION, json, customerId],
             "all"
           )
         : await manager.execute(
@@ -268,8 +293,9 @@ class PortalBuildModuleService extends MedusaService({
                     "draft_revision" = "draft_revision" + 1,
                     "updated_at" = now()
               WHERE "customer_id" = ? AND "draft_revision" = ? AND "deleted_at" IS NULL
+                AND NOT ${CUSTOMER_CLOSED}
           RETURNING ${BUILD_COLUMNS}`,
-            [json, PORTAL_ANSWERS_SCHEMA_VERSION, customerId, baseRevision],
+            [json, PORTAL_ANSWERS_SCHEMA_VERSION, customerId, baseRevision, customerId],
             "all"
           )
     return (rows?.[0] as PortalBuildRow | undefined) ?? null
@@ -317,9 +343,10 @@ class PortalBuildModuleService extends MedusaService({
       })
     }
 
-    // Re-read through the schema: what is stored is what saveDraft accepted,
-    // and anything else is refused rather than snapshotted.
-    const answers = parsePortalAnswers(build.draft_answers)
+    // Re-read as GET shows it: what the schema still accepts, a value the
+    // vocabulary no longer has dropped (`salvagePortalAnswers`), so a draft
+    // saved before a vocabulary change can still be applied, as previewed.
+    const answers = salvagePortalAnswers(build.draft_answers).answers
     const missing = missingForApply(answers)
     if (missing.length) throw new ApplyRefused({ ok: false, reason: "draft_incomplete", missing })
 
@@ -365,7 +392,9 @@ class PortalBuildModuleService extends MedusaService({
     }
 
     await manager.execute(
-      `UPDATE "portal_build" SET "applied_version" = ?, "updated_at" = now() WHERE "id" = ?`,
+      // Not `updated_at`: the contract publishes it as the draft's last save,
+      // and apply leaves the draft alone.
+      `UPDATE "portal_build" SET "applied_version" = ? WHERE "id" = ?`,
       [version, build.id],
       "all"
     )
@@ -385,6 +414,18 @@ class PortalBuildModuleService extends MedusaService({
       "all"
     )) as Array<{ draft_revision: number }>
     return row?.draft_revision ?? 0
+  }
+
+  @InjectTransactionManager()
+  protected async customerClosed_(
+    customerId: string,
+    @MedusaContext() sharedContext: Context = {}
+  ): Promise<boolean> {
+    const manager = sharedContext.transactionManager as SqlManager
+    const [row] = (await manager.execute(`SELECT ${CUSTOMER_CLOSED} AS "closed"`, [customerId], "all")) as Array<{
+      closed: boolean
+    }>
+    return row?.closed === true
   }
 }
 

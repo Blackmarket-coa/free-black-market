@@ -209,3 +209,97 @@ export function missingForApply(answers: PortalAnswers): string[] {
   if (!answers.goals?.main) missing.push("goals.main")
   return missing
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
+/**
+ * Read STORED answers: what the strict schema accepts, keeping every value it
+ * still knows and dropping the rest, so a draft saved before a vocabulary or
+ * `RESOURCE_KEYS` change still opens (contract §4, `draft.dropped`). Saving
+ * stays strict (`parsePortalAnswers`); this is only for a draft already
+ * stored, which a member could otherwise never read or apply again, since a
+ * 400 `invalid_data` is never retried.
+ *
+ * `dropped` lists the field paths that lost something, never the values. The
+ * result is canonical, as `parsePortalAnswers` returns it.
+ */
+export function salvagePortalAnswers(input: unknown): { answers: PortalAnswers; dropped: string[] } {
+  // Field by field even for answers that are valid as a whole: the result is
+  // the same, and there is no second path to keep in step.
+  if (!isRecord(input)) return { answers: {}, dropped: ["answers"] }
+
+  const dropped = new Set<string>()
+  const keep: Record<string, unknown> = {}
+  const KNOWN = new Set(["goals", "resources", "participation", "stall", "display_name"])
+  for (const key of Object.keys(input)) if (!KNOWN.has(key)) dropped.add(key)
+
+  /** One field: kept if `schema` accepts it, else dropped by path. */
+  const field = <T>(path: string, value: unknown, schema: z.ZodType<T>): T | undefined => {
+    if (value === undefined) return undefined
+    const parsed = schema.safeParse(value)
+    if (parsed.success) return parsed.data
+    dropped.add(path)
+    return undefined
+  }
+  /** A list: each entry kept if `schema` accepts it and it has not been seen. */
+  const list = <T>(path: string, value: unknown, schema: z.ZodType<T>, exclude: unknown[] = []): T[] | undefined => {
+    if (value === undefined) return undefined
+    if (!Array.isArray(value)) {
+      dropped.add(path)
+      return undefined
+    }
+    const out: T[] = []
+    for (const entry of value) {
+      const parsed = schema.safeParse(entry)
+      if (!parsed.success || out.includes(parsed.data) || exclude.includes(parsed.data)) dropped.add(path)
+      else out.push(parsed.data)
+    }
+    return out
+  }
+  const group = (name: string, value: unknown, known: string[]): Record<string, unknown> | undefined => {
+    if (value === undefined) return undefined
+    if (!isRecord(value)) {
+      dropped.add(name)
+      return undefined
+    }
+    for (const key of Object.keys(value)) if (!known.includes(key)) dropped.add(`${name}.${key}`)
+    return value
+  }
+
+  const goals = group("goals", input.goals, ["main", "others"])
+  if (goals) {
+    const main = field("goals.main", goals.main, z.enum(GOAL_IDS))
+    const others = list("goals.others", goals.others, z.enum(GOAL_IDS), main ? [main] : [])
+    keep.goals = { ...(main ? { main } : {}), ...(others ? { others } : {}) }
+  }
+  const resources = group("resources", input.resources, ["selected", "unsure"])
+  if (resources) {
+    const selected = list("resources.selected", resources.selected, z.enum(PORTAL_RESOURCE_KEYS))
+    const unsure = field("resources.unsure", resources.unsure, z.boolean())
+    keep.resources = { ...(selected ? { selected } : {}), ...(unsure !== undefined ? { unsure } : {}) }
+  }
+  const participation = group("participation", input.participation, ["time", "selling_with"])
+  if (participation) {
+    const time = field("participation.time", participation.time, z.enum(TIME_IDS))
+    const sellingWith = field("participation.selling_with", participation.selling_with, z.enum(SELLING_WITH_IDS))
+    keep.participation = { ...(time ? { time } : {}), ...(sellingWith ? { selling_with: sellingWith } : {}) }
+  }
+  const stall = group("stall", input.stall, ["playbook", "roles"])
+  if (stall) {
+    const playbook = field("stall.playbook", stall.playbook, z.enum(PLAYBOOK_ID_TUPLE))
+    if (playbook) {
+      const roles = list("stall.roles", stall.roles, z.enum(PLAYBOOK_ID_TUPLE))
+      keep.stall = { playbook, ...(roles ? { roles } : {}) }
+    } else if (stall.playbook === undefined) {
+      dropped.add("stall")
+    }
+  }
+  const displayName = field("display_name", input.display_name, portalAnswersSchema.shape.display_name)
+  if (displayName !== undefined) keep.display_name = displayName
+
+  // Whatever survived is, field by field, what the strict schema accepts.
+  const salvaged = safeParsePortalAnswers(keep)
+  if (!salvaged.ok) return { answers: {}, dropped: ["answers"] }
+  return { answers: salvaged.answers, dropped: [...dropped].sort() }
+}
