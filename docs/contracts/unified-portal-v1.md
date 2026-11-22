@@ -42,6 +42,10 @@ Everything the backend decides lives in `backend/src/modules/portal-build/` (B1)
 - The schema's refusals name a field and the rule it broke, never the value (`answers.ts` `safeParsePortalAnswers`).
 - A database error leaves `saveDraft` and `applyDraft` as `MedusaError(DB_ERROR, "portal-build: <operation> failed in the database (<pg code>).")`, without its own message (`service.ts` `withoutValues`). This matters because MikroORM writes every bound value into a failed query's message, and Medusa's error handler logs messages. It was measured: an integration run with a broken index logged a member's display name this way before the fix.
 - B3's routes must not log request bodies either.
+- Two limits on that sanitising: `withoutValues` passes any `MedusaError` through unchanged, and Medusa's `dbErrorMapper` turns an unknown-column error (42703) into a `MedusaError` that quotes the SQL text around the column. Neither can carry an answer today (the service writes only its own columns), but a schema drift could. More widely, the C0/B1 review measured that MikroORM inlines every parameter into a failed query's message for all queries, not only raw SQL, and that Postgres's own `detail` on a CHECK violation quotes the whole row; that is recorded as its own ledger row and not fixed here.
+- The display name is shown to the member only. It accepts bidi overrides and names made only of zero-width characters; it must be normalised (and those refused) before anyone else is shown it.
+
+**The account-deletion window.** `POST /store/customers/me/deletion` anonymises the customer record (step 2, which writes `metadata.deleted_at`), erases the registry, this module's two tables included (step 3), and only then revokes or unlinks the login (step 4, best-effort). Between steps 3 and 4, or forever after a step 4 that failed, the login still passes the live-login check, and a `PUT` would recreate a draft nothing erases. `saveDraft` therefore refuses, inside its one write statement, once the customer record carries `metadata.deleted_at` (`account_closed`, answered 401 `login_unlinked`). Step 2 is the deletion's load-bearing write and precedes step 3, so a save that passes the check commits before the marker exists and is erased by step 3, and every later save is refused. Reordering the deletion (revoke first) was the alternative. It was not chosen because it still leaves the window open whenever step 4 fails, and because it changes a route other units own. Apply cannot recreate anything: with no draft it is a `revision_conflict`.
 
 **Error bodies.** Portal-specific refusals answer `{ "type": <code>, "message": <English sentence>, ...extras }`. Medusa's own middlewares keep their own bodies (below). B3 must **write** its 409 bodies itself, from the service's result union (§5). It must never throw `MedusaError.Types.CONFLICT`: Medusa's error handler replaces the code and message of every CONFLICT with a generic "The request conflicted with another request…" (`@medusajs/framework` `error-handler.js`), which would erase the difference between the three 409s below.
 
@@ -51,7 +55,7 @@ Everything the backend decides lives in `backend/src/modules/portal-build/` (B1)
 |---|---|---|---|
 | 404 | `{ "type": "feature_disabled", "message": "Feature flag FF_UNIFIED_PORTAL_V1 is disabled" }` | Flag off. Same answer for anyone (signed in or not), before auth or rate limiting. Pinned by `shared/__tests__/unified-portal-flag.unit.spec.ts`. | Renders today's `/user`. The flag fails closed. |
 | 401 | `{ "message": "Unauthorized" }` (Medusa's `authenticate`) | No bearer; an invalid or expired JWT; a JWT for another actor type (seller, user); a customer JWT with no actor (an unregistered login). | The customer session is over: clear it, send the member to sign in. |
-| 401 | `{ "type": "unauthorized", "code": "login_unlinked", "message": … }` | The token is valid, but its auth identity is gone or no longer links this customer (§1). | Same as the 401 above. |
+| 401 | `{ "type": "unauthorized", "code": "login_unlinked", "message": … }` | The token is valid, but its auth identity is gone or no longer links this customer (§1); or, on `PUT`, the customer record carries the account deletion's marker (`account_closed`, §1). | Same as the 401 above. |
 | 403 | `{ "type": "portal_not_available", "message": … }` | **Reserved** for a cohort gate (plan "R1 rollout": "a customer group can act as a cohort gate"). Nothing emits it unless the owner asks for that gate (§12, Q4). | Same as `feature_disabled`, for this account only. |
 | 400 | `{ "type": "invalid_data", "message": … }` | The body breaks the strict schema: an unknown field, an id outside the vocabulary, a repeated entry, an array over its cap, a revision that is not a whole number. On apply: a missing or malformed `Idempotency-Key`, or a `preview_digest` that is not 64 lowercase hex characters. | A client bug. Report it; never retry unchanged. |
 | 422 | `{ "type": "draft_incomplete", "message": …, "missing": ["goals.main"] }` | Apply on a draft that does not yet say what apply needs (`answers.ts` `missingForApply`: the main goal). | Sends the member back to the survey step that is missing. |
@@ -106,16 +110,16 @@ type PortalStore =
 | `store.store_status` | `seller.store_status` (Mercur's `StoreStatus`) for `linked.seller.id`. |
 | `store.role` | `member.role` (Mercur's `MemberRole`) for `linked.memberId`: the member the login acts as, by the rule both vendor gates apply (`resolveSellerActor`). An invited `member` sees their role; nobody else's appears. |
 | `store.playbook` | `playbook_assignment.recipe_id` for `linked.seller.id`. It is `null` when none is assigned (a store approved while the registry was empty, before SD-151's backfill ran). |
-| `store.feature_keys` | `effectiveFeatureKeysForSeller(<seller_metadata row>)`, which **B2 adds** to `shared/extension-keys.ts` to mirror the vendor panel's `buildFeaturesFromExtensions`. A `null` `enabled_extensions` gives `defaultFeatureKeysForSeller(row)`. An array gives only its UI feature keys (`partitionExtensionKeys`), so an array that holds only plugin slugs gives `[]`. Ordered as `UI_FEATURE_KEYS`. These are tools the store **already has** (`acquisition: "owned"`). |
+| `store.feature_keys` | `effectiveFeatureKeysForSeller(<seller_metadata row>, playbook_assignment.recipe_id)` (`shared/extension-keys.ts`, B2), mirroring the vendor panel's `PlaybookProvider` as of commit `bcae2b23` on the main work branch (SD-151 (4)). A stored `enabled_extensions` array decides alone: only its UI feature keys count (`buildFeaturesFromExtensions`), so an array of only plugin slugs gives `[]`. Otherwise it is `defaultFeatureKeysForSeller({ vendor_type, playbook: playbook_assignment.recipe_id })`: the assigned playbook's defaults, else the `vendor_type`'s (`seller_metadata` has no playbook column). Ordered as `UI_FEATURE_KEYS`. These are tools the store **already has** (`acquisition: "owned"`). An approved single-role seller has `enabled_extensions` null and, when filed from the portal, `vendor_type` "general" (Stall), so the assignment is what makes these its playbook's tools, as the build promised (§8 `starting_tools`). That holds only with the panel at or after `bcae2b23`: a panel before it skipped the assignment and showed that seller Stall's tools. Measured by the C0/B1 review (`rv-portal/claims.ts`): without the assignment, the context disagrees with the build's promise for 9 of the 11 playbooks. |
 | `store.message` | `LINK_NEEDS_SUPPORT` (`shared/linked-store.ts`), verbatim, only when `unmatched`. |
-| `application` | The newest `request` (by `created_at`) whose `submitter_id` is the caller's `auth_identity_id` and whose `type` passes `isSellerRequestType` (`modules/request/validators.ts`). `status` is the request's own status (`pending`, `accepted`, `rejected`, `completed`, `cancelled`); `submitted_at` is its `created_at`, as ISO 8601. It is `null` when there is none. Nothing else of the request is projected: no reviewer note, no data. |
+| `application` | The newest `request` (by `created_at`) whose `submitter_id` is one of the login's ids (its `auth_identity_id`, which FBM's registration records, or one of its provider identity ids, which Mercur's `POST /vendor/sellers` records; the same set `lib/login-shared.ts` `inspectLogin` uses) and whose `type` passes `isSellerRequestType` (`modules/request/validators.ts`). `status` is the request's own status (`pending`, `accepted`, `rejected`, `completed`, `cancelled`); `submitted_at` is its `created_at`, as ISO 8601. It is `null` when there is none. Nothing else of the request is projected: no reviewer note, no data. |
 | `build.draft_revision` | `portalBuild.retrieveForCustomer(actor_id).build.draft_revision`, or `0` with no row. |
 | `build.applied_version` | `…build.applied_version`, or `null`. |
 | `build.applied_at` | `…applied.created_at`, or `null`. |
 
 **Never projected:** seller, member or request ids; other members; payouts, Stripe or payment accounts; addresses; the draft's answers (they are on the build route only); anything about another login. B2 pins the projection with an **allowlist test** that fails on any extra key, at any depth.
 
-**Agreement with the vendor gate (B2's integration spec).** For every link kind, the context must agree with what the same login's seller token gets from `/vendor/sellers/me`. When `live`, the store and member must be the ones `resolveSellerActor(scope, <that token's actor>, auth_identity_id)` returns. The cases the spec must cover are listed in plan §8 B2.
+**Agreement with the vendor gate (B2's integration spec).** For every link kind, the context must agree with what the same login's seller token gets from `/vendor/sellers/me`. When `live`, the store and member must be the ones `resolveSellerActor(scope, <that token's actor>, auth_identity_id)` returns. Every other kind is refused there: `none` with 403 "Seller is not active" (the token has no actor; Mercur's `checkSellerApproved`), `removed`, `closed` and `unmatched` with 401 (the vendor gate). The cases the spec must cover are listed in plan §8 B2.
 
 ## 4. `GET /store/portal/build`
 
@@ -150,9 +154,10 @@ The member's private draft, a preview computed now from it, and the version last
 |---|---|
 | `scope` | `decision.scope`. Always `"member"` in v1 (§11, organization scope). |
 | `draft.revision` | `portal_build.draft_revision`, or `0` with no row. |
-| `draft.answers` | `portal_build.draft_answers`, re-read through `parsePortalAnswers` (canonical form, §6), or `{}` with no row. |
-| `draft.updated_at` | `portal_build.updated_at`, or `null` with no row. |
-| `preview.decision` | `decide(parsePortalAnswers(draft.answers))` (`decide.ts`). Computed on every read, including for an empty draft, which gives the buyer build with reason `no_answers`. |
+| `draft.answers` | `portal_build.draft_answers`, read through `salvagePortalAnswers` (`answers.ts`): canonical form (§6), with any value the vocabulary no longer has dropped, or `{}` with no row. |
+| `draft.dropped` | The field paths `salvagePortalAnswers` dropped (`[]` normally): a draft saved before a vocabulary or `RESOURCE_KEYS` change opens with what is still valid, rather than failing with a 400 the client would never retry. Never values. The storefront can say "some of your answers no longer apply" and the member saves again. Saving stays strict. |
+| `draft.updated_at` | `portal_build.updated_at`: the draft's last save, or `null` with no row. Apply does not change it. |
+| `preview.decision` | `decide(<draft.answers>)` (`decide.ts`), from the salvaged answers above. Computed on every read, including for an empty draft, which gives the buyer build with reason `no_answers`. |
 | `preview.digest` | `decisionDigest(preview.decision)`: SHA-256 of the decision's canonical JSON (keys sorted at every depth, array order kept), as lowercase hex. Postgres `jsonb` reorders object keys, so key order is never significant. A decision read back from `portal_build_version.decision` has the same digest as when it was computed. |
 | `preview.apply_ready`, `preview.missing` | `missingForApply(answers)` (`answers.ts`): `[]` means apply will accept this draft. |
 | `applied` | `null`, or the row `portal_build_version` where `version = portal_build.applied_version`: `{ "version", "applied_at" (its created_at), "draft_revision", "answers", "decision" }`. These are the **stored** snapshots, never recomputed, so a later change to `decide.ts` never rewrites what a member applied. |
@@ -180,6 +185,7 @@ Errors: 400 `invalid_data`, 409 `revision_conflict` (with `current_revision`), a
 type SaveDraftResult =
   | { ok: true; build: PortalBuildRow }
   | { ok: false; reason: "revision_conflict"; current_revision: number }
+  | { ok: false; reason: "account_closed" }   // answered 401 login_unlinked (§1, the deletion window)
 ```
 
 The service validates the answers itself (it throws Medusa's `invalid_data` on a refusal). It writes them as one compare-and-set statement: an `INSERT … ON CONFLICT DO NOTHING` from revision 0, otherwise `UPDATE … WHERE draft_revision = base_revision`. So of several saves from the same revision exactly one wins (measured on Postgres, §13).
@@ -265,7 +271,7 @@ Its digest is `cbd0dd6576e252c4d9e1683af29c6c4e13fcb1089c91499ef97f8c6822c5cfa1`
 | `stall.playbook` | `answers.stall.playbook`, or the recommendation. |
 | `stall.roles` | `playbook` first, then the member's other roles in playbook-id order. That is the order approval builds (`shared/seller-approval-service.ts` `playbookAssignmentFor`). |
 | `stall.overridden` | `playbook !== recommended_playbook`, the meaning `playbook_assignment.overridden` has. |
-| `stall.feature_keys` | `unionFeatureKeys(roles)` (`playbook/features.ts`), in `UI_FEATURE_KEYS` order. These are the tools approval turns on: for several roles it writes this union to `enabled_extensions`; for one role it writes `null`, which resolves to the same keys. |
+| `stall.feature_keys` | `unionFeatureKeys(roles)` (`playbook/features.ts`), in `UI_FEATURE_KEYS` order. These are the tools approval turns on: for several roles it writes this union to `enabled_extensions`; for one role it writes `null`, which the vendor panel resolves to the assigned playbook's defaults, the same keys. That last step needs the panel at or after `bcae2b23` (main work branch, SD-151 (4)); see §3 `store.feature_keys`. |
 | `stall.filing` | Exactly the survey fields `POST /auth/seller/register-request` takes (`api/vendor/register/validators.ts` `createSellerRegistrationSchema`), named as it names them. A unit spec parses it with that schema. Goals, participation and the display name never leave the portal. |
 | `reasons` | `explain(answers, core)` (`explain.ts`), §8. |
 
@@ -281,7 +287,7 @@ Each reason is `{ code, params, text }`. `code` and `params` are stable, for a s
 | `selling_goal` | A selling goal. It says an organizer reviews the stall and that buying keeps working meanwhile, because SD-140 means every seller is approved by an admin. | — |
 | `resources_none` / `resources_unsure` / `resources_match` | Selling, with no resources, with "not sure yet" and no resources, or with resources (named by their labels). | `playbook`, and for `resources_match` also `resources` |
 | `chosen_playbook` | The member overrode the suggestion. | `playbook`, `recommended_playbook` |
-| `starting_tools` | Selling: the tools approval turns on, for one role or all of several. | `roles`, `feature_keys` |
+| `starting_tools` | Selling: the tools approval turns on, for one role or all of several. For one role this is true only with the vendor panel at or after `bcae2b23` (main work branch, SD-151 (4)), which resolves the assignment; before it, the panel showed a portal-filed seller Stall's tools (§3 `store.feature_keys`). | `roles`, `feature_keys` |
 | `selling_with_others` | Selling and `selling_with: with_others`. | — |
 | `deliveries_later` | `transportation` among the resources. | `capability` |
 
@@ -323,10 +329,11 @@ Capability ids (`vocabulary.ts` `CAPABILITIES`). `acquisition` is `free` (anyone
 | any | the storefront flag for that destination is off | `unavailable` / `flag_off` |
 | `market.browse` | — | `available` via `publishable_key` |
 | `exchanges.buying`, `messages`, `wishlist`, `build`, `stall.status` | — | `available` via `customer` |
-| `stall.apply`, `stall.application`, `stall.open_tools`, `stall.orders` | `login.email` is null | `unavailable` / `no_password_login` |
-| `stall.apply` | `link` is `none` or `removed`, and `application` is null or its `status` is `rejected`, `cancelled` or `completed` | `suggested` |
-| `stall.application` | `link` is `none` or `removed`, and `application.status` is `pending` or `accepted` (accepted: approval under way, link not yet written) | `pending` |
-| `stall.open_tools`, `stall.orders` | `link` is `live` and `store_status` is not `ACTIVE` | `unavailable` / `store_suspended` |
+| `stall.apply`, `stall.application`, `stall.open_tools`, `stall.orders`, `stall.listings` | `login.email` is null | `unavailable` / `no_password_login` |
+| `stall.application` | `link` is `none` or `removed`, and `application.status` is `pending` | `pending` |
+| `stall.apply` | `link` is `removed`, and `application` is null or not `pending`; or `link` is `none`, and `application` is null, `rejected` or `cancelled` | `suggested` |
+| `stall.apply`, `stall.application` | `link` is `none`, and `application.status` is `accepted` or `completed` | `unavailable` / `needs_support` |
+| `stall.open_tools`, `stall.orders`, `stall.listings` | `link` is `live` and `store_status` is not `ACTIVE` | `unavailable` / `store_suspended` |
 | `stall.open_tools`, `stall.orders` | `link` is `live`, and the seller session is `same_login` | `available` via `seller_session` |
 | `stall.open_tools`, `stall.orders` | `link` is `live` otherwise (`none` or `other_login`) | `needs_step_up` |
 | `stall.listings` | `link` is `live` | `available` via `deep_link` (the vendor panel signs in on its own) |
@@ -334,11 +341,12 @@ Capability ids (`vocabulary.ts` `CAPABILITIES`). `acquisition` is `free` (anyone
 | `stall.*` actions not matched above | e.g. `stall.orders` with no live store | `unavailable` / `not_linked` |
 | `deliveries.carry` | — | `unavailable` / `later` |
 
-`removed` is treated like `none` because filing and approval treat it so (`shared/linked-store.ts`). `closed` is `needs_support` because registration refuses it with "Contact support to reopen it or to apply again" (`api/shared/seller-registration.ts`). An `other_login` seller session is ignored for every state; `/user` offers to sign that account out (plan §3).
+`removed` may apply again because filing and approval treat it as no store (`shared/linked-store.ts`), whatever its last application said: an `accepted` or `completed` one was that store's, which the member has since left. `pending` comes only from a `pending` application: approval writes the login's link before it marks the request `accepted` (`shared/seller-approval-service.ts`), and `isUnfinishedApprovalOf` treats `accepted` and `completed` as finished, so an `accepted` application never means "link not written yet". So `none` with an `accepted` or `completed` application is an approved login whose link has gone, which support must look at, not a pending one (decided here; the C0/B1 review found the earlier "pending" row left a removed owner pending forever). `closed` is `needs_support` because registration refuses it with "Contact support to reopen it or to apply again" (`api/shared/seller-registration.ts`). An `other_login` seller session is ignored for every state; `/user` offers to sign that account out (plan §3).
 
 **Render rules (plan §5).**
 
 - `/user` lists the applied build's `destinations` in order. With no applied build it lists the buyer build's destinations.
+- **`stall.status` follows the login, not only the build.** When `context.store.link` is `live`, `unmatched` or `closed`, `/user` shows `stall.status` whatever the build lists: right after `exchanges.buying` if the build does not list it, where the build puts it if it does. A store the login already has, or a link that needs support, is a fact about the login, not a choice in the survey. Without this, a seller who answered no selling goal (owner's answer 1's vendor-only logins among them) would have no tools card and no orders inbox, and readiness §4's "owned tools" would be out of reach (C0/B1 review).
 - An `available` item shows live data or an honest empty state. `needs_step_up`, `pending` and `suggested` items show as action cards. The `stall.status` card shows its first non-`unavailable` action, or its `unavailable` reason.
 - An `unavailable` item shows only when the build lists it: a `later` capability, or a destination whose flag is off. Anything else unavailable is hidden.
 - Buying, orders, messages and settings never wait on the context route. If it fails, the page renders with a notice.
@@ -356,7 +364,7 @@ Headers: `Idempotency-Key`, **required**, 16 to 128 characters from `[A-Za-z0-9_
 - `revision`: the `draft.revision` the preview was computed from (at least 1).
 - `preview_digest`: the `preview.digest` the member was shown.
 
-Response: `201` for a new version, `200` for a replay. The body is `{ "build": <§4 body>, "applied": { "version": 1, "replayed": false } }`.
+Response: `201` for a new version, `200` for a replay. The body puts §4's `build` object (not the whole §4 body) beside what apply did: `{ "build": { "scope": …, "draft": …, "preview": …, "applied": … }, "applied": { "version": 1, "replayed": false } }`. The outer `applied` is the version this request wrote or replayed. `build.applied` is the version now applied, which after a replay can be a later one.
 
 Errors: 400 `invalid_data`, 422 `draft_incomplete`, 409 `revision_conflict`, 409 `idempotency_key_reused`, 409 `preview_changed`, and the shared 401/404/429 (apply's budget is 10 a minute).
 
@@ -375,15 +383,15 @@ In one transaction, holding a lock on the member's build row (`SELECT … FOR UP
 
 1. **Replay or refusal by key.** If a version with this key exists for this customer, it is returned with `replayed: true` when the request's fingerprint matches, and refused (`idempotency_key_reused`) when it does not. This comes first, so a retry after the draft has moved on still gets its first answer. The fingerprint is `applyFingerprint` (`decide.ts`): SHA-256 of the canonical JSON of `{ preview_digest, revision }` (ADR-0002, "operation scope + request fingerprint"). Keys are scoped per customer; another customer's identical key is unrelated.
 2. **Revision.** The draft must still be at `revision`. A customer with no draft is at revision 0, so the refusal reports `current_revision: 0`.
-3. **Completeness.** `missingForApply(<stored draft>)` must be empty.
+3. **Completeness.** `missingForApply(<stored draft>)` must be empty. The stored draft is read as GET reads it (`salvagePortalAnswers`), so a value the vocabulary has dropped since is dropped here too, and what is applied is what was previewed.
 4. **Digest.** `preview_digest` must equal `decisionDigest(decide(<stored draft>))`. This makes "what the member accepted" exactly what they were shown, which is stronger than the plan's "a subset of what the preview allows" (§12, decisions).
 5. **Write.** It inserts `portal_build_version` with `version = max(version) + 1` for the customer (soft-deleted rows counted, so a number is never reused), a snapshot of the stored answers and the decision, the key and the fingerprint. Then it sets `portal_build.applied_version`.
 
 The unique indexes `(customer_id, idempotency_key)` and `(customer_id, version)` are the backstop for a writer that does not hold the row lock. The version insert is `ON CONFLICT DO NOTHING`, so Postgres waits for a concurrent insert of the same key or number. Once that insert commits, the service inserts nothing and reads the key again in the same transaction. The result is that apply's replay or refusal, or `revision_conflict` (measured, §13). The service does not catch a 23505 instead: Medusa's transaction wrapper rewrites a unique violation into an `invalid_data` sentence (`@medusajs/utils` `dbErrorMapper`), and the first version of this service, which looked for the Postgres code, never matched it (found by the backstop's own integration test).
 
-**What apply writes:** one `portal_build_version` row and `portal_build.applied_version`. Nothing else. No store, entitlement, playbook, request or customer field changes, so rebuilding loses nothing (plan §5). The draft is untouched by apply.
+**What apply writes:** one `portal_build_version` row and `portal_build.applied_version`. Nothing else: no store, entitlement, playbook, request or customer field changes, so rebuilding loses nothing (plan §5). The draft is untouched by apply, its `updated_at` included.
 
-**What cannot change a version:** the service refuses every generated create, update, soft delete and restore of either table, and every delete of a version (`service.ts`; measured on the registered instance). Only the customer erasure removes versions, by SQL.
+**What cannot change a version or reset a draft:** the service refuses every generated create, update, soft delete, restore and delete of either table (`service.ts`; measured on the registered instance). A hard delete of a build row would restart its revision at 0, so a stale client's `base_revision: 1` would be accepted again, and would null `applied_version` while version 1 still existed (C0/B1 review). Only the customer erasure removes rows, by SQL.
 
 ### Open stall tools (S1's step-up; no new backend route)
 
@@ -451,6 +459,11 @@ A vendor-only login confirms its password, then calls `POST /auth/customer/email
 - **Idempotency keys are scoped per customer; the fingerprint covers `revision` and `preview_digest`.**
 - **The unique indexes are partial (`WHERE deleted_at IS NULL`)**, as Medusa's DML makes every index. The service refuses soft deletes, so no live row can be shadowed.
 - **No foreign key between the two tables:** the erasure deletes each table by `customer_id`, in registry order.
+- **The deletion window is closed at the write** (§1), not by reordering the deletion.
+- **A stored draft that no longer parses is salvaged, not refused:** invalid values are dropped on read (`draft.dropped`), saving stays strict, and `schema_version` stays 1 until a change needs a real migration.
+- **`none` with an `accepted` or `completed` application is `needs_support`** (§9).
+- **`stall.status` is shown for a live, unmatched or closed link whatever the build lists** (§9, render rules).
+- **Soft-deleted rows:** the service refuses soft deletes, so none should exist. The registry entries keep Query exports, and say that a row soft-deleted by SQL would be erased but not exported (`lib/customer-data-registry.ts`). `exportVia: "sql"` is kept for tables Query cannot address at all.
 
 ## 13. What exists now (B1) and how it was measured
 
@@ -466,17 +479,19 @@ A vendor-only login confirms its password, then calls `POST /auth/customer/email
 
 **Proof, measured 2026-11-22:**
 
-- **Unit:** 114 cases under `backend/src/modules/portal-build/__tests__/` and in `backend/src/shared/__tests__/unified-portal-flag.unit.spec.ts`. Every case was failed by at least one of 84 source mutations, each applied alone and then reverted. The existing registry walk (`src/lib/__tests__/customer-data-registry.unit.spec.ts`) names both tables when their entries are removed.
-- **Postgres:** `backend/integration-tests/http/portal-build-module.spec.ts`, 20 cases, all passing on the final source. The spec covers:
+- **Unit:** 122 cases under `backend/src/modules/portal-build/__tests__/` and in `backend/src/shared/__tests__/unified-portal-flag.unit.spec.ts`. Every case was failed by at least one of 94 source mutations, each applied alone and then reverted. The existing registry walk (`src/lib/__tests__/customer-data-registry.unit.spec.ts`) names both tables when their entries are removed.
+- **Postgres:** `backend/integration-tests/http/portal-build-module.spec.ts`, 25 cases, all passing on the final source. The spec covers:
   - the migration's columns and its three partial unique indexes;
   - the database refusing a second build, version N and key;
   - compare-and-set under six concurrent saves;
   - apply: snapshot, replay, reused key, key precedence after the draft moves on, a stale digest, rebuild leaving version 1 byte-identical, incomplete or missing drafts, and concurrent applies with one key and with several;
   - both backstops, driven by a raw transaction that commits first;
-  - the registered instance refusing generated writes, and showing a build only to its own customer;
+  - the registered instance refusing generated writes (`deletePortalBuilds` included), and showing a build only to its own customer;
+  - two customers using one idempotency key and one digest, each getting their own version and answers; each customer's applied version being their own, though another applied the same number first (both found missing by the C0/B1 review, whose mutations M7 and M8 passed the earlier 20);
+  - apply leaving `draft.updated_at` alone; a stored draft the vocabulary has partly outgrown being applied without the retired values; a save refused once the customer record carries the deletion's marker;
   - export and erasure.
 
-  Each case was failed, at its own assertion, by one of five mutation runs applied under the shared lock.
+  Each case was failed, at its own assertion, by one of six mutation runs applied under the shared lock.
 - **Existing specs:** `module-schema-drift.spec.ts` (1/1) and `customer-data-registry.spec.ts` (8/8) pass with their known-drift lists unchanged. A mutation that drops `portal_build_version.schema_version` from the migration makes the drift spec name exactly that column, so it does walk this module.
 
 **B2 still has to build:** `shared/portal-context.ts`, `effectiveFeatureKeysForSeller`, the context route, and its specs.
