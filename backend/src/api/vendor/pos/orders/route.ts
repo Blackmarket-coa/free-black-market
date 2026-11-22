@@ -4,6 +4,8 @@ import { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { z } from "zod"
 import { getSellerId } from "../../quests/_helpers"
 import { createPosOrderWorkflow } from "../../../../workflows/pos/create-pos-order"
+import { forbidden } from "../../../../shared/community-read-access"
+import { storeOwnsVariants } from "./_ownership"
 
 const ItemSchema = z
   .object({
@@ -57,6 +59,13 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
   }
 
   try {
+    // Only the store's own variants and stock, before anything is written
+    // (see _ownership.ts): 403 for another store's variant and a missing one.
+    const variantIds = parsed.data.items.map((i) => i.variant_id).filter((id): id is string => !!id)
+    if (!(await storeOwnsVariants(req, sellerId, variantIds))) {
+      return forbidden(res)
+    }
+
     const { result } = await createPosOrderWorkflow(req.scope).run({
       input: {
         seller_id: sellerId,

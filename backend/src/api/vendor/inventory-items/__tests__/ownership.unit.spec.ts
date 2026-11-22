@@ -3,17 +3,22 @@ import path from "path"
 import type { MedusaNextFunction, MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import { vendorInventoryOwnershipMiddlewareRoutes } from "../_middlewares"
+import { vendorStockLocationOwnershipMiddlewareRoutes } from "../../stock-locations/_middlewares"
 import {
   SELLER_INVENTORY_ITEM_ENTRY_POINT,
   SELLER_STOCK_LOCATION_ENTRY_POINT,
   namedByBatch,
+  namedByItem,
   namedByItemBatch,
   namedByLevel,
   namedByLevelCreate,
+  namedByLocation,
   refuseForeignBatchLevels,
+  refuseForeignItem,
   refuseForeignItemBatchLevels,
   refuseForeignLevel,
   refuseForeignLevelCreate,
+  refuseForeignLocation,
 } from "../_ownership"
 
 /**
@@ -115,6 +120,8 @@ describe("what each route's request names", () => {
       levelIds: [],
     })
     expect(namedByLevel({ id: "iitem_a", location_id: "sloc_a" })).toEqual({ inventoryItemIds: ["iitem_a"], locationIds: ["sloc_a"], levelIds: [] })
+    expect(namedByItem({ id: "iitem_a" })).toEqual({ inventoryItemIds: ["iitem_a"], locationIds: [], levelIds: [] })
+    expect(namedByLocation({ id: "sloc_a" })).toEqual({ inventoryItemIds: [], locationIds: ["sloc_a"], levelIds: [] })
   })
 
   it.each([
@@ -128,6 +135,8 @@ describe("what each route's request names", () => {
     ["an object delete entry in a per-item batch", () => namedByItemBatch({ id: "iitem_a" }, { delete: [{ id: "ilev_a" }] })],
     ["an array location in a single create", () => namedByLevelCreate({ id: "iitem_a" }, { location_id: ["sloc_a"] })],
     ["a missing path location", () => namedByLevel({ id: "iitem_a" })],
+    ["a missing item id", () => namedByItem({})],
+    ["a missing location id", () => namedByLocation({})],
   ])("%s is not one id each", (_label, named) => {
     expect(named()).toBeNull()
   })
@@ -196,6 +205,29 @@ describe("the guard", () => {
     expect(own.next).toHaveBeenCalledTimes(1)
   })
 
+  it("refuses an item or a location write unless it is the store's, and lets the store's own through", async () => {
+    for (const [guard, params, status] of [
+      [refuseForeignItem, { id: "iitem_f" }, 403],
+      // No live seller link: an unlinked item, or one whose link was dismissed (Query leaves the row out).
+      [refuseForeignItem, { id: "iitem_unlinked" }, 403],
+      [refuseForeignLocation, { id: "sloc_f" }, 403],
+      [refuseForeignLocation, { id: "sloc_none" }, 403],
+    ] as const) {
+      const h = harness(undefined, params)
+      await guard(h.req, h.res, h.next)
+      expect({ params, status: h.status.mock.calls[0] }).toEqual({ params, status: [status] })
+      expect(h.next).not.toHaveBeenCalled()
+    }
+    for (const [guard, params] of [
+      [refuseForeignItem, { id: "iitem_p" }],
+      [refuseForeignLocation, { id: "sloc_p" }],
+    ] as const) {
+      const h = harness(undefined, params)
+      await guard(h.req, h.res, h.next)
+      expect(h.next).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it("answers 400 for an id that is not one string, before any lookup", async () => {
     const h = harness({ create: [{ inventory_item_id: ["iitem_p", "iitem_f"], location_id: "sloc_p" }] })
     await refuseForeignBatchLevels(h.req, h.res, h.next)
@@ -226,16 +258,19 @@ describe("the matchers are Mercur's own routes", () => {
       .flatMap((route) => (Array.isArray(route.method) ? route.method : [route.method]).map((method) => `${String(method)} ${String(route.matcher)}`))
       .sort()
     expect(guarded).toEqual([
+      "DELETE /vendor/inventory-items/:id",
       "DELETE /vendor/inventory-items/:id/location-levels/:location_id",
+      "POST /vendor/inventory-items/:id",
       "POST /vendor/inventory-items/:id/location-levels",
       "POST /vendor/inventory-items/:id/location-levels/:location_id",
       "POST /vendor/inventory-items/:id/location-levels/batch",
       "POST /vendor/inventory-items/location-levels/batch",
     ])
+    expect(vendorStockLocationOwnershipMiddlewareRoutes.map((r) => `${String(r.method)} ${r.matcher}`)).toEqual(["DELETE /vendor/stock-locations/:id"])
   })
 
   it.each(
-    vendorInventoryOwnershipMiddlewareRoutes.flatMap((route) =>
+    [...vendorInventoryOwnershipMiddlewareRoutes, ...vendorStockLocationOwnershipMiddlewareRoutes].flatMap((route) =>
       (Array.isArray(route.method) ? route.method : [route.method]).map((method) => [String(method), String(route.matcher)] as const)
     )
   )("%s %s is served by a Mercur route file", (method, matcher) => {

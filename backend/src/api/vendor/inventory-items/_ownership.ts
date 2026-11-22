@@ -44,12 +44,18 @@ import { getSellerId } from "../quests/_helpers"
  * ids Mercur's handler writes; they are parsed here again regardless, so this
  * guard does not depend on Mercur's validator.
  *
- * Stricter than Mercur's single-record checks in one respect: an inventory
- * item with no seller link is nobody's here. Mercur's
- * `checkResourceOwnershipByResourceId` is patched to let an unlinked item
- * through (scripts/patch-mercurjs.js, "tolerate missing seller_inventory_item
- * links"); its levels can no longer be written through these routes by any
- * store, the one it may belong to included.
+ * The same rule guards two more writes. `POST` and `DELETE
+ * /vendor/inventory-items/:id`: Mercur's `checkResourceOwnershipByResourceId`
+ * is patched to let an item with no seller link through
+ * (scripts/patch-mercurjs.js, "tolerate missing seller_inventory_item links"),
+ * and Query leaves out a soft-deleted link row, so another store renamed and
+ * deleted vendor ticket items (created unlinked until this change) and items
+ * whose link was dismissed (measured). `DELETE /vendor/stock-locations/:id`:
+ * Mercur gates GET and POST on the location and not DELETE, and another store
+ * deleted a location, its seller link and the store's access to its stock
+ * (measured). An item or location with no live seller link is nobody's here,
+ * the store it may belong to included; scripts/link-unowned-inventory-items.ts
+ * links the items whose owner is unambiguous.
  */
 
 /**
@@ -64,8 +70,10 @@ import { getSellerId } from "../quests/_helpers"
  */
 export const SELLER_INVENTORY_ITEM_ENTRY_POINT = "seller_inventory_item"
 export const SELLER_STOCK_LOCATION_ENTRY_POINT = "seller_stock_location"
+/** Mercur's `links/seller-product`, named the same way. */
+export const SELLER_PRODUCT_ENTRY_POINT = "seller_product"
 
-type QueryGraph = {
+export type QueryGraph = {
   graph: (args: {
     entity: string
     fields: string[]
@@ -165,10 +173,27 @@ export function namedByLevel(params: unknown): NamedRecords | null {
   return { inventoryItemIds: [path.data.id], locationIds: [path.data.location_id], levelIds: [] }
 }
 
+/** `POST` and `DELETE /vendor/inventory-items/:id`: the path's item. */
+export function namedByItem(params: unknown): NamedRecords | null {
+  const path = ItemParams.safeParse(params)
+  if (!path.success) return null
+  return { inventoryItemIds: [path.data.id], locationIds: [], levelIds: [] }
+}
+
+/** `DELETE /vendor/stock-locations/:id`: the path's location. */
+export function namedByLocation(params: unknown): NamedRecords | null {
+  const path = ItemParams.safeParse(params)
+  if (!path.success) return null
+  return { inventoryItemIds: [], locationIds: [path.data.id], levelIds: [] }
+}
+
 const stringOf = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null)
 
-/** The ids among `ids` that the link at `entryPoint` ties to the store. */
-async function linkedToStore(
+/**
+ * The ids among `ids` that the link at `entryPoint` ties to the store. Query
+ * leaves out soft-deleted link rows, so a dismissed link ties nothing.
+ */
+export async function linkedToStore(
   query: QueryGraph,
   entryPoint: string,
   idField: string,
@@ -253,3 +278,5 @@ export const refuseForeignBatchLevels = refuseForeign((req) => namedByBatch(req.
 export const refuseForeignItemBatchLevels = refuseForeign((req) => namedByItemBatch(req.params, req.body))
 export const refuseForeignLevelCreate = refuseForeign((req) => namedByLevelCreate(req.params, req.body))
 export const refuseForeignLevel = refuseForeign((req) => namedByLevel(req.params))
+export const refuseForeignItem = refuseForeign((req) => namedByItem(req.params))
+export const refuseForeignLocation = refuseForeign((req) => namedByLocation(req.params))

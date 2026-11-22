@@ -1,14 +1,15 @@
 import type { MiddlewareRoute } from "@medusajs/framework/http"
 import {
   refuseForeignBatchLevels,
+  refuseForeignItem,
   refuseForeignItemBatchLevels,
   refuseForeignLevel,
   refuseForeignLevelCreate,
 } from "./_ownership"
 
 /**
- * The store-ownership guard on Mercur's vendor inventory-level writes, spread
- * into `src/api/middlewares.ts` (see `_ownership.ts`).
+ * The store-ownership guard on Mercur's vendor inventory writes (levels, and
+ * the item itself), spread into `src/api/middlewares.ts` (see `_ownership.ts`).
  *
  * The matchers and methods are Mercur's own route paths, so Express matches
  * these exactly where it matches Mercur's handlers, and runs them after the
@@ -37,5 +38,11 @@ export const vendorInventoryOwnershipMiddlewareRoutes: MiddlewareRoute[] = [
     matcher: "/vendor/inventory-items/:id/location-levels/:location_id",
     method: ["POST", "DELETE"],
     middlewares: [refuseForeignLevel],
+  },
+  {
+    // After Mercur's own check, which lets an item with no live seller link through.
+    matcher: "/vendor/inventory-items/:id",
+    method: ["POST", "DELETE"],
+    middlewares: [refuseForeignItem],
   },
 ]

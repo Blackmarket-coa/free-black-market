@@ -3,6 +3,8 @@ import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { createSellerWorkflow } from "@mercurjs/b2c-core/workflows"
+import { TICKET_BOOKING_MODULE } from "../../src/modules/ticket-booking"
+import { linkUnownedInventoryItems } from "../../src/scripts/link-unowned-inventory-items"
 import { assignSellerPlan, ensureStoreInfra } from "./helpers/seller-auth"
 import { newTestPassword } from "./helpers/test-password"
 
@@ -24,6 +26,15 @@ jest.setTimeout(300 * 1000)
  * P's item at F's location (201), and DELETE
  * /vendor/inventory-items/:id/location-levels/:location_id deleted F's
  * unstocked level (200).
+ *
+ * The same rule's second round, measured before on Postgres: DELETE
+ * /vendor/stock-locations/:id deleted another store's location (200);
+ * POST /vendor/pos/orders sold another store's variant and took 7 from its
+ * level; POST /vendor/ticket-products made items no store owned, which another
+ * store then renamed and deleted (200, 200), as it did an item whose seller
+ * link was soft-deleted; and POST /vendor/reservations accepted another
+ * store's order line item (201), which Medusa's fulfillment of that line item
+ * then reads.
  *
  * Stores are made the way approval makes one, with a second member linked to
  * its own member row; tokens carry the claims Medusa mints at sign-in.
@@ -276,6 +287,271 @@ medusaIntegrationTestRunner({
         expect(await outcomesOf(attacks)).toEqual(allRefused(attacks))
         expect(await levelRows([unlinked], [pLoc, pLoc2])).toEqual(before)
         expect(await liveLevel(unlinked, pLoc)).toEqual({ id: level, stocked: 6 })
+      })
+    })
+
+    describe("a level of the store's item at another store's location", () => {
+      it("is refused however the store names it, and stays as it was", async () => {
+        const p = await team(`Mixed Level P ${uid()}`)
+        const f = await team(`Mixed Level F ${uid()}`)
+        const pItem = await itemOf(p.store.id)
+        const fLoc = await locationOf(f.store.id)
+        // Made before the guard existed, or by the platform: the item is P's, the location F's.
+        const mixed = await levelAt(pItem, fLoc, 0)
+        const before = await levelRows([pItem], [fLoc])
+        const B = "/vendor/inventory-items/location-levels/batch"
+
+        const attacks: Attack[] = [
+          ["deleted by its ilev_ id (top-level batch)", () => api.post(B, { delete: [mixed], force: true }, bearer(p.owner))],
+          ["deleted by F's sloc_ id under P's item", () => api.post(`/vendor/inventory-items/${pItem}/location-levels/batch`, { delete: [fLoc], force: true }, bearer(p.member))],
+          ["updated (top-level batch)", () => api.post(B, { update: [{ inventory_item_id: pItem, location_id: fLoc, stocked_quantity: 9 }] }, bearer(p.owner))],
+          ["single DELETE", () => api.delete(`/vendor/inventory-items/${pItem}/location-levels/${fLoc}`, bearer(p.member))],
+        ]
+        expect(await outcomesOf(attacks)).toEqual(allRefused(attacks))
+        expect(await levelRows([pItem], [fLoc])).toEqual(before)
+        expect(await liveLevel(pItem, fLoc)).toEqual({ id: mixed, stocked: 0 })
+      })
+    })
+
+    describe("DELETE /vendor/stock-locations/:id", () => {
+      it("another store's location, or one that does not exist, is refused, and the owner keeps its location, link and stock; its own still deletes", async () => {
+        const p = await team(`Location P ${uid()}`)
+        const f = await team(`Location F ${uid()}`)
+        const fLoc = await locationOf(f.store.id)
+        const fItem = await itemOf(f.store.id)
+        const fLevel = await levelAt(fItem, fLoc, 50)
+        const locationRow = async (id: string) =>
+          (await pg().raw(`SELECT id, deleted_at IS NOT NULL AS deleted FROM stock_location WHERE id = ?`, [id])).rows[0] ?? null
+        const linkOf = async (id: string) =>
+          (await query().graph({ entity: "seller_stock_location", fields: ["seller_id"], filters: { stock_location_id: id } })).data.map(
+            (r: { seller_id: string }) => r.seller_id
+          )
+
+        const attacks: Attack[] = [
+          ["F's location", () => api.delete(`/vendor/stock-locations/${fLoc}`, bearer(p.owner))],
+          ["a location that does not exist", () => api.delete(`/vendor/stock-locations/sloc_does_not_exist`, bearer(p.member))],
+        ]
+        expect(await outcomesOf(attacks)).toEqual(allRefused(attacks))
+        expect(await locationRow(fLoc)).toEqual({ id: fLoc, deleted: false })
+        expect(await linkOf(fLoc)).toEqual([f.store.id])
+        expect(await liveLevel(fItem, fLoc)).toEqual({ id: fLevel, stocked: 50 })
+        const listed = await call(api.get("/vendor/stock-locations", bearer(f.owner)))
+        expect(listed.data.stock_locations.map((l: { id: string }) => l.id)).toEqual([fLoc])
+        const stocked = await call(api.post("/vendor/inventory-items/location-levels/batch", { update: [{ inventory_item_id: fItem, location_id: fLoc, stocked_quantity: 51 }] }, bearer(f.owner)))
+        expect(stocked.status).toBe(200)
+
+        const pLoc = await locationOf(p.store.id)
+        const own = await call(api.delete(`/vendor/stock-locations/${pLoc}`, bearer(p.member)))
+        expect({ status: own.status, deleted: own.data?.deleted }).toEqual({ status: 200, deleted: true })
+        expect(await locationRow(pLoc)).toEqual({ id: pLoc, deleted: true })
+      })
+    })
+
+    describe("POST /vendor/pos/orders", () => {
+      const previous = process.env.FF_POS_V1
+      beforeEach(() => {
+        process.env.FF_POS_V1 = "true"
+      })
+      afterEach(() => {
+        if (previous === undefined) delete process.env.FF_POS_V1
+        else process.env.FF_POS_V1 = previous
+      })
+
+      /** A product of the store with one variant; its inventory item when `item` is given. */
+      async function productOf(storeId: string, item?: string) {
+        const [product] = await container()
+          .resolve(Modules.PRODUCT)
+          .createProducts([{ title: `Honey ${uid()}`, options: [{ title: "Size", values: ["Jar"] }], variants: [{ title: "Jar", options: { Size: "Jar" }, manage_inventory: !!item }] }])
+        await link().create({ [SELLER_MODULE]: { seller_id: storeId }, [Modules.PRODUCT]: { product_id: product.id } })
+        if (item) await link().create({ [Modules.PRODUCT]: { variant_id: product.variants[0].id }, [Modules.INVENTORY]: { inventory_item_id: item } })
+        return product.variants[0].id as string
+      }
+      const orderCount = async () => Number((await pg().raw(`SELECT count(*)::int AS n FROM "order" WHERE deleted_at IS NULL`)).rows[0].n)
+
+      it("another store's variant, a variant of the store's that needs another store's item, and a missing variant are refused before anything is written; the store's own sale moves its own stock", async () => {
+        const p = await team(`POS P ${uid()}`)
+        const f = await team(`POS F ${uid()}`)
+        const fLoc = await locationOf(f.store.id)
+        const fItem = await itemOf(f.store.id)
+        const fLevel = await levelAt(fItem, fLoc, 50)
+        const fVariant = await productOf(f.store.id, fItem)
+        const fUntracked = await productOf(f.store.id)
+        const pVariantNeedingF = await productOf(p.store.id, fItem)
+        const ordersBefore = await orderCount()
+        const sale = (variantId: string, token: string) => api.post("/vendor/pos/orders", { items: [{ variant_id: variantId, quantity: 7, unit_price: 1 }] }, bearer(token))
+
+        const attacks: Attack[] = [
+          ["F's variant", () => sale(fVariant, p.owner)],
+          ["F's variant with no inventory", () => sale(fUntracked, p.member)],
+          ["P's variant requiring F's item", () => sale(pVariantNeedingF, p.owner)],
+          ["a variant that does not exist", () => sale("variant_does_not_exist", p.owner)],
+        ]
+        expect(await outcomesOf(attacks)).toEqual(allRefused(attacks))
+        expect(await liveLevel(fItem, fLoc)).toEqual({ id: fLevel, stocked: 50 })
+        expect(await orderCount()).toBe(ordersBefore)
+
+        const pLoc = await locationOf(p.store.id)
+        const pItem = await itemOf(p.store.id)
+        await levelAt(pItem, pLoc, 30)
+        const pVariant = await productOf(p.store.id, pItem)
+        const own = await call(api.post("/vendor/pos/orders", { items: [{ variant_id: pVariant, quantity: 2, unit_price: 4 }, { title: "Coffee", quantity: 1, unit_price: 2 }] }, bearer(p.member)))
+        expect({ status: own.status, channel: own.data?.channel }).toEqual({ status: 201, channel: "pos" })
+        expect((await liveLevel(pItem, pLoc))?.stocked).toBe(28)
+        expect(await liveLevel(fItem, fLoc)).toEqual({ id: fLevel, stocked: 50 })
+      })
+    })
+
+    describe("POST and DELETE /vendor/inventory-items/:id, and ticket products' items", () => {
+      it("an item with no live seller link, never linked or dismissed, is refused to every store, and its row is unchanged; the store's own item still updates and deletes", async () => {
+        const p = await team(`Item P ${uid()}`)
+        const f = await team(`Item F ${uid()}`)
+        const unlinked = await itemOf(null)
+        const dismissed = await itemOf(p.store.id)
+        await link().dismiss({ [SELLER_MODULE]: { seller_id: p.store.id }, [Modules.INVENTORY]: { inventory_item_id: dismissed } })
+        const itemRow = async (id: string) => (await pg().raw(`SELECT sku, title, deleted_at IS NOT NULL AS deleted FROM inventory_item WHERE id = ?`, [id])).rows[0]
+        const before = { unlinked: await itemRow(unlinked), dismissed: await itemRow(dismissed) }
+
+        const attacks: Attack[] = [
+          ["F renames the unlinked item", () => api.post(`/vendor/inventory-items/${unlinked}`, { title: "F was here" }, bearer(f.owner))],
+          ["F deletes the unlinked item", () => api.delete(`/vendor/inventory-items/${unlinked}`, bearer(f.member))],
+          ["F renames the item whose link was dismissed", () => api.post(`/vendor/inventory-items/${dismissed}`, { title: "F again" }, bearer(f.owner))],
+          ["F deletes the item whose link was dismissed", () => api.delete(`/vendor/inventory-items/${dismissed}`, bearer(f.member))],
+          ["P renames the item whose link it dismissed", () => api.post(`/vendor/inventory-items/${dismissed}`, { title: "P" }, bearer(p.owner))],
+        ]
+        expect(await outcomesOf(attacks)).toEqual(allRefused(attacks))
+        expect({ unlinked: await itemRow(unlinked), dismissed: await itemRow(dismissed) }).toEqual(before)
+
+        const own = await itemOf(p.store.id)
+        const renamed = await call(api.post(`/vendor/inventory-items/${own}`, { title: "Jam jar" }, bearer(p.member)))
+        expect({ status: renamed.status, title: renamed.data?.inventory_item?.title }).toEqual({ status: 200, title: "Jam jar" })
+        const deleted = await call(api.delete(`/vendor/inventory-items/${own}`, bearer(p.owner)))
+        expect({ status: deleted.status, deleted: deleted.data?.deleted }).toEqual({ status: 200, deleted: true })
+      })
+
+      it("a ticket product's items are linked to the store that made it: it stocks and renames them, another store cannot touch them, and the seats stay at the platform's location", async () => {
+        const p = await team(`Ticket P ${uid()}`)
+        const f = await team(`Ticket F ${uid()}`)
+        await ensureStoreInfra(container())
+        const stores = container().resolve(Modules.STORE)
+        const [store] = await stores.listStores()
+        let platformLocation: string = store.default_location_id
+        if (!platformLocation) {
+          const [location] = await container().resolve(Modules.STOCK_LOCATION).createStockLocations([{ name: `Platform ${uid()}` }])
+          platformLocation = location.id
+          await stores.updateStores(store.id, { default_location_id: platformLocation })
+        }
+        const pLoc = await locationOf(p.store.id)
+        const [venue] = await container().resolve(TICKET_BOOKING_MODULE).createVenues([{ name: `Hall ${uid()}` }])
+        const created = await call(
+          api.post(
+            "/vendor/ticket-products",
+            { name: `Show ${uid()}`, venue_id: venue.id, dates: ["2027-01-15", "2027-01-16"], variants: [{ row_type: "standard", seat_count: 10, prices: [{ currency_code: "usd", amount: 20 }] }] },
+            bearer(p.owner)
+          )
+        )
+        expect(created.status).toBe(201)
+        const { data: variants } = await query().graph({ entity: "product_variant", fields: ["inventory_items.inventory_item_id"], filters: { product_id: created.data.ticket_product.product_id } })
+        const ticketItems: string[] = variants.flatMap((v: { inventory_items: Array<{ inventory_item_id: string }> }) => v.inventory_items.map((i) => i.inventory_item_id)).sort()
+        expect(ticketItems).toHaveLength(2)
+        const { data: itemLinks } = await query().graph({ entity: "seller_inventory_item", fields: ["seller_id", "inventory_item_id"], filters: { inventory_item_id: ticketItems } })
+        expect(itemLinks.map((l: { seller_id: string; inventory_item_id: string }) => [l.inventory_item_id, l.seller_id]).sort()).toEqual(ticketItems.map((id) => [id, p.store.id]))
+        expect(await liveLevel(ticketItems[0], platformLocation)).toMatchObject({ stocked: 10 })
+
+        const refused = await outcomesOf([
+          ["F renames a ticket item", () => api.post(`/vendor/inventory-items/${ticketItems[0]}`, { title: "F was here" }, bearer(f.owner))],
+          ["F deletes a ticket item", () => api.delete(`/vendor/inventory-items/${ticketItems[1]}`, bearer(f.owner))],
+        ])
+        expect(refused.map(({ label, status }) => ({ label, status }))).toEqual([
+          { label: "F renames a ticket item", status: 403 },
+          { label: "F deletes a ticket item", status: 403 },
+        ])
+        const stocked = await call(api.post("/vendor/inventory-items/location-levels/batch", { create: [{ inventory_item_id: ticketItems[0], location_id: pLoc, stocked_quantity: 4 }] }, bearer(p.member)))
+        expect(stocked.status).toBe(200)
+        const renamed = await call(api.post(`/vendor/inventory-items/${ticketItems[1]}`, { title: "Saturday seats" }, bearer(p.owner)))
+        expect({ status: renamed.status, title: renamed.data?.inventory_item?.title }).toEqual({ status: 200, title: "Saturday seats" })
+        expect(await liveLevel(ticketItems[1], platformLocation)).toMatchObject({ stocked: 10 })
+      })
+
+      it("the backfill links an unowned item to the one store whose product needs it, writes nothing on a dry run, and lists the rest", async () => {
+        const p = await team(`Backfill P ${uid()}`)
+        const f = await team(`Backfill F ${uid()}`)
+        /** A product of the store whose one variant requires `item`. */
+        const requiredBy = async (storeId: string, item: string) => {
+          const [product] = await container()
+            .resolve(Modules.PRODUCT)
+            .createProducts([{ title: `Seats ${uid()}`, options: [{ title: "Row", values: ["A"] }], variants: [{ title: "A", options: { Row: "A" }, manage_inventory: true }] }])
+          await link().create({ [SELLER_MODULE]: { seller_id: storeId }, [Modules.PRODUCT]: { product_id: product.id } })
+          await link().create({ [Modules.PRODUCT]: { variant_id: product.variants[0].id }, [Modules.INVENTORY]: { inventory_item_id: item } })
+        }
+        const oldTicketItem = await itemOf(null)
+        await requiredBy(p.store.id, oldTicketItem)
+        const shared = await itemOf(null)
+        await requiredBy(p.store.id, shared)
+        await requiredBy(f.store.id, shared)
+        const orphan = await itemOf(null)
+        const ownersOf = async (ids: string[]) =>
+          (await query().graph({ entity: "seller_inventory_item", fields: ["seller_id", "inventory_item_id"], filters: { inventory_item_id: ids } })).data
+            .map((l: { seller_id: string; inventory_item_id: string }) => [l.inventory_item_id, l.seller_id])
+            .sort()
+        const mine = [oldTicketItem, shared, orphan]
+        const lines: string[] = []
+
+        const dry = await linkUnownedInventoryItems(container(), { apply: false, log: (line) => lines.push(line) })
+        expect(dry.link.filter((l) => mine.includes(l.inventory_item_id))).toEqual([{ inventory_item_id: oldTicketItem, seller_id: p.store.id }])
+        expect(dry.leftAlone.filter((l) => mine.includes(l.inventory_item_id)).sort((a, b) => a.inventory_item_id.localeCompare(b.inventory_item_id))).toEqual(
+          [
+            { inventory_item_id: shared, reason: `products of 2 stores require it: ${[p.store.id, f.store.id].sort().join(", ")}` },
+            { inventory_item_id: orphan, reason: "no live variant of a store's product requires it" },
+          ].sort((a, b) => a.inventory_item_id.localeCompare(b.inventory_item_id))
+        )
+        expect(await ownersOf(mine)).toEqual([])
+        expect(lines).toContain(`would link ${oldTicketItem} -> ${p.store.id}`)
+
+        const applied = await linkUnownedInventoryItems(container(), { apply: true, log: () => undefined })
+        expect(applied.linked.filter((l) => mine.includes(l.inventory_item_id))).toEqual([{ inventory_item_id: oldTicketItem, seller_id: p.store.id }])
+        expect(await ownersOf(mine)).toEqual([[oldTicketItem, p.store.id]])
+        const again = await linkUnownedInventoryItems(container(), { apply: false, log: () => undefined })
+        expect(again.link.filter((l) => mine.includes(l.inventory_item_id))).toEqual([])
+
+        const ownerRenames = await call(api.post(`/vendor/inventory-items/${oldTicketItem}`, { title: "Row A" }, bearer(p.owner)))
+        expect(ownerRenames.status).toBe(200)
+        const otherRenames = await call(api.post(`/vendor/inventory-items/${oldTicketItem}`, { title: "F" }, bearer(f.owner)))
+        expect(otherRenames.status).toBe(403)
+      })
+    })
+
+    describe("POST /vendor/reservations", () => {
+      it("a reservation naming another store's order line item, or one that does not exist, is refused and none is made; the store's own line item, and none, still work", async () => {
+        const p = await team(`Reserve P ${uid()}`)
+        const f = await team(`Reserve F ${uid()}`)
+        const pLoc = await locationOf(p.store.id)
+        const pItem = await itemOf(p.store.id)
+        await levelAt(pItem, pLoc, 20)
+        const orderOf = async (storeId: string) => {
+          const order = await container().resolve(Modules.ORDER).createOrders({ currency_code: "usd", email: "buyer@example.com", items: [{ title: `Jam ${uid()}`, quantity: 2, unit_price: 5 }] })
+          await link().create({ [SELLER_MODULE]: { seller_id: storeId }, [Modules.ORDER]: { order_id: order.id } })
+          return order.items[0].id as string
+        }
+        const fLine = await orderOf(f.store.id)
+        const pLine = await orderOf(p.store.id)
+        const reservationsOf = async (lineItemId: string) =>
+          (await query().graph({ entity: "reservation", fields: ["id"], filters: { line_item_id: lineItemId } })).data
+        const reserve = (lineItemId: string | null, token: string) =>
+          api.post("/vendor/reservations", { ...(lineItemId === null ? {} : { line_item_id: lineItemId }), location_id: pLoc, inventory_item_id: pItem, quantity: 1 }, bearer(token))
+
+        const attacks: Attack[] = [
+          ["F's order line item", () => reserve(fLine, p.owner)],
+          ["a line item that does not exist", () => reserve("ordli_does_not_exist", p.member)],
+        ]
+        expect(await outcomesOf(attacks)).toEqual(allRefused(attacks))
+        expect(await reservationsOf(fLine)).toEqual([])
+        expect(await reservationsOf("ordli_does_not_exist")).toEqual([])
+
+        const own = await call(reserve(pLine, p.member))
+        expect(own.status).toBe(201)
+        expect((await reservationsOf(pLine)).length).toBe(1)
+        const none = await call(reserve(null, p.owner))
+        expect(none.status).toBe(201)
       })
     })
 
