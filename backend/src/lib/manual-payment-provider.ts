@@ -23,9 +23,18 @@ import { completionPaysWith, whatCartTotalOwes } from "./cart-payment-amount"
  * authorizes it the same way for tickets, digital products, subscriptions
  * and rentals. Hiding the provider in the storefront does not stop a client.
  *
- * So a completion that would pay on the manual provider is refused, at both
- * seams FBM's cart-completion guards run at
- * (`workflows/hooks/validate-manual-payment-provider.ts`), unless:
+ * So a session on the manual provider is refused when a store client asks for
+ * one (`api/middlewares/manual-payment-session-guard.ts`), and a completion
+ * that would pay on one is refused, at both seams FBM's cart-completion
+ * guards run at (`workflows/hooks/validate-manual-payment-provider.ts`),
+ * unless one of the two exceptions below holds. Both checks are needed: at
+ * the main checkout the guard reads the cart's sessions and Mercur's workflow
+ * then reads them again and authorizes the first, with nothing holding the
+ * cart between the two reads, so a manual session opened in that window was
+ * paid on (measured in review: 13 of 40 plain-HTTP attempts placed a paid,
+ * captured order nobody was charged for). Refused at the session, a client
+ * cannot hold one; the completion guards stay for a session opened while the
+ * switch was on, or before the session check existed. The exceptions:
  *
  *  - the environment allows it, `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1`. Unset,
  *    which is what production runs with, it refuses. An environment variable
@@ -35,7 +44,9 @@ import { completionPaysWith, whatCartTotalOwes } from "./cart-payment-amount"
  *    each one that wants it says so. Read on every call; or
  *  - the completion is run as a step of a workflow that collected the money
  *    itself and uses the provider to record it:
- *    `WORKFLOWS_THAT_RECORD_THEIR_OWN_CHARGE`.
+ *    `WORKFLOWS_THAT_RECORD_THEIR_OWN_CHARGE`. (A completion-only exception:
+ *    that workflow opens its session server-side, never through the store
+ *    route the session check sits on.)
  *
  * A cart that owes nothing is not refused for the session it holds:
  * `validateCartPaymentsStep` skips payment at a total of zero or less, so no
@@ -105,6 +116,13 @@ export const MANUAL_PAYMENT_NOT_ALLOWED = "manual_payment_not_allowed"
  */
 export const MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE =
   "This payment method is not available, so your order was not placed and you have not been charged. Please choose another payment method."
+
+/**
+ * What a client asking for a session on the manual provider is told
+ * (`api/middlewares/manual-payment-session-guard.ts`), with the same code.
+ * Nothing was opened, and no order is in question yet.
+ */
+export const MANUAL_PAYMENT_SESSION_NOT_ALLOWED_MESSAGE = "This payment method is not available. Please choose another payment method."
 
 /**
  * The refusal: `not_allowed`, which every route answers 400, as FBM's other

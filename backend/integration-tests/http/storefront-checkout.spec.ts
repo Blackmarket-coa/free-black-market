@@ -7,7 +7,12 @@ import { createRegionsWorkflow, createShippingOptionsWorkflow } from "@medusajs/
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { CART_NOTHING_TO_PAY, CART_NOTHING_TO_PAY_MESSAGE } from "../../src/api/middlewares/cart-completion-guards"
 import { STRIPE_EVENTS_DROPPED_AT_PAYMENT_WEBHOOK } from "../../src/api/middlewares/payment-webhook-filter"
-import { MANUAL_PAYMENT_CHECKOUT_ENV, MANUAL_PAYMENT_NOT_ALLOWED, MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE } from "../../src/lib/manual-payment-provider"
+import {
+  MANUAL_PAYMENT_CHECKOUT_ENV,
+  MANUAL_PAYMENT_NOT_ALLOWED,
+  MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE,
+  MANUAL_PAYMENT_SESSION_NOT_ALLOWED_MESSAGE,
+} from "../../src/lib/manual-payment-provider"
 import { FOOD_DISTRIBUTION_MODULE } from "../../src/modules/food-distribution"
 import { trackSubscribers } from "./helpers/drain-subscribers"
 import { allowManualPaymentCheckout } from "./helpers/manual-payment"
@@ -37,10 +42,12 @@ jest.setTimeout(300 * 1000)
  *  4. Shipping tax was lost for every seller but the one picked last.
  *  5. The delivery step's eligibility check was refused to a guest.
  *  6. Any store client could place a paid, captured order for free on
- *     Medusa's manual payment provider, whatever the region lists. This spec
- *     does not set `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT`, so it runs as
- *     production does, and the one case that needs the provider to work
- *     sets the switch for itself.
+ *     Medusa's manual payment provider, whatever the region lists; and with
+ *     only the completion guard in the way, by opening the manual session
+ *     between that guard's read and Mercur's (the race the review measured,
+ *     replayed here deterministically). This spec does not set
+ *     `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT`, so it runs as production does; the
+ *     cases that need a manual session set the switch for themselves.
  *
  * The storefront's field lists and its pay-button check are read out of its
  * source, so a change there is tested here.
@@ -553,7 +560,16 @@ medusaIntegrationTestRunner({
         ["no payment session at all", "none"],
       ])("%s: refused 409 cart_nothing_to_pay before Mercur runs, and nothing is written", async (_label: string, provider: string) => {
         const w = await world({ priceA: 0, shipA: 0 })
-        const { cartId, cart, session, h } = await shop(w, { lines: ["A"], ship: ["A"], provider })
+        // A manual session opens only while the switch is on (section 6); the
+        // completion below runs with it off, as production does.
+        const refuseAgain = provider === MANUAL ? allowManualPaymentCheckout() : () => {}
+        let shopped: Awaited<ReturnType<typeof shop>>
+        try {
+          shopped = await shop(w, { lines: ["A"], ship: ["A"], provider })
+        } finally {
+          refuseAgain()
+        }
+        const { cartId, cart, session, h } = shopped
         expect(num(cart.total)).toBe(0)
         expect(session?.provider_id ?? "none").toBe(provider)
         if (provider === CARD) confirmCard(session.data.id)
@@ -607,26 +623,113 @@ medusaIntegrationTestRunner({
     describe("6. Medusa's manual payment provider at the main checkout", () => {
       afterEach(settle)
 
-      /** What a refused cart is left with: no order set, not completed, its session as it was, no payment. */
-      async function expectNothingPlaced(cartId: string, collectionId: string) {
+      const sessionsOf = async (collectionId: string) =>
+        (await container().resolve(Modules.PAYMENT).listPaymentSessions({ payment_collection_id: collectionId })).map((s: any) => [s.provider_id, s.status])
+
+      /** What a refused cart is left with: no order set, not completed, these sessions, no payment. */
+      async function expectNothingPlaced(cartId: string, collectionId: string, sessions: Array<[string, string]>) {
         expect(await orderSetsOfCart(cartId)).toEqual([])
         expect((await container().resolve(Modules.CART).retrieveCart(cartId)).completed_at ?? null).toBeNull()
-        const sessions = await container().resolve(Modules.PAYMENT).listPaymentSessions({ payment_collection_id: collectionId })
-        expect(sessions.map((s: any) => [s.provider_id, s.status])).toEqual([[MANUAL, "pending"]])
+        expect(await sessionsOf(collectionId)).toEqual(sessions)
         expect(await paymentsOfCollection(collectionId)).toEqual([])
       }
 
-      withStorefront("a paid cart on a manual session is refused 400 manual_payment_not_allowed before Mercur authorizes anything; nothing is written", async () => {
+      /** Open the manual session as a client can only while the switch is on: a session from before the session check, or a dev stack's. */
+      async function shopOnManualWhileAllowed(w: World) {
+        const refuseAgain = allowManualPaymentCheckout()
+        try {
+          return await shop(w, { lines: ["A"], ship: ["A"], provider: MANUAL })
+        } finally {
+          refuseAgain()
+        }
+      }
+
+      withStorefront("a store client cannot open a session on it: 400 manual_payment_not_allowed and nothing opened, though a region that lists only the card did not stop it", async () => {
         expect(process.env[MANUAL_PAYMENT_CHECKOUT_ENV]).toBeUndefined()
+        const w = await world({ providers: [CARD] })
+        const h = keyed(w)
+        const offered = (await ok("GET /store/payment-providers", api.get(`/store/payment-providers?region_id=${w.region.id}`, h))).payment_providers
+        expect(offered.map((p: any) => p.id)).toEqual([CARD])
+        const { cartId, cart } = await shop(w, { lines: ["A"], ship: ["A"], provider: CARD })
+        const collectionId = cart.payment_collection.id as string
+        expect(await sessionsOf(collectionId)).toEqual([[CARD, "pending"]])
+
+        // What a script sends: the storefront's own call, with the manual provider.
+        const res = await answer(api.post(`/store/payment-collections/${collectionId}/payment-sessions`, { provider_id: MANUAL }, h))
+        expect(res).toEqual({ status: 400, data: { code: MANUAL_PAYMENT_NOT_ALLOWED, type: "not_allowed", message: MANUAL_PAYMENT_SESSION_NOT_ALLOWED_MESSAGE } })
+        // Refused before Medusa's route ran: the card session is still the only one (opening another would have deleted it).
+        expect(await sessionsOf(collectionId)).toEqual([[CARD, "pending"]])
+        await expectNothingPlaced(cartId, collectionId, [[CARD, "pending"]])
+
+        // The region's list is not what stops it: with the switch on, the same call opens a manual session in this card-only region.
+        const refuseAgain = allowManualPaymentCheckout()
+        try {
+          await ok("POST payment-sessions (manual, switch on)", api.post(`/store/payment-collections/${collectionId}/payment-sessions`, { provider_id: MANUAL }, h))
+        } finally {
+          refuseAgain()
+        }
+        expect(await sessionsOf(collectionId)).toEqual([[MANUAL, "pending"]])
+      })
+
+      withStorefront("the race the review measured, replayed: a manual session asked for between the guard's read and Mercur's own cart read is refused, so no order is placed on a session nobody paid", async () => {
         const w = await world()
-        const { cartId, cart, session, h } = await shop(w, { lines: ["A"], ship: ["A"], provider: MANUAL })
+        const { cartId, cart, session, h } = await shop(w, { lines: ["A"], ship: ["A"], provider: CARD })
+        expect(session.provider_id).toBe(CARD)
+        const collectionId = cart.payment_collection.id as string
+        // The buyer never confirms the card. The swap is sent from inside Mercur's first cart read (its
+        // completeCartFields, the only read that asks for raw_original_shipping_total), when every FBM
+        // middleware on the route has read the cart already: the window the review hit 13 times in 40.
+        type Tracer = (fn: () => Promise<unknown>, opts: any) => Promise<unknown>
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { Query } = require("@medusajs/framework/modules-sdk") as { Query: { traceRemoteQuery?: Tracer; traceGraphQuery?: Tracer } }
+        const savedRemote = Query.traceRemoteQuery
+        const savedGraph = Query.traceGraphQuery
+        const seen: string[] = []
+        let swap: Awaited<ReturnType<typeof answer>> | null = null
+        Query.traceGraphQuery = async (fn, opts) => {
+          if (opts?.entity === "cart" && Array.isArray(opts?.fields) && opts.fields.includes("payment_collection.payment_sessions.provider_id")) seen.push("guard read")
+          return fn()
+        }
+        Query.traceRemoteQuery = async (fn, opts) => {
+          if (!swap && opts?.entryPoint === "cart" && Array.isArray(opts?.fields) && opts.fields.includes("raw_original_shipping_total")) {
+            seen.push("mercur cart read")
+            swap = await answer(api.post(`/store/payment-collections/${collectionId}/payment-sessions`, { provider_id: MANUAL }, h))
+          }
+          return fn()
+        }
+        let res: Awaited<ReturnType<typeof answer>>
+        try {
+          res = await placeOrder(cartId, h)
+          await drainSubscribers()
+        } finally {
+          Query.traceRemoteQuery = savedRemote
+          Query.traceGraphQuery = savedGraph
+        }
+
+        // The swap really landed in the window: after the guard's read, inside Mercur's.
+        expect(seen.slice(0, 2)).toEqual(["guard read", "mercur cart read"])
+        expect(swap).toEqual({ status: 400, data: { code: MANUAL_PAYMENT_NOT_ALLOWED, type: "not_allowed", message: MANUAL_PAYMENT_SESSION_NOT_ALLOWED_MESSAGE } })
+        // So Mercur authorized the card session the guard saw, which the buyer never confirmed: no order.
+        expect(res!.status).not.toBe(200)
+        expect(await orderSetsOfCart(cartId)).toEqual([])
+        const payments = await container().resolve(Modules.PAYMENT).listPayments({ payment_collection_id: collectionId }, { relations: ["captures"] })
+        expect(payments.filter((p: any) => p.provider_id === MANUAL)).toEqual([])
+        expect(payments.flatMap((p: any) => p.captures ?? [])).toEqual([])
+        expect((await sessionsOf(collectionId)).filter(([provider]) => provider === MANUAL)).toEqual([])
+        expect(stripe.capture).not.toHaveBeenCalled()
+      })
+
+      withStorefront("a manual session opened while the switch was on is still refused at completion (the backstop): 400 before Mercur authorizes anything, and the card then completes", async () => {
+        const w = await world()
+        const { cartId, cart, session, h } = await shopOnManualWhileAllowed(w)
+        expect(process.env[MANUAL_PAYMENT_CHECKOUT_ENV]).toBeUndefined()
         expect(num(cart.total)).toBe(15)
         expect({ provider: session.provider_id, amount: num(session.amount), status: session.status }).toEqual({ provider: MANUAL, amount: 15, status: "pending" })
 
         const res = await placeOrder(cartId, h)
         await drainSubscribers()
         expect(res).toEqual({ status: 400, data: { code: MANUAL_PAYMENT_NOT_ALLOWED, type: "not_allowed", message: MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE } })
-        await expectNothingPlaced(cartId, cart.payment_collection.id)
+        await expectNothingPlaced(cartId, cart.payment_collection.id, [[MANUAL, "pending"]])
 
         // The buyer's next step works: choosing the card replaces the session, and that cart completes.
         await ok("POST payment-sessions (card)", api.post(`/store/payment-collections/${cart.payment_collection.id}/payment-sessions`, { provider_id: CARD }, h))
@@ -639,22 +742,6 @@ medusaIntegrationTestRunner({
         expect(placed.status).toBe(200)
         expect(await paymentsOfCollection(cart.payment_collection.id)).toEqual([{ amount: 15, captured: 15, refunded: 0, canceled: false }])
         expect(stripe.capture).toHaveBeenCalledTimes(1)
-      })
-
-      withStorefront("the region's provider list is no control: in a region that lists only the card, a manual session still opens, and the completion is refused", async () => {
-        const w = await world({ providers: [CARD] })
-        const h = keyed(w)
-        const offered = (await ok("GET /store/payment-providers", api.get(`/store/payment-providers?region_id=${w.region.id}`, h))).payment_providers
-        expect(offered.map((p: any) => p.id)).toEqual([CARD])
-
-        const { cartId, cart, session } = await shop(w, { lines: ["A"], ship: ["A"], provider: MANUAL })
-        expect({ provider: session.provider_id, amount: num(session.amount), status: session.status }).toEqual({ provider: MANUAL, amount: 15, status: "pending" })
-
-        const res = await placeOrder(cartId, h)
-        await drainSubscribers()
-        expect(res.status).toBe(400)
-        expect(res.data.code).toBe(MANUAL_PAYMENT_NOT_ALLOWED)
-        await expectNothingPlaced(cartId, cart.payment_collection.id)
       })
 
       withStorefront("what the refusal stops: with FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1 the same calls place an order recorded as paid and captured, and no card is ever asked", async () => {

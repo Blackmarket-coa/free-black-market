@@ -14,7 +14,7 @@ services:
     command: ["pnpm", "dev"]
     # Local only. The seed scripts give the region nothing but Medusa's manual
     # payment provider (pp_system_default), which charges nobody, and the
-    # backend refuses a checkout on it unless this is set
+    # backend refuses a session and a checkout on it unless this is set
     # (backend/src/lib/manual-payment-provider.ts). It belongs here and not in
     # docker-compose.yml, which production layers its own file on top of.
     environment:

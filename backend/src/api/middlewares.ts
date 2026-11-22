@@ -40,6 +40,7 @@ import { refuseUnfinishedCartCompletion } from "./middlewares/cart-completion-fi
 import { refuseGuardedCartCompletion } from "./middlewares/cart-completion-guards";
 import { cartPaymentMiddlewareRoutes } from "./middlewares/cart-payment-refresh";
 import { paymentWebhookMiddlewareRoutes } from "./middlewares/payment-webhook-filter";
+import { manualPaymentSessionMiddlewareRoutes } from "./middlewares/manual-payment-session-guard";
 import { exceptCommunityReads } from "./middlewares/community-write-gate";
 import { refuseCoreStoreReturnCreate } from "./middlewares/refuse-core-store-return";
 import { refuseTakenEmailRegistration } from "./middlewares/refuse-taken-email-registration";
@@ -1299,6 +1300,14 @@ export default defineMiddlewares({
     // failure, refund and dispute ones FBM's subscribers read included,
     // reaches Medusa's route with its raw body untouched.
     ...paymentWebhookMiddlewareRoutes,
+    // Medusa's POST /store/payment-collections/:id/payment-sessions: a session
+    // on Medusa's manual provider (pp_system_*), which charges nobody, is
+    // refused 400 manual_payment_not_allowed unless
+    // FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1. The completion guards alone could be
+    // raced at the main checkout: a manual session opened between the guard's
+    // read and Mercur's was paid on
+    // (src/api/middlewares/manual-payment-session-guard.ts).
+    ...manualPaymentSessionMiddlewareRoutes,
     // The main checkout, POST /store/carts/:id/complete (Mercur's route), has
     // three middlewares of FBM's, and they run in the order this file declares
     // them (one matcher and method: the route sorter keeps declaration order).
