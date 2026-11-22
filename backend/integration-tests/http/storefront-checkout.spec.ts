@@ -5,7 +5,12 @@ import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { createRegionsWorkflow, createShippingOptionsWorkflow } from "@medusajs/medusa/core-flows"
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
-import { CART_NOTHING_TO_PAY, CART_NOTHING_TO_PAY_MESSAGE } from "../../src/api/middlewares/cart-completion-guards"
+import {
+  CART_NOTHING_TO_PAY,
+  CART_NOTHING_TO_PAY_MESSAGE,
+  CART_SELLER_INACTIVE,
+  cartSellerInactiveMessage,
+} from "../../src/api/middlewares/cart-completion-guards"
 import { STRIPE_EVENTS_DROPPED_AT_PAYMENT_WEBHOOK } from "../../src/api/middlewares/payment-webhook-filter"
 import {
   MANUAL_PAYMENT_CHECKOUT_ENV,
@@ -48,6 +53,8 @@ jest.setTimeout(300 * 1000)
  *     replayed here deterministically). This spec does not set
  *     `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT`, so it runs as production does; the
  *     cases that need a manual session set the switch for themselves.
+ *  7. A cart holding a line from a seller that is not active was answered
+ *     500 by Mercur after the buyer's card hold, which nothing released.
  *
  * The storefront's field lists and its pay-button check are read out of its
  * source, so a change there is tested here.
@@ -757,6 +764,62 @@ medusaIntegrationTestRunner({
         } finally {
           refuseAgain()
         }
+      })
+    })
+
+    describe("7. a cart holding a line from a seller that is not active (SD-149 (6))", () => {
+      afterEach(settle)
+
+      withStorefront("refused 409 cart_seller_inactive after the card hold, which is released (Stripe's cancel, the session gone); a retry is refused the same way; without the line the next attempt places the order", async () => {
+        const w = await world()
+        const { cartId, cart, session, h } = await shop(w, { lines: ["A", "B"], ship: ["A", "B"] })
+        const collectionId = cart.payment_collection.id as string
+        expect(num(cart.total)).toBe(32)
+        // The buyer's card is confirmed (the hold), then seller A stops trading before "Place order" lands.
+        confirmCard(session.data.id)
+        await container().resolve(SELLER_MODULE).updateSellers({ id: w.sellerA.id, store_status: "INACTIVE" })
+        const lineA = (await container().resolve(Modules.CART).retrieveCart(cartId, { relations: ["items"] })).items.find(
+          (item: any) => item.product_id === w.productA.id
+        )
+
+        const res = await placeOrder(cartId, h)
+        await drainSubscribers()
+        expect(res).toEqual({
+          status: 409,
+          data: {
+            code: CART_SELLER_INACTIVE,
+            type: CART_SELLER_INACTIVE,
+            message: cartSellerInactiveMessage([{ id: lineA.id, title: lineA.product_title }]),
+            line_item_ids: [lineA.id],
+          },
+        })
+        expect(res.data.message).toContain(`"${lineA.product_title}"`)
+        // The hold is released: the intent cancelled at Stripe, and its session gone from the cart.
+        expect(stripe.cancel.mock.calls.map(([id]) => id)).toEqual([session.data.id])
+        expect(byId.get(session.data.id)?.status).toBe("canceled")
+        expect(await container().resolve(Modules.PAYMENT).listPaymentSessions({ payment_collection_id: collectionId })).toEqual([])
+        expect(await orderSetsOfCart(cartId)).toEqual([])
+        expect((await container().resolve(Modules.CART).retrieveCart(cartId)).completed_at ?? null).toBeNull()
+        expect(await paymentsOfCollection(collectionId)).toEqual([])
+
+        // A retry gets the same answer and has nothing more to cancel.
+        const again = await placeOrder(cartId, h)
+        await drainSubscribers()
+        expect(again.status).toBe(409)
+        expect(again.data.code).toBe(CART_SELLER_INACTIVE)
+        expect(stripe.cancel).toHaveBeenCalledTimes(1)
+
+        // What the message asks: the line removed (Mercur's route, which takes A's delivery with it), a new card session, the order placed.
+        await ok("DELETE line-item A", api.delete(`/store/carts/${cartId}/line-items/${lineA.id}`, h))
+        await ok("POST payment-sessions (card)", api.post(`/store/payment-collections/${collectionId}/payment-sessions`, { provider_id: CARD }, h))
+        const paying = (await ok("GET cart", api.get(`/store/carts/${cartId}?fields=${encodeURIComponent(CART_FIELDS as string)}`, h))).cart
+        expect(num(paying.total)).toBe(17)
+        const cardSession = paying.payment_collection.payment_sessions.find((s: any) => s.status === "pending")
+        confirmCard(cardSession.data.id)
+        const placed = await placeOrder(cartId, h)
+        await drainSubscribers()
+        expect(placed.status).toBe(200)
+        expect(await paymentsOfCollection(collectionId)).toEqual([{ amount: 17, captured: 17, refunded: 0, canceled: false }])
       })
     })
   },

@@ -7,6 +7,8 @@ import {
   judgeCartCompletion,
 } from "../../lib/cart-completion"
 import { CART_ALREADY_COMPLETED, type CartOwes, whatCartTotalOwes } from "../../lib/cart-payment-amount"
+import { releaseCartPaymentSessions } from "../../lib/cart-payment-refresh"
+import { type InactiveSellerLine, inactiveSellerLinesOf } from "../../lib/cart-sellers"
 import { createLogger } from "../../shared/logger"
 import { runMainCheckoutGuards } from "../../workflows/hooks/complete-cart-guards"
 
@@ -85,8 +87,16 @@ const log = createLogger("api/middlewares/cart-completion-guards")
  * after its order-set step is handed no payment collection
  * (`CART_NOTHING_TO_PAY` says how). A free checkout is not supported yet.
  *
- * Fails closed. When the cart, its order sets, its total, a completed cart's
- * order link or that order cannot be read, or a guard fails without refusing (anything
+ * Then a cart holding a line whose product's seller is not active is refused
+ * (409 `cart_seller_inactive`, naming the lines), by Mercur's own test,
+ * which Mercur's workflow makes too but answers with a 500 that never
+ * releases the buyer's card hold (`CART_SELLER_INACTIVE` says what was
+ * measured). On the way out the cart's open payment sessions are deleted,
+ * which cancels the intent the storefront's card confirmation placed
+ * (`releaseCartPaymentSessions`); this is the one write this middleware makes.
+ *
+ * Fails closed. When the cart, its order sets, its total, its lines' sellers,
+ * a completed cart's order link or that order cannot be read, or a guard fails without refusing (anything
  * but its `not_allowed` or `invalid_data` refusal), the completion does not
  * run and the buyer is answered 409 `cart_completion_check_failed`: the
  * order was not placed, try again shortly. Never "already placed" on
@@ -182,6 +192,35 @@ export async function refuseGuardedCartCompletion(
     return
   }
 
+  // A line from a seller that is not active: Mercur's workflow refuses the
+  // cart after the buyer's card hold and never releases it, so it is refused
+  // here, and the hold released (see `CART_SELLER_INACTIVE`).
+  let inactive: InactiveSellerLine[]
+  try {
+    inactive = await inactiveSellerLinesOf(query, cartId)
+  } catch (error) {
+    return answerCheckFailed(res, cartId, "the sellers of its lines could not be read", error)
+  }
+  if (inactive.length) {
+    const refusal = cartSellerInactiveResponse(inactive)
+    let released = true
+    try {
+      await releaseCartPaymentSessions(req.scope, cartId)
+    } catch (error) {
+      released = false
+      log.error(
+        `[cart-completion] cart ${cartId}: refused for an inactive seller, and its payment sessions could not be released, so a card hold may stand until the provider lets it lapse: ${(error as Error)?.message ?? error}`,
+        { cart_id: cartId }
+      )
+    }
+    log.warn(
+      `[cart-completion] cart ${cartId}: POST /store/carts/:id/complete on a cart with ${inactive.length} line(s) from a seller that is not active (${inactive.map((line) => line.id).join(", ")}); answered ${refusal.status} ${refusal.body.code}, Mercur not called, payment sessions ${released ? "released" : "NOT released"}`,
+      { cart_id: cartId }
+    )
+    res.status(refusal.status).json(refusal.body)
+    return
+  }
+
   try {
     await runMainCheckoutGuards({ input: { id: cartId }, cart: { id: cartId, completed_at: null } }, { container: req.scope })
   } catch (error) {
@@ -232,6 +271,58 @@ export function cartNothingToPayResponse(): {
   return {
     status: CART_NOTHING_TO_PAY_STATUS,
     body: { code: CART_NOTHING_TO_PAY, type: CART_NOTHING_TO_PAY, message: CART_NOTHING_TO_PAY_MESSAGE },
+  }
+}
+
+/**
+ * The `code` of a main-checkout completion refused because a line's product
+ * belongs to a seller that is not active (SD-149 (6)). Stable: clients and
+ * tests key on it.
+ *
+ * Why it is refused here. Mercur's `split-and-complete-cart` refuses such a
+ * cart itself (`validateCartSellersStep`), but with 500 `unexpected_state`
+ * ("Some products in the cart belong to inactive sellers") and nothing
+ * else: the storefront has confirmed the card by then, and the intent stayed
+ * `requires_capture` on every retry, Stripe's cancel never called, so the
+ * buyer's funds were held until Stripe let the hold lapse, about seven days
+ * (measured in review on Postgres). The test here is Mercur's
+ * (`lib/cart-sellers.ts`), so exactly the carts it would fail on are refused,
+ * and the cart's open sessions are deleted on the way out, which cancels the
+ * hold (`releaseCartPaymentSessions`). The buyer removes the lines named and
+ * places the order again, on a new session.
+ */
+export const CART_SELLER_INACTIVE = "cart_seller_inactive"
+
+/** 409: the cart's state, not the request, is what cannot go through; as this route's other refusals. */
+export const CART_SELLER_INACTIVE_STATUS = 409
+
+/**
+ * What the buyer is told, with the lines named by their titles (the buyer's
+ * own cart). True whenever it is sent: nothing past this middleware ran, so
+ * no order was placed and nothing was captured; a hold that could not be
+ * released is not a charge.
+ */
+export function cartSellerInactiveMessage(lines: readonly InactiveSellerLine[]): string {
+  const titles = [...new Set(lines.map((line) => line.title).filter((title): title is string => !!title))]
+  if (!titles.length) {
+    return "Your order was not placed: some items in your cart are from a seller that is not taking orders right now. Please remove them and place your order again. You have not been charged."
+  }
+  const one = titles.length === 1
+  return `Your order was not placed: ${titles.map((title) => `"${title}"`).join(", ")} ${one ? "is" : "are"} from a seller that is not taking orders right now. Please remove ${one ? "it" : "them"} from your cart and place your order again. You have not been charged.`
+}
+
+export function cartSellerInactiveResponse(lines: readonly InactiveSellerLine[]): {
+  status: typeof CART_SELLER_INACTIVE_STATUS
+  body: { code: typeof CART_SELLER_INACTIVE; type: typeof CART_SELLER_INACTIVE; message: string; line_item_ids: string[] }
+} {
+  return {
+    status: CART_SELLER_INACTIVE_STATUS,
+    body: {
+      code: CART_SELLER_INACTIVE,
+      type: CART_SELLER_INACTIVE,
+      message: cartSellerInactiveMessage(lines),
+      line_item_ids: lines.map((line) => line.id),
+    },
   }
 }
 

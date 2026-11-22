@@ -11,16 +11,23 @@ jest.mock("../../../shared/logger", () => ({
   }),
 }))
 jest.mock("../../../workflows/hooks/complete-cart-guards", () => ({ runMainCheckoutGuards: jest.fn() }))
+// The seller read and the session release have their own specs (lib/__tests__/cart-sellers,
+// cart-payment-refresh); here they are what the middleware calls, and when.
+jest.mock("../../../lib/cart-sellers", () => ({ inactiveSellerLinesOf: jest.fn() }))
+jest.mock("../../../lib/cart-payment-refresh", () => ({ releaseCartPaymentSessions: jest.fn() }))
 
 import path from "path"
 import type { MedusaNextFunction, MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
 import { CART_COMPLETION_INCOMPLETE_MESSAGE } from "../../../lib/cart-completion"
+import { releaseCartPaymentSessions } from "../../../lib/cart-payment-refresh"
+import { inactiveSellerLinesOf } from "../../../lib/cart-sellers"
 import { runMainCheckoutGuards } from "../../../workflows/hooks/complete-cart-guards"
 import {
   CART_ALREADY_COMPLETED_AT_CHECKOUT_MESSAGE,
   CART_COMPLETION_CHECK_FAILED_MESSAGE,
   CART_NOTHING_TO_PAY_MESSAGE,
+  cartSellerInactiveMessage,
   refuseGuardedCartCompletion,
 } from "../cart-completion-guards"
 
@@ -39,12 +46,17 @@ import {
  * cannot make is answered 409
  * `cart_completion_check_failed`, never passed on. A cart that owes nothing
  * is refused 409 `cart_nothing_to_pay` before the guards: Mercur's workflow
- * cannot complete one.
+ * cannot complete one. Then a cart holding a line from a seller that is not
+ * active is refused 409 `cart_seller_inactive`, before the guards, and its
+ * payment sessions are released (Mercur refuses it with a 500 that leaves the
+ * card hold standing).
  * `integration-tests/http/main-checkout-guards.spec.ts` runs the real guards
  * through Mercur's real route, and `storefront-checkout.spec.ts` a free cart.
  */
 
 const guards = jest.mocked(runMainCheckoutGuards)
+const inactiveLines = jest.mocked(inactiveSellerLinesOf)
+const release = jest.mocked(releaseCartPaymentSessions)
 
 type Graph = { entity: string; fields: string[]; filters: Record<string, unknown> }
 type Cart = { id: string; completed_at?: unknown }
@@ -156,6 +168,10 @@ const nothingToPay = {
 beforeEach(() => {
   guards.mockReset()
   guards.mockResolvedValue(undefined)
+  inactiveLines.mockReset()
+  inactiveLines.mockResolvedValue([])
+  release.mockReset()
+  release.mockResolvedValue(undefined)
   logError.mockClear()
   logWarn.mockClear()
 })
@@ -383,6 +399,103 @@ describe("refuseGuardedCartCompletion", () => {
       await completed.run()
       expect(completed.res.body).toEqual(alreadyCompleted("order_1"))
       expect(completed.reads).not.toContainEqual(CART_TOTAL_READ)
+    })
+  })
+
+  describe("a line from a seller that is not active (SD-149 (6)): 409 cart_seller_inactive, the card hold released, never passed to Mercur", () => {
+    const lines = [
+      { id: "cali_1", title: "Tomatoes" },
+      { id: "cali_2", title: "Basil" },
+    ]
+
+    it("names the lines, releases the cart's payment sessions before answering, and runs neither the guards nor the route", async () => {
+      const order: string[] = []
+      inactiveLines.mockResolvedValue(lines)
+      release.mockImplementation(async () => void order.push("release"))
+      const t = request({ cart: { id: "cart_1", completed_at: null } })
+      t.res.json.mockImplementation((body: unknown) => {
+        order.push("answer")
+        ;(t.res as { body?: unknown }).body = body
+        return t.res
+      })
+      await t.run()
+      expect(t.res.status).toHaveBeenCalledWith(409)
+      expect(t.res.body).toEqual({
+        code: "cart_seller_inactive",
+        type: "cart_seller_inactive",
+        message: cartSellerInactiveMessage(lines),
+        line_item_ids: ["cali_1", "cali_2"],
+      })
+      expect(inactiveLines).toHaveBeenCalledWith(expect.objectContaining({ graph: expect.any(Function) }), "cart_1")
+      expect(release).toHaveBeenCalledWith(t.scope, "cart_1")
+      expect(order).toEqual(["release", "answer"])
+      expect(guards).not.toHaveBeenCalled()
+      expect(t.next).not.toHaveBeenCalled()
+      expect(logWarn).toHaveBeenCalledWith(expect.stringContaining("payment sessions released"), { cart_id: "cart_1" })
+    })
+
+    it("a release that fails is logged and the refusal still goes out", async () => {
+      inactiveLines.mockResolvedValue(lines.slice(0, 1))
+      release.mockRejectedValue(new Error("stripe unreachable"))
+      const t = request({ cart: { id: "cart_1", completed_at: null } })
+      await expect(t.run()).resolves.toBeUndefined()
+      expect(t.res.status).toHaveBeenCalledWith(409)
+      expect((t.res.body as { code?: string }).code).toBe("cart_seller_inactive")
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining("could not be released"), { cart_id: "cart_1" })
+      expect(t.next).not.toHaveBeenCalled()
+    })
+
+    it("sellers it cannot read: 409 cart_completion_check_failed, nothing released, no guard", async () => {
+      inactiveLines.mockRejectedValue(new Error("seller read failed: connection terminated"))
+      const t = request({ cart: { id: "cart_1", completed_at: null } })
+      await t.run()
+      expect(t.res.status).toHaveBeenCalledWith(409)
+      expect(t.res.body).toEqual(checkFailed)
+      expect(release).not.toHaveBeenCalled()
+      expect(guards).not.toHaveBeenCalled()
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining("the sellers of its lines could not be read"), { cart_id: "cart_1" })
+    })
+
+    it("read after the total: a free cart gets cart_nothing_to_pay and its sellers are not read", async () => {
+      inactiveLines.mockResolvedValue(lines)
+      const t = request({ cart: { id: "cart_1", completed_at: null }, total: 0 })
+      await t.run()
+      expect(t.res.body).toEqual(nothingToPay)
+      expect(inactiveLines).not.toHaveBeenCalled()
+      expect(release).not.toHaveBeenCalled()
+    })
+
+    it("read before the guards: a cart a guard would refuse gets the seller answer", async () => {
+      guards.mockRejectedValue(new MedusaError(MedusaError.Types.NOT_ALLOWED, 'The order cycle "Week 1" is closed and is no longer taking orders.'))
+      inactiveLines.mockResolvedValue(lines)
+      const t = request({ cart: { id: "cart_1", completed_at: null } })
+      await t.run()
+      expect((t.res.body as { code?: string }).code).toBe("cart_seller_inactive")
+      expect(guards).not.toHaveBeenCalled()
+    })
+
+    it("a cart with an order set, or completed by Medusa, is not judged on its sellers", async () => {
+      inactiveLines.mockResolvedValue(lines)
+      const withSet = request({ cart: { id: "cart_1", completed_at: null }, orderSets: [{ id: "ordset_1", cart_id: "cart_1" }] })
+      await withSet.run()
+      expect(withSet.next).toHaveBeenCalledWith()
+      const completed = request({
+        cart: { id: "cart_1", completed_at: "2026-11-17T12:00:00.000Z" },
+        orderCarts: [{ cart_id: "cart_1", order_id: "order_1" }],
+        orders: [paid("order_1")],
+      })
+      await completed.run()
+      expect(completed.res.body).toEqual(alreadyCompleted("order_1"))
+      expect(inactiveLines).not.toHaveBeenCalled()
+      expect(release).not.toHaveBeenCalled()
+    })
+
+    it("the message names each title once, says what to do, and that nothing was charged", () => {
+      expect(cartSellerInactiveMessage([{ id: "cali_1", title: "Tomatoes" }])).toBe(
+        'Your order was not placed: "Tomatoes" is from a seller that is not taking orders right now. Please remove it from your cart and place your order again. You have not been charged.'
+      )
+      expect(cartSellerInactiveMessage([...lines, { id: "cali_3", title: "Tomatoes" }])).toMatch(/^Your order was not placed: "Tomatoes", "Basil" are from a seller .* remove them /)
+      expect(cartSellerInactiveMessage([{ id: "cali_1", title: null }])).toMatch(/some items in your cart are from a seller/)
     })
   })
 

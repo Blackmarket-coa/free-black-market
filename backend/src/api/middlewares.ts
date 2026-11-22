@@ -1316,8 +1316,11 @@ export default defineMiddlewares({
     //    never runs (SD-54,
     //    SD-72 (a); src/api/middlewares/cart-completion-guards.ts). It also
     //    answers 409 itself for a cart Medusa's own workflow completed (which
-    //    Mercur's run would cancel the payment of) and for a cart it cannot
-    //    check. It only reads and refuses, so it goes first.
+    //    Mercur's run would cancel the payment of), a cart that owes nothing,
+    //    a cart holding a line from a seller that is not active, and a cart it
+    //    cannot check. It goes first: it writes nothing but, on the inactive
+    //    seller's refusal, the deletion of the cart's open payment sessions,
+    //    which releases the buyer's card hold.
     // 2. The payment-amount check, from the spread below (SD-115). It can
     //    write (it puts a refused cart's payment side right, and retires
     //    orphaned payments before a completion goes on), so it runs only for a

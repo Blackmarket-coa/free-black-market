@@ -469,6 +469,26 @@ export function sessionsNotForCartTotal(cart: CartPaymentAmounts): string[] {
 }
 
 /**
+ * The sessions to delete when a completion is refused for a reason the
+ * buyer's payment cannot fix, so that a hold the storefront's card
+ * confirmation placed is released at once instead of lapsing days later:
+ * every session a completion would pay with (`PAID_WITH`), whatever its
+ * amount, except a captured one (by its status, or by its payment's
+ * `captured_at` when the payments were read), which cannot be cancelled and
+ * is left for a person. Deleting a session cancels its intent with the
+ * provider. Empty for a completed cart.
+ */
+export function sessionsToRelease(cart: CartPaymentAmounts): string[] {
+  if (cart.completed_at) return []
+  const captured = sessionsWithCapturedPayment(cart)
+  return (cart.payment_collection?.payment_sessions ?? [])
+    .filter((session): session is Session => !!session && completionPaysWith(session.status))
+    .filter((session) => String(session.status) !== PaymentSessionStatus.CAPTURED && !(isId(session.id) && captured.has(session.id)))
+    .map((session) => session.id)
+    .filter(isId)
+}
+
+/**
  * The payments on a cart's collection that no completion can use any more
  * and that a capture would still pick: each captured nothing and its payment
  * session is gone. `canceled` says whether Medusa already marked it

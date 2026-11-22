@@ -6,7 +6,7 @@ import {
   refreshPaymentCollectionForCartWorkflow,
   updateTaxLinesWorkflow,
 } from "@medusajs/medusa/core-flows"
-import { type CartPaymentAmounts, paymentsLeftWithoutSession, sessionsNotForCartTotal } from "./cart-payment-amount"
+import { type CartPaymentAmounts, paymentsLeftWithoutSession, sessionsNotForCartTotal, sessionsToRelease } from "./cart-payment-amount"
 
 /**
  * What a writer of a cart's total runs afterwards when it is not one of
@@ -187,6 +187,38 @@ export async function refreshCartPaymentCollection(scope: MedusaContainer, cartI
   await settleThenRetire(scope, cartId, async () => {
     await refreshPaymentCollectionForCartWorkflow(scope).run({ input: { cart_id: cartId } })
     await deleteSessionsNotForCartTotal(scope, cartId)
+  })
+}
+
+async function openSessions(scope: MedusaContainer, cartId: string): Promise<string[]> {
+  const cart = await readCart(scope, cartId)
+  return cart ? sessionsToRelease(cart) : []
+}
+
+/**
+ * For a completion refused for a reason the buyer's payment cannot fix (a
+ * line from a seller that is not active, at the main checkout): delete every
+ * session on the cart a completion would pay with, whatever its amount,
+ * except a captured one (`sessionsToRelease`), then the payments left
+ * without their session (part 3). Deleting a session cancels its intent with
+ * the provider, which releases the hold the storefront's card confirmation
+ * placed before the buyer pressed "Place order"; left alone it would hold the
+ * buyer's funds until Stripe let it lapse, about seven days (measured in
+ * review: the intent stayed `requires_capture` on every retry, cancel never
+ * called). The buyer's next attempt opens a new session.
+ *
+ * Throws when a session is still there afterwards (a concurrent deletion
+ * that won is not an error), or when a payment could not be retired.
+ */
+export async function releaseCartPaymentSessions(scope: MedusaContainer, cartId: string): Promise<void> {
+  await settleThenRetire(scope, cartId, async () => {
+    const ids = await openSessions(scope, cartId)
+    if (!ids.length) return
+    try {
+      await deletePaymentSessionsWorkflow(scope).run({ input: { ids } })
+    } catch (error) {
+      if ((await openSessions(scope, cartId)).length) throw error
+    }
   })
 }
 
