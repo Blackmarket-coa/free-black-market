@@ -63,6 +63,7 @@ import { mutualAidMiddlewareRoutes } from "./store/mutual-aid/_middlewares";
 import { storePublicFieldsMiddlewares } from "./middlewares/store-public-fields";
 import { vendorHawalaMiddlewareRoutes } from "./vendor/hawala/_middlewares";
 import { vendorWellnessMiddlewareRoutes } from "./vendor/wellness/_middlewares";
+import { vendorInventoryOwnershipMiddlewareRoutes } from "./vendor/inventory-items/_middlewares";
 import { requireSellerContextV1 } from "./middlewares/seller-context-v1";
 import { barePrefixAuthMiddlewareRoutes } from "./middlewares/bare-prefix-auth";
 import { CreateVenueSchema } from "./admin/venues/route";
@@ -1284,7 +1285,9 @@ export default defineMiddlewares({
     // limits only (Mercur already requires seller auth on /vendor/*). Store
     // collective and mutual-aid: required customer on the writes (every handler
     // also 401s). Deliveries: the only auth `/deliveries/:id/*` has — it is
-    // outside every framework default.
+    // outside every framework default. Vendor inventory: Mercur's inventory-level
+    // writes refused unless every item, location and level named is the caller's
+    // store's (Mercur's own batch check compares two empty lists).
     ...storeHawalaMiddlewareRoutes,
     // The unified member portal (docs/contracts/unified-portal-v1.md):
     // FF_UNIFIED_PORTAL_V1 first, then a customer bearer, then the live-login
@@ -1292,6 +1295,7 @@ export default defineMiddlewares({
     ...storePortalMiddlewareRoutes,
     ...vendorHawalaMiddlewareRoutes,
     ...vendorWellnessMiddlewareRoutes,
+    ...vendorInventoryOwnershipMiddlewareRoutes,
     ...storeCollectiveMiddlewareRoutes,
     ...mutualAidMiddlewareRoutes,
     ...storePublicFieldsMiddlewares,
