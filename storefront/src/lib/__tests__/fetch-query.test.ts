@@ -59,6 +59,21 @@ describe("fetchQuery", () => {
     expect(res.error?.message).toBe("Not placed.")
   })
 
+  it("hands on the message, type and code of the main checkout's 409 cart_seller_inactive", async () => {
+    // As backend `cartSellerInactiveResponse` writes it (checkout backend unit).
+    const message =
+      'Your order was not placed: "Heirloom Tomatoes" is from a seller that is not taking orders right now. Please remove it from your cart and place your order again. You have not been charged.'
+    vi.stubGlobal(
+      "fetch",
+      answer(409, { code: "cart_seller_inactive", type: "cart_seller_inactive", message, line_item_ids: ["li_tomatoes"] })
+    )
+
+    const res = await fetchQuery("/store/carts/cart_1/complete", { method: "POST" })
+
+    expect(res.ok).toBe(false)
+    expect(res.error).toMatchObject({ message, type: "cart_seller_inactive", code: "cart_seller_inactive" })
+  })
+
   it("sends the publishable key, as every store call must", async () => {
     const fetch = answer(200, { ok: true })
     vi.stubGlobal("fetch", fetch)
