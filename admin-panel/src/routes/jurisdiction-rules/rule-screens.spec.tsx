@@ -1,3 +1,5 @@
+import { readFileSync } from "fs"
+import path from "path"
 import type { ReactElement } from "react"
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
@@ -393,6 +395,45 @@ describe("Propose correction", () => {
     )
     expect(html).not.toContain('id="citation-0-quote"')
     expect(textOf(html)).toContain("so it carries no quote")
+  })
+})
+
+/**
+ * What a click on each action panel runs, read as text: this runner has no
+ * DOM to click in, so the rendered panels above show only their first state.
+ * Each panel's button must run one single-flight handler that sends the
+ * submission the screen checked (the loaded hash, a typed confirmation, a
+ * reason, citations) through its mutation, and toasts success only on success.
+ */
+describe("the action panels' click handlers", () => {
+  const source = readFileSync(path.join(__dirname, "rule-detail/rule-detail.tsx"), "utf8")
+  const panel = (name: string) => {
+    const start = source.indexOf(`export const ${name} = (`)
+    expect(start).toBeGreaterThan(-1)
+
+    return source.slice(start, source.indexOf("\n// ====", start))
+  }
+  const panels: Array<[string, string, string, string, string]> = [
+    ["ReviewPanel", "review", "review", "reviewSubmission(rule, typed, note)", "onSubmit={submit}"],
+    ["WithdrawPanel", "withdraw", "withdraw", "withdrawSubmission(rule, reason)", "onSubmit={submit}"],
+    ["CorrectionPanel", "propose", "propose", "correctionSubmission(rule, form)", "onClick={submit}"],
+  ]
+
+  it.each(panels)("%s: one single-flight handler sends the checked submission", (name, action, mutation, built, bound) => {
+    const block = panel(name)
+    expect(block).toContain(`const submission = ${built}`)
+    expect(block).toContain("const submit = useSingleFlight(async () => {")
+    expect(block).toContain(`submitRuleAction("${action}", submission, ${mutation}.mutateAsync,`)
+    expect(block.match(/mutateAsync|\.mutate\(/g)).toHaveLength(1)
+    expect(block).toContain(bound)
+  })
+
+  it.each(panels)("%s: success is announced only when the outcome is a success", (name) => {
+    const block = panel(name)
+    const handler = block.slice(block.indexOf("const submit = useSingleFlight"))
+    const toastAt = handler.indexOf("toast.success(")
+    expect(toastAt).toBeGreaterThan(-1)
+    expect(handler.slice(0, toastAt)).toMatch(/if \(outcome\.ok\b/)
   })
 })
 
