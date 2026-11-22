@@ -22,6 +22,12 @@
  *     option, so a saved address usable at /us checkout can't be created, and the
  *     PDP trips the region fallback → region-routing MAJOR.
  * Each is emitted as a verdict-doc lead; the harness files nothing.
+ *
+ * Against a seeded local stack the only payment provider is Medusa's manual one
+ * (`pp_system_default`), which the backend refuses (400 `manual_payment_not_allowed`,
+ * at the payment step and at checkout) unless it runs with
+ * `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1`, as `docker-compose.override.yml.example`
+ * sets it. Without the switch this journey stops at payment.
  */
 
 import { existsSync } from "fs"

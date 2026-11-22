@@ -19,7 +19,7 @@ wire schema).
 | `STRIPE_API_KEY` | for real payments | registers the `pp_stripe_stripe` payment provider |
 | `STRIPE_WEBHOOK_SECRET` | for `purchase.failed` / `purchase.chargebacked` | signing secret of the Stripe webhook endpoint pointed at Medusa's payment webhook (`/hooks/payment/stripe_stripe`); the same value the Stripe provider is configured with. Unset = those two events are never emitted. The endpoint must have `payment_intent.payment_failed`, `charge.dispute.created` and `charge.dispute.funds_withdrawn` enabled |
 | `STRIPE_PUBLISHABLE_KEY` | for the hosted checkout page | Stripe Elements on the W1b checkout page; without it the page falls back to a plain confirm button (dev providers) |
-| `FBM_SUBSCRIPTION_PAYMENT_PROVIDER_ID` | optional | payment provider for Blackout checkout + renewals (default `pp_stripe_stripe`; set `pp_system_default` in dev) |
+| `FBM_SUBSCRIPTION_PAYMENT_PROVIDER_ID` | optional | payment provider for Blackout checkout + renewals (default `pp_stripe_stripe`; set `pp_system_default` in dev, together with `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1`: without it the backend refuses to complete a cart on the manual provider, so the hosted checkout's completion answers 400 `manual_payment_not_allowed`. Renewals record their off-session charge on that provider and do not need it. Never set either in production) |
 | `FBM_SUBSCRIPTION_RENEWAL_LIVE=1` | go-live | renewal cron mints real orders + off-session charges; unset = legacy date-advance (grants WITHOUT charging — never enable paid tiers without this) |
 
 The outbound emitter also no-ops unless both `FREEBLACKMARKET_WEBHOOK_SECRET`
