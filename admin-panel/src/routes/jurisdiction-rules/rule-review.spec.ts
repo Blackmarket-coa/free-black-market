@@ -502,3 +502,30 @@ describe("parity with backend/src/modules/jurisdiction-rules and its admin route
     }
   })
 })
+
+/**
+ * Read as text: the route map pulls in the whole app, which this runner
+ * cannot render. Removing either entry fails here.
+ */
+describe("wiring", () => {
+  const src = (relative: string) => readFileSync(path.join(__dirname, "../..", relative), "utf8")
+
+  it("registers the list and detail routes", () => {
+    const routes = src("dashboard-app/routes/get-route.map.tsx")
+    const block = routes.match(/path: "\/jurisdiction-rules",[\s\S]*?\n {12}\},/)
+    expect(block).not.toBeNull()
+    expect(block![0]).toContain('import("@routes/jurisdiction-rules/rule-list")')
+    expect(block![0]).toMatch(/path: ":id",\s*lazy: \(\) => import\("@routes\/jurisdiction-rules\/rule-detail"\)/)
+  })
+
+  it('puts "Jurisdiction rules" in the main menu', () => {
+    expect(src("components/layout/main-layout/main-layout.tsx")).toMatch(
+      /label: "Jurisdiction rules",\s*to: "\/jurisdiction-rules"/
+    )
+  })
+
+  it("each route module exports the Component the router loads", () => {
+    expect(src("routes/jurisdiction-rules/rule-list/index.ts")).toMatch(/as Component\b/)
+    expect(src("routes/jurisdiction-rules/rule-detail/index.ts")).toMatch(/as Component\b/)
+  })
+})
