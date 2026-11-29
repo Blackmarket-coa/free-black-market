@@ -72,9 +72,16 @@ describe("jurisdiction rules never block a sale", () => {
     ])
 
     // That one import, exactly: the pure table, not the module's index (which
-    // loads the service) and not the store.
+    // loads the service) and not the store. Every module the file names is
+    // read, however it is written: `from "x"`, `import "x"`, `import("x")`,
+    // `require("x")`, in any quote. The phase's review measured the hole a
+    // double-quote-only pattern left: a single-quoted import of the rule
+    // service into this file passed.
     const cottageFood = readFileSync(path.join(SRC, "modules/cottage-food/jurisdiction.ts"), "utf8")
-    expect(cottageFood.match(/from "[^"]*jurisdiction-rules[^"]*"/g)).toEqual([`from "../jurisdiction-rules/us-jurisdictions"`])
+    const named = [...cottageFood.matchAll(/\b(?:from|import|require)\s*\(?\s*(["'`])([^"'`\n]+)\1/g)].map((m) => m[2])
+    expect(named).toEqual(["../jurisdiction-rules/us-jurisdictions"])
+    // And this directory is spelled nowhere else in the file, in any form.
+    expect(cottageFood.match(/jurisdiction-rules/g)).toHaveLength(1)
   })
 
   it("is not reached from anything on the cart, checkout or order path", () => {

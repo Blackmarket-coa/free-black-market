@@ -44,7 +44,9 @@ export type {
   ExpiryStatus,
   RecordSaleInput,
 } from "./service"
-export { deriveJurisdictionCode } from "./jurisdiction"
+// Types only, on purpose. Order subscribers import this index, and nothing
+// that can read a state into a jurisdiction is exported from it at runtime:
+// the derivation is the service's, on a profile write, and nowhere else.
 export type {
   JurisdictionBackfillSummary,
   JurisdictionCodeChange,

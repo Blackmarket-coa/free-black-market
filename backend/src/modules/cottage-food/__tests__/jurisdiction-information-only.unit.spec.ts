@@ -29,7 +29,11 @@ const rel = (file: string) => relative(SRC, file).split(sep).join("/")
 const sources = walk(SRC).map((file) => ({ name: rel(file), text: readFileSync(file, "utf8") }))
 
 const NAMES_COTTAGE_FOOD = /cottage[-_]?food|CottageFood|COTTAGE_FOOD/
-const NAMES_THE_CODE = /jurisdiction_code|jurisdictionCode/
+// Any spelling: the column (`jurisdiction_code`), a camel-case name for it, and
+// anything named after it (`deriveJurisdictionCode`, `JurisdictionCodeChange`),
+// so a reader that goes through a helper is seen as well as one that reads the
+// column.
+const NAMES_THE_CODE = /jurisdiction_?code/i
 
 describe("the profile's jurisdiction_code decides nothing", () => {
   it("is named only where it is declared, derived, backfilled and left out of a response", () => {
@@ -46,6 +50,8 @@ describe("the profile's jurisdiction_code decides nothing", () => {
       "api/vendor/cottage-food/_helpers.ts",
       // A comment: the body is not where it comes from.
       "api/vendor/cottage-food/profile/route.ts",
+      // Re-exports the backfill's types, and no value (pinned below).
+      "modules/cottage-food/index.ts",
       // The derivation, and the backfill's plan.
       "modules/cottage-food/jurisdiction.ts",
       "modules/cottage-food/migrations/Migration20261129AddCottageFoodProfileJurisdictionCode.ts",
@@ -59,6 +65,28 @@ describe("the profile's jurisdiction_code decides nothing", () => {
       // FF_PLATES_V1's note: the flag decides whether the vendor answers carry it. A comment.
       "shared/feature-flags.ts",
     ])
+  })
+
+  it("the module's index, which the order subscribers import, exports nothing from jurisdiction.ts at run time", () => {
+    // The phase's review measured this hole: the index exported
+    // `deriveJurisdictionCode`, and a subscriber that imported it and skipped
+    // counting a sale by the derived state passed every guard here. Types are
+    // erased; a value is something a subscriber can branch on.
+    const index = require("../index") as Record<string, unknown>
+    const rule = require("../jurisdiction") as Record<string, unknown>
+    // Guards the guard: both modules loaded, and the rule has values to leak.
+    expect(Object.keys(index)).toEqual(expect.arrayContaining(["COTTAGE_FOOD_MODULE", "default"]))
+    expect(Object.keys(rule)).toEqual(expect.arrayContaining(["deriveJurisdictionCode", "planJurisdictionBackfill"]))
+
+    expect(Object.keys(index).filter((name) => name in rule)).toEqual([])
+    // Nor under another name.
+    const ruleValues = new Set(Object.values(rule))
+    expect(Object.keys(index).filter((name) => ruleValues.has(index[name]))).toEqual([])
+    expect(Object.keys(index).filter((name) => NAMES_THE_CODE.test(name))).toEqual([])
+
+    for (const subscriber of ["cottage-food-record-sale.ts", "cottage-food-reverse-sale.ts"]) {
+      expect(readFileSync(join(SRC, "subscribers", subscriber), "utf8")).toMatch(/from "\.\.\/modules\/cottage-food"/)
+    }
   })
 
   it("is not named by anything on the cart, checkout or order path that knows cottage food", () => {
