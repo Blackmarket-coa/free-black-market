@@ -24,15 +24,17 @@ import {
  * A seller reads the output as "the least I can charge without losing money",
  * so two things are proven here rather than argued:
  *
- * 1. **Parity with settlement.** `orderNetCents` is compared, cent for cent,
- *    with what the order.placed settlement computes: in fee-first mode with
- *    `computeFeeFirstSplit(...).sellers[0]` (the function the settlement and
- *    the stored breakdown both call), in absorbed mode with
- *    `total - legacyPlatformFeeCents(total, rate)`.
+ * 1. **Parity with settlement.** In fee-first mode `orderNetCents` is
+ *    compared, cent for cent, with `computeFeeFirstSplit(...).sellers[0]`
+ *    (the function the settlement and the stored breakdown both call). In
+ *    absorbed mode the ledger credits total x (1 - rate) unrounded, so the
+ *    net is checked never to be above that, exactly, and to sit 0 or 1 cent
+ *    under the stored breakdown's `total - legacyPlatformFeeCents(total, rate)`.
  * 2. **Minimality.** `minimumPriceForMarginCents` is compared with a scan of
- *    every price from 1 cent, whose own net comes straight from the
- *    settlement functions and whose margin test is written separately, in
- *    BigInt. If the two ever disagree, the search is wrong.
+ *    every price from 1 cent, whose own net comes from the settlement
+ *    functions (fee-first) or a separately written exact ceil (absorbed) and
+ *    whose margin test is written separately, in BigInt. If the two ever
+ *    disagree, the search is wrong.
  *
  * The random inputs come from a fixed seed, so a failure reproduces.
  */
@@ -60,7 +62,35 @@ const FEE_FIRST: PricingFees = {
 }
 const ABSORBED: PricingFees = { ...FEE_FIRST, model: "absorbed" }
 
-/** What settlement pays the seller on an order whose whole charge is goods. */
+/**
+ * A rate as the exact fraction it is written as, parsed here apart from the
+ * module's `exactDecimal`: "2.9" is 29/10, "1e-7" is 1/10^7.
+ */
+function rateFraction(rate: number): { num: bigint; den: bigint } {
+  const [mantissa, exponent = "0"] = String(rate).split("e")
+  const [whole, fraction = ""] = mantissa.split(".")
+  let num = BigInt(whole + fraction)
+  let den = BigInt(10) ** BigInt(fraction.length)
+  const e = Number(exponent)
+  if (e > 0) num *= BigInt(10) ** BigInt(e)
+  if (e < 0) den *= BigInt(10) ** BigInt(-e)
+  return { num, den }
+}
+
+/** The absorbed commission the costing must take: ceil(total x rate / 100), in BigInt. */
+function absorbedCommissionUp(orderTotalCents: number, rate: number): number {
+  const { num, den } = rateFraction(rate)
+  const n = BigInt(orderTotalCents) * num
+  const d = den * BigInt(100)
+  const q = n / d
+  return Number(q * d === n ? q : q + BigInt(1))
+}
+
+/**
+ * What settlement pays the seller on an order whose whole charge is goods:
+ * fee-first, the split the settlement calls; absorbed, the least the ledger's
+ * unrounded total x (1 - rate) can be shown as in whole cents.
+ */
 function settlementNet(orderTotalCents: number, fees: PricingFees): number {
   if (fees.model === "fee_first") {
     return computeFeeFirstSplit({
@@ -69,7 +99,7 @@ function settlementNet(orderTotalCents: number, fees: PricingFees): number {
       processingFixedCents: fees.processing_fixed_cents,
     }).sellers[0].sellerNetCents
   }
-  return orderTotalCents - legacyPlatformFeeCents(orderTotalCents, fees.commission_percent)
+  return orderTotalCents - absorbedCommissionUp(orderTotalCents, fees.commission_percent)
 }
 
 /** The margin test, written apart from the module's: BigInt, margin in 1/10 000 %. */
@@ -148,12 +178,13 @@ describe("orderNetCents is settlement's arithmetic", () => {
     expect(clamped).toBeGreaterThan(500)
   })
 
-  it("absorbed: equals total - legacyPlatformFeeCents over 20,000 random orders, and reads no processing figure", () => {
+  it("absorbed: never above the ledger's unrounded total x (1 - rate), at most a cent under it, and 0 or 1 cent under the stored breakdown, over 20,000 random orders; reads no processing figure", () => {
     const rng = seeded(0xab50)
     const mismatches: unknown[] = []
+    const tally = { underBreakdownByOne: 0, equalToBreakdown: 0, exactOnLedger: 0 }
     for (let i = 0; i < 20_000; i++) {
       const total = rng.pick([0, 1, rng.int(1, 60), rng.int(1, 5000), rng.int(1, 5_000_000)])
-      const rate = rng.pick([0, 2.5, 3, 12.5, 100, rng.int(0, 1_000_000) / 10_000, rng.next() * 100])
+      const rate = rng.pick([0, 2.5, 2.9, 3, 7, 7.5, 12.5, 100, rng.int(0, 1_000_000) / 10_000, rng.next() * 100])
       const fees: PricingFees = {
         model: "absorbed",
         commission_percent: rate,
@@ -162,17 +193,55 @@ describe("orderNetCents is settlement's arithmetic", () => {
         processing_fixed_cents: rng.pick([0, 30, 9999]),
       }
       const ours = orderNetCents(total, fees)
-      const commission = legacyPlatformFeeCents(total, rate)
+      // The ledger credits total - total x rate / 100, exactly, in cents:
+      // ledger = (total x den x 100 - total x num) / (den x 100).
+      const { num, den } = rateFraction(rate)
+      const scale = den * BigInt(100)
+      const ledgerScaled = BigInt(total) * scale - BigInt(total) * num
+      const netScaled = BigInt(ours.net_cents) * scale
+      const breakdownNet = total - legacyPlatformFeeCents(total, rate)
       if (
         ours.order_total_cents !== total ||
         ours.processing_cents !== 0 ||
-        ours.commission_cents !== commission ||
-        ours.net_cents !== total - commission
+        ours.commission_cents + ours.net_cents !== total ||
+        // Never above what the ledger credits...
+        netScaled > ledgerScaled ||
+        // ...and never a whole cent or more under it.
+        netScaled + scale <= ledgerScaled ||
+        ![0, 1].includes(breakdownNet - ours.net_cents)
       ) {
-        mismatches.push({ i, total, rate, ours, commission })
+        mismatches.push({ i, total, rate, ours, breakdownNet })
       }
+      if (breakdownNet - ours.net_cents === 1) tally.underBreakdownByOne++
+      if (breakdownNet === ours.net_cents) tally.equalToBreakdown++
+      if (netScaled === ledgerScaled) tally.exactOnLedger++
     }
     expect(mismatches).toEqual([])
+    // Each relation has to have been reached for the check to say anything.
+    expect(tally.underBreakdownByOne).toBeGreaterThan(5000)
+    expect(tally.equalToBreakdown).toBeGreaterThan(5000)
+    expect(tally.exactOnLedger).toBeGreaterThan(1000)
+  })
+
+  it("absorbed: the commission rounds up, exactly, where the float product would not", () => {
+    // 3% of 350 is 10.5: up to 11. The ledger keeps 339.5; the breakdown,
+    // half up, 339 as well.
+    expect(orderNetCents(350, ABSORBED)).toEqual({ order_total_cents: 350, processing_cents: 0, commission_cents: 11, net_cents: 339 })
+    expect(350 - legacyPlatformFeeCents(350, 3)).toBe(339)
+    // 3% of 103 is 3.09: up to 4, net 99. The ledger credits 99.91 (the
+    // review's break-even case, measured on Postgres); rounded to nearest the
+    // costing showed 100, the breakdown's figure, which the ledger never paid.
+    expect(orderNetCents(103, ABSORBED).net_cents).toBe(99)
+    expect(103 - legacyPlatformFeeCents(103, 3)).toBe(100)
+    // 7% of 100 is 7 exactly; the float 100 x 0.07 is 7.000000000000001,
+    // whose ceil would take a cent the ledger never does.
+    expect(100 * (7 / 100)).toBeGreaterThan(7)
+    expect(orderNetCents(100, { ...ABSORBED, commission_percent: 7 }).net_cents).toBe(93)
+    // 2.9% of 1000 is 29 exactly; the float 1000 x 0.029 is 28.999999999999996.
+    expect(orderNetCents(1000, { ...ABSORBED, commission_percent: 2.9 }).net_cents).toBe(971)
+    // 0.1% of 1 cent is a thousandth of a cent, and still a cent of fee.
+    expect(orderNetCents(1, { ...ABSORBED, commission_percent: 0.1 }).net_cents).toBe(0)
+    expect(orderNetCents(0, ABSORBED).net_cents).toBe(0)
   })
 
   it("takes the commission on what is left after processing, not on the whole order", () => {
@@ -432,8 +501,11 @@ describe("minimumPriceForMarginCents is the true minimum", () => {
     expect([1, 2, 6, 12].map((units) => search(100, 0, FEE_FIRST, units).price_cents)).toEqual([137, 122, 112, 109])
     expect([1, 2, 6, 12].map((units) => search(100, 30, FEE_FIRST, units).price_cents)).toEqual([202, 178, 164, 160])
     // Absorbed has no fixed fee: the floor does not depend on the order size
-    // beyond rounding.
-    expect([1, 6].map((units) => search(100, 0, ABSORBED, units).price_cents)).toEqual([103, 104])
+    // beyond rounding. (Rounded to nearest, one unit floored at 103, which
+    // the ledger credits as 99.91: under the cost. Rounded up it is 104,
+    // which nets 100 and credits 100.88.)
+    expect([1, 6].map((units) => search(100, 0, ABSORBED, units).price_cents)).toEqual([104, 104])
+    expect(orderNetCents(103, ABSORBED).net_cents).toBeLessThan(100)
   })
 
   it("costs nothing and asks nothing: 1 cent, because settlement never pays a negative net", () => {

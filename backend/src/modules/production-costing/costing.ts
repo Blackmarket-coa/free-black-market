@@ -7,7 +7,6 @@
  */
 
 import {
-  legacyPlatformFeeCents,
   percentOfCents,
   processingEstimateCents,
 } from "../payout-breakdown/fee-first"
@@ -172,14 +171,16 @@ export function marginPercentAtPrice(
  * A wrong answer costs a small seller real income, so three rules hold
  * throughout.
  *
- * 1. **The fee arithmetic is settlement's.** What a sale pays out is worked
- *    out by `percentOfCents`, `processingEstimateCents` and
- *    `legacyPlatformFeeCents` from `payout-breakdown/fee-first.ts`, the
+ * 1. **The fee arithmetic is settlement's.** With fee-first on, what a sale
+ *    pays out is worked out by `percentOfCents` and
+ *    `processingEstimateCents` from `payout-breakdown/fee-first.ts`, the
  *    functions the order.placed settlement calls, with the clamps
  *    `computeFeeFirstSplit` applies. Nothing here re-derives a fee.
  *    `__tests__/pricing.unit.spec.ts` compares `orderNetCents` with
  *    `computeFeeFirstSplit(...).sellers[0].sellerNetCents` over thousands of
- *    inputs.
+ *    inputs. With it off (absorbed) the ledger posts an unrounded commission,
+ *    so the costing rounds that one UP (see `orderNetCents`) and never shows
+ *    a net above what the ledger credits.
  * 2. **Rounding goes against the price, never against the seller.** Every
  *    figure is whole cents. Where a fraction of a cent can arise, a cost
  *    rounds up and what the seller keeps rounds down:
@@ -189,7 +190,8 @@ export function marginPercentAtPrice(
  *    | quantity x unit price (`recipeLineAmountCents`) | up     | a cost is never understated                     |
  *    | total / yield (`unitCostUpCents`)               | up     | units x unit cost always covers the batch       |
  *    | / (1 - spoilage) (`resolveCostPerSoldUnit`)     | up     | once, over the exact fraction, not twice        |
- *    | processing and commission percentages           | as settlement rounds them (half up; the legacy commission as `Math.round`) |
+ *    | processing and commission, fee-first            | as settlement rounds them (half up, exactly) |
+ *    | commission, absorbed                            | up     | the ledger credits total x (1 - rate) unrounded |
  *    | the price that meets a margin                   | up     | it is the smallest whole-cent price that does   |
  *    | per-unit share of an order's fees               | up     | a fee is never shown smaller than it is         |
  *    | per-unit share of an order's net and profit     | down   | income is never shown larger than it is         |
@@ -228,6 +230,55 @@ function finiteNumber(value: unknown): number | null {
   if (typeof value !== "number" && typeof value !== "string" && typeof value !== "bigint") return null
   const n = Number(value)
   return Number.isFinite(n) ? n : null
+}
+
+const DECIMAL_TEXT = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i
+
+/**
+ * A number as the decimal it is written as, exactly: `digits / 10^scale`.
+ *
+ * A number is read in its shortest round-trip form (`String(2.9)` is "2.9"),
+ * which is the decimal a seller or an admin typed; a string (a NUMERIC
+ * column read back) is read as written. So 0.0157 is 157 / 10^4, where the
+ * float product 0.0157 x 10^6 is 15699.999999999998, and arithmetic on it
+ * stays in integers. Null for anything that is not a finite decimal.
+ */
+export function exactDecimal(value: unknown): { digits: bigint; scale: number } | null {
+  let text: string
+  if (typeof value === "bigint") text = value.toString()
+  else if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null
+    text = String(value)
+  } else if (typeof value === "string") text = value.trim()
+  else return null
+  const match = DECIMAL_TEXT.exec(text)
+  if (!match) return null
+  const [, sign, whole, fraction = "", exponentText] = match
+  const exponent = exponentText === undefined ? 0 : Number(exponentText)
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 400) return null
+  let digits = BigInt(whole + fraction)
+  let scale = fraction.length - exponent
+  if (scale < 0) {
+    digits *= BigInt(10) ** BigInt(-scale)
+    scale = 0
+  }
+  return { digits: sign === "-" ? -digits : digits, scale }
+}
+
+/**
+ * ceil(amount x percent / 100), exactly, for a non-negative whole number of
+ * cents and a percentage in 0..100: the percentage is taken as the decimal it
+ * is written as (`exactDecimal`), so 3% of 350 is 11 (10.5 up) and 7% of 100
+ * is 7, where a float ceil of 100 x 0.07 = 7.000000000000001 gives 8.
+ */
+export function ceilPercentOfCents(amountCents: number, percent: number): number {
+  const rate = exactDecimal(percent)
+  if (!Number.isSafeInteger(amountCents) || amountCents < 0 || rate === null || rate.digits < BigInt(0)) {
+    throw new RangeError(`costing: cannot take ${percent}% of ${amountCents} cents`)
+  }
+  const numerator = BigInt(amountCents) * rate.digits
+  const denominator = BigInt(100) * BigInt(10) ** BigInt(rate.scale)
+  return Number((numerator + denominator - BigInt(1)) / denominator)
 }
 
 /** `value` x 10^6 as an exact integer, or null when it is not a usable positive quantity. */
@@ -459,10 +510,20 @@ export interface OrderNet {
  * Commission is taken AFTER processing; taking it on the whole total would
  * overstate the fee and understate the net.
  *
- * `absorbed` is the pre-F6 rule the stored breakdown uses:
+ * `absorbed` (the flag off) rounds the commission UP, exactly:
  *
- *   commission = legacyPlatformFeeCents(total, c)
+ *   commission = ceil(total x c / 100)        (`ceilPercentOfCents`)
  *   net        = total - commission
+ *
+ * because that is the side of the ledger. With the flag off the settlement
+ * posts the seller leg as total - total x c, unrounded
+ * (`subscribers/hawala-order-payment.ts`, the pre-F6 dollar expression), so
+ * a commission rounded to the nearest cent (`legacyPlatformFeeCents`, what
+ * the stored breakdown uses) can show a seller up to half a cent more than
+ * the ledger credits: measured on Postgres, the break-even price for a 100
+ * cent cost credited 99.91 cents. Rounded up, the net shown is never above
+ * total x (1 - c), and at most a cent below it. It can sit one cent under
+ * the stored breakdown's figure (never more, never above it).
  *
  * Throws RangeError on a total that is not a whole number of cents from 0 to
  * `MAX_PRICING_ORDER_CENTS`, or on fees outside their ranges.
@@ -497,7 +558,7 @@ function splitOrder(orderTotalCents: number, fees: PricingFees): OrderNet {
     }
   }
 
-  const commission = legacyPlatformFeeCents(orderTotalCents, fees.commission_percent)
+  const commission = ceilPercentOfCents(orderTotalCents, fees.commission_percent)
   return {
     order_total_cents: orderTotalCents,
     processing_cents: 0,
@@ -509,8 +570,8 @@ function splitOrder(orderTotalCents: number, fees: PricingFees): OrderNet {
 /**
  * The rates as the fee functions apply them, for bounding the price search
  * (never for computing a fee). `fee_first` rounds a percentage to 1/10 000 of
- * a percent (`fee-first.ts` `scaledPercent`); the legacy commission uses the
- * float as given.
+ * a percent (`fee-first.ts` `scaledPercent`); the absorbed commission is
+ * taken as written, which the float here is within a hair of.
  */
 function appliedRates(fees: PricingFees): { processing: number; commission: number; fixedCents: number } {
   if (fees.model === "fee_first") {
@@ -569,14 +630,15 @@ export type MinimumPriceResult =
  * `fee_first` rounds twice, each time by at most half a cent: the processing
  * percentage, whose half cent reaches the net scaled by (1 - b), and the
  * commission on what is left. So the distance is at most (1 - b)/2 + 1/2.
- * `absorbed` rounds once (`Math.round`): at most 1/2.
+ * `absorbed` rounds once, up (`ceilPercentOfCents`): the net is at the
+ * estimate or below it by less than a cent, so at most 1.
  *
  * The extra hundredth of a cent covers the float arithmetic of the bounds
  * themselves, which is good to about a millionth of a cent at the largest
  * order allowed.
  */
 function netEstimateSlackCents(fees: PricingFees, commissionRate: number): number {
-  const rounding = fees.model === "fee_first" ? (1 - commissionRate) / 2 + 0.5 : 0.5
+  const rounding = fees.model === "fee_first" ? (1 - commissionRate) / 2 + 0.5 : 1
   return rounding + 0.01
 }
 

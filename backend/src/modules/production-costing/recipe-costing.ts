@@ -197,6 +197,27 @@ export interface RecipeCosting<F extends PricingFeeContext = PricingFeeContext> 
 }
 
 /**
+ * The rounding sentence, by fee model. Each claim in it is what settlement
+ * does with that model, measured on Postgres (PL-5 review round):
+ *
+ * - `fee_first`: the order's net is the settlement's own split
+ *   (`computeFeeFirstSplit`), to the cent, so the ledger credits exactly
+ *   what is shown.
+ * - `absorbed`: the ledger credits the order less an unrounded platform fee,
+ *   and the costing takes that fee rounded UP, so what is shown is never
+ *   more than the ledger credits; the stored breakdown rounds the fee to the
+ *   nearest cent and can show a cent more.
+ * - no fees: no price is suggested, so the sentence is only about costs.
+ */
+function roundingText(fees: PricingFeeContext | null): string {
+  if (!fees) return "Costs are rounded up to the next cent."
+  if (fees.model === "fee_first") {
+    return "Costs are rounded up to the next cent, and what you keep from an order is worked out exactly as FBM pays it out, so a suggested price never falls short of the margin it is given for."
+  }
+  return "Costs are rounded up to the next cent, and FBM's platform fee is rounded up too (FBM takes it to a fraction of a cent), so a suggested price never falls short of the margin it is given for. Your payout can be up to a cent more than shown."
+}
+
+/**
  * What the numbers do and do not include, in sentences a seller can read.
  * `key` is stable for a screen to hang its own wording on; `text` is the
  * English.
@@ -213,8 +234,7 @@ export function pricingAssumptions(
     },
     {
       key: "rounding",
-      text:
-        "Costs are rounded up to the next cent and what you keep is rounded down, so a suggested price never falls short of the margin it is given for.",
+      text: roundingText(fees),
     },
     {
       key: "spoilage",

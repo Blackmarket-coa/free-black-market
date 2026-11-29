@@ -4,7 +4,7 @@ import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import { ENTITLEMENT_MODULE } from "../../../../modules/entitlement"
 import { PAYOUT_BREAKDOWN_MODULE } from "../../../../modules/payout-breakdown"
 import { makeBreakdownService } from "../../../../modules/payout-breakdown/__tests__/fee-first-harness"
-import { computeFeeFirstSplit, legacyPlatformFeeCents } from "../../../../modules/payout-breakdown/fee-first"
+import { computeFeeFirstSplit } from "../../../../modules/payout-breakdown/fee-first"
 import { PRODUCTION_COSTING_MODULE } from "../../../../modules/production-costing"
 import ProductionCostingModuleService from "../../../../modules/production-costing/service"
 import { PRODUCTION_LEDGER_MODULE } from "../../../../modules/production-ledger"
@@ -287,7 +287,10 @@ describe("the rollup's suggested prices are after fees (PL-5)", () => {
   }
   beforeEach(() => clearPlanFeatureCache())
 
-  /** What the settlement pays the seller on a one-unit order at `price`. */
+  /**
+   * What the settlement pays the seller on a one-unit order at `price`:
+   * absorbed, the ledger's unrounded price x 0.97 with the 3% rounded up.
+   */
   const settledNet = (price: number, model: "fee_first" | "absorbed") =>
     model === "fee_first"
       ? computeFeeFirstSplit({
@@ -295,7 +298,7 @@ describe("the rollup's suggested prices are after fees (PL-5)", () => {
           processingPercent: 2.9,
           processingFixedCents: 30,
         }).sellers[0].sellerNetCents
-      : price - legacyPlatformFeeCents(price, 3)
+      : price - Math.floor((price * 3 + 99) / 100)
 
   it.each([
     ["fee_first", true],
@@ -347,7 +350,10 @@ describe("the rollup's suggested prices are after fees (PL-5)", () => {
     const off = await withFeeFirst(false, () => call(readRollup, "mem_owner", { query }))
     const prices = (r: typeof on) => r.body.costing.suggested_prices.map((s: { price_cents: number }) => s.price_cents)
     expect(prices(on)).toEqual([462, 533, 630, 774])
-    expect(prices(off)).toEqual([407, 468, 549, 666])
+    // Absorbed: [407, 468, 549, 666] while the fee was rounded to nearest. At
+    // 549 the ledger credits 532.53, under the 40% margin; 407 and 468 kept
+    // theirs on the ledger, and rise a cent with the fee rounded up.
+    expect(prices(off)).toEqual([408, 469, 550, 666])
     expect(on.body.costing.suggested_prices_before_fees).toEqual(off.body.costing.suggested_prices_before_fees)
   })
 

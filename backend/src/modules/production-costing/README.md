@@ -45,12 +45,14 @@ mix planned costs with recorded ones.
 - **A line with no price is not free.** A recipe line may be saved before its
   price is known (`amount_cents` null). A recipe holding one has no total, no
   unit cost and no suggested price until it is priced.
-- **The fee arithmetic is the settlement's.** What a sale pays out is worked
-  out with `percentOfCents`, `processingEstimateCents` and
-  `legacyPlatformFeeCents` from `payout-breakdown/fee-first.ts`, the functions
-  the order.placed settlement calls. Nothing here re-derives a fee.
+- **The fee arithmetic is the settlement's.** With fee-first on, what a sale
+  pays out is worked out with `percentOfCents` and `processingEstimateCents`
+  from `payout-breakdown/fee-first.ts`, the functions the order.placed
+  settlement calls. Nothing here re-derives a fee.
   `__tests__/pricing.unit.spec.ts` compares the result with
-  `computeFeeFirstSplit` over 20,000 random orders.
+  `computeFeeFirstSplit` over 20,000 random orders. With it off (absorbed),
+  the ledger takes an unrounded fee, so the costing rounds that fee up and
+  never shows more than the ledger credits (below).
 
 ## Margin convention
 
@@ -83,8 +85,10 @@ order of *S* cents, it is the smallest whole-cent price *P* (from 1 cent) with
     `percentOfCents(S - processing, c)`, net = `S - processing - commission`.
     The `min` is the settlement's clamp (`computeFeeFirstSplit`): an order
     smaller than the fixed fee nets 0, not a negative.
-  - `absorbed` (the flag off): commission = `legacyPlatformFeeCents(S, c)`,
-    net = `S - commission`; no processing is charged to the seller.
+  - `absorbed` (the flag off): commission = `ceil(S x c / 100)`, exactly
+    (`ceilPercentOfCents`), net = `S - commission`; no processing is charged
+    to the seller. Rounded UP because the ledger credits `S x (1 - c)`
+    unrounded (see below).
 - **The fixed fee is per order**, so it is spread over the *u* units of one
   order; a larger typical order lowers the floor per unit.
 - **The search scans, it does not bisect.** Fees round to whole cents, so a
@@ -110,7 +114,8 @@ rounds up and what the seller keeps rounds down.
 | quantity x unit price (`recipeLineAmountCents`) | up | a cost is never understated |
 | total / yield (`unitCostUpCents`) | up | units x unit cost always covers the batch |
 | / (1 - spoilage) (`resolveCostPerSoldUnit`) | up, once | over the exact fraction, not on a figure already rounded |
-| processing and commission percentages | as the settlement rounds them | half up; the legacy commission as `Math.round` |
+| processing and commission, fee-first | as the settlement rounds them | half up, exactly |
+| commission, absorbed | up, exactly | the ledger credits `S x (1 - c)` unrounded |
 | the price that meets a margin | up | it is the smallest whole-cent price that does |
 | per-unit share of an order's fees | up | a fee is never shown smaller than it is |
 | per-unit share of an order's net and profit | down | income is never shown larger than it is |
@@ -130,9 +135,15 @@ fixed processing fee is an amount in US cents.
 
 In `absorbed` mode the ledger's seller leg is posted with an unrounded platform
 fee (`subtotal x rate`, a known defect kept as it is while the flag is off;
-`subscribers/hawala-order-payment.ts`), while the stored breakdown and this
-module round it to a cent (`legacyPlatformFeeCents`). The two can differ by
-less than half a cent an order, in either direction.
+`subscribers/hawala-order-payment.ts`), and the stored breakdown rounds it to
+the nearest cent (`legacyPlatformFeeCents`). Until the PL-5 review this module
+rounded it to the nearest cent too, and half of the absorbed break-even prices
+lost money on the ledger: measured on Postgres, the break-even price of a
+100 cent cost was 103, which credited 99.91. It now rounds the fee up, exactly,
+so the net shown is never above the ledger's `S x (1 - c)` and less than a cent
+under it; it can be a cent under the stored breakdown, never above it. Some
+floors rise: over costs of 0 to 5,000 cents at 3%, by 0, 1 or 2 cents (2 only
+at one unit to an order and margins of 20% or more).
 
 ## Routes
 

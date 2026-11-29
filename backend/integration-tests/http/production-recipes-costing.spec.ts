@@ -4,7 +4,7 @@ import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { PAYOUT_BREAKDOWN_MODULE } from "../../src/modules/payout-breakdown"
-import { computeFeeFirstSplit, legacyPlatformFeeCents } from "../../src/modules/payout-breakdown/fee-first"
+import { computeFeeFirstSplit } from "../../src/modules/payout-breakdown/fee-first"
 import { PRODUCTION_COSTING_MODULE } from "../../src/modules/production-costing"
 import { Migration20261129CreateProductionRecipes } from "../../src/modules/production-costing/migrations/Migration20261129CreateProductionRecipes"
 import { VENDOR_PLAN_MODULE } from "../../src/modules/vendor-plan"
@@ -131,7 +131,12 @@ medusaIntegrationTestRunner({
       return { id, made, lined }
     }
 
-    /** What the settlement pays the seller on an order, by its own functions. */
+    /**
+     * What the settlement pays the seller on an order: fee-first, by its own
+     * split; absorbed, the ledger's unrounded total x (1 - rate) with the fee
+     * rounded up to a whole cent, as the costing states it (rates of at most
+     * 4 decimals, in integers).
+     */
     const settledNet = (total: number, model: "fee_first" | "absorbed", rate = 3) =>
       model === "fee_first"
         ? computeFeeFirstSplit({
@@ -139,7 +144,7 @@ medusaIntegrationTestRunner({
             processingPercent: 2.9,
             processingFixedCents: 30,
           }).sellers[0].sellerNetCents
-        : total - legacyPlatformFeeCents(total, rate)
+        : total - Math.floor((total * Math.round(rate * 10_000) + 999_999) / 1_000_000)
     /** `price` keeps `margin` on `unitCost`, and one cent less does not. */
     const isTheFloor = (price: number, unitCost: number, margin: number, model: "fee_first" | "absorbed", rate = 3) =>
       (settledNet(price, model, rate) - unitCost) * 100 >= margin * price &&
@@ -509,7 +514,9 @@ medusaIntegrationTestRunner({
         expect(on.fee_context).toMatchObject({ model: "fee_first", processing_percent: 2.9, processing_fixed_cents: 30, processing_borne_by: "seller" })
         expect(off.fee_context).toMatchObject({ model: "absorbed", processing_percent: 0, processing_fixed_cents: 0, processing_borne_by: "platform", processing_source: "not_charged_to_seller" })
         expect(pricesOf(on)).toEqual({ full_cost: 189, target: 302, suggested: [240, 278, 330, 404] })
-        expect(pricesOf(off)).toEqual({ full_cost: 154, target: 240, suggested: [194, 223, 262, 316] })
+        // Absorbed, the fee rounded up (PL-5 review): 240 and 316 while it was
+        // rounded to nearest, which the ledger credited under their margin.
+        expect(pricesOf(off)).toEqual({ full_cost: 154, target: 242, suggested: [194, 223, 262, 318] })
         checkAll(on, "fee_first")
         checkAll(off, "absorbed")
         // The costs do not depend on the fee model.

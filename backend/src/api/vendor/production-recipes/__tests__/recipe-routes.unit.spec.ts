@@ -2,7 +2,7 @@ import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import { ENTITLEMENT_MODULE } from "../../../../modules/entitlement"
 import { PAYOUT_BREAKDOWN_MODULE } from "../../../../modules/payout-breakdown"
 import { makeBreakdownService } from "../../../../modules/payout-breakdown/__tests__/fee-first-harness"
-import { computeFeeFirstSplit, legacyPlatformFeeCents } from "../../../../modules/payout-breakdown/fee-first"
+import { computeFeeFirstSplit } from "../../../../modules/payout-breakdown/fee-first"
 import { PRODUCTION_COSTING_MODULE } from "../../../../modules/production-costing"
 import ProductionCostingModuleService from "../../../../modules/production-costing/service"
 import { TENANCY_MODULE } from "../../../../modules/tenancy"
@@ -724,7 +724,11 @@ describe("bodies and queries are checked before anything is stored", () => {
 })
 
 describe("the costing", () => {
-  /** What settlement would pay on an order, by the settlement's own functions. */
+  /**
+   * What settlement would pay on an order: fee-first, by the settlement's own
+   * split; absorbed, the ledger's unrounded total x (1 - rate) with the fee
+   * rounded up to a whole cent (rates of at most 4 decimals, in integers).
+   */
   const settledNet = (total: number, model: "fee_first" | "absorbed", rate = 3) =>
     model === "fee_first"
       ? computeFeeFirstSplit({
@@ -732,7 +736,7 @@ describe("the costing", () => {
           processingPercent: 2.9,
           processingFixedCents: 30,
         }).sellers[0].sellerNetCents
-      : total - legacyPlatformFeeCents(total, rate)
+      : total - Math.floor((total * Math.round(rate * 10_000) + 999_999) / 1_000_000)
 
   it("fee-first: costs, break-even and suggested prices, each checked against settlement's split", async () => {
     const { call, id } = await bakery()
@@ -833,7 +837,9 @@ describe("the costing", () => {
       cash_only: c.prices.break_even.cash_only.price_cents,
       target: c.prices.target.price_cents,
       suggested: c.prices.suggested.map((s: { price_cents: number }) => s.price_cents),
-    }).toEqual({ full_cost: 154, cash_only: 132, target: 240, suggested: [194, 223, 262, 316] })
+      // target 240 and 50% at 316 while the fee was rounded to nearest: the
+      // ledger credits 232.80 and 306.52 there, under the margin.
+    }).toEqual({ full_cost: 154, cash_only: 132, target: 242, suggested: [194, 223, 262, 318] })
     for (const s of [c.prices.break_even.full_cost, c.prices.target, ...c.prices.suggested]) {
       expect(s.pricing.order.processing_cents).toBe(0)
       expect(s.pricing.order.net_cents).toBe(settledNet(s.price_cents, "absorbed"))

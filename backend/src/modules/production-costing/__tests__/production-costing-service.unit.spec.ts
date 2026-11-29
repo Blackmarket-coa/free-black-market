@@ -1,4 +1,4 @@
-import { computeFeeFirstSplit, legacyPlatformFeeCents } from "../../payout-breakdown/fee-first"
+import { computeFeeFirstSplit } from "../../payout-breakdown/fee-first"
 import ProductionCostingService, { toCostEntryDTO } from "../service"
 import type { PricingFeeContext } from "../recipe-costing"
 import { CostCategory, CostSource } from "../models/production-cost-entry"
@@ -119,7 +119,11 @@ const FEE_FIRST: PricingFeeContext = {
 }
 const ABSORBED: PricingFeeContext = { ...FEE_FIRST, model: "absorbed" }
 
-/** What the settlement pays on a one-unit order, by its own functions. */
+/**
+ * What the settlement pays on a one-unit order: fee-first, by its own split;
+ * absorbed, the ledger's unrounded price x (1 - rate) with the fee rounded up
+ * to a whole cent (rates of at most 4 decimals, in integers).
+ */
 const settledNet = (price: number, fees: PricingFeeContext) =>
   fees.model === "fee_first"
     ? computeFeeFirstSplit({
@@ -127,7 +131,7 @@ const settledNet = (price: number, fees: PricingFeeContext) =>
         processingPercent: fees.processing_percent,
         processingFixedCents: fees.processing_fixed_cents,
       }).sellers[0].sellerNetCents
-    : price - legacyPlatformFeeCents(price, fees.commission_percent)
+    : price - Math.floor((price * Math.round(fees.commission_percent * 10_000) + 999_999) / 1_000_000)
 
 describe("getBatchCosting", () => {
   const rows: EntryRow[] = [
@@ -192,7 +196,11 @@ describe("getBatchCosting", () => {
 
   it.each([
     ["fee-first", FEE_FIRST, [579, 669, 792, 970]],
-    ["absorbed", ABSORBED, [520, 598, 702, 852]],
+    // Absorbed: 702 at 40% while the fee was rounded to nearest. The ledger
+    // credits 680.94 there, which keeps 40%, but the costing states the fee
+    // rounded up (680) and so asks 704: the accepted price of never showing
+    // more than the ledger credits.
+    ["absorbed", ABSORBED, [520, 598, 704, 852]],
   ])("suggested_prices is after fees (%s): each keeps its margin by the settlement's split, and a cent less does not", async (_name, fees, expected) => {
     const { service } = makeService(rows)
     const costing = await service.getBatchCosting("sel_1", "pb_1", 10, fees)
