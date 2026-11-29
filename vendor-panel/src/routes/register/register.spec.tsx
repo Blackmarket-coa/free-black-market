@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { randomUUID } from "crypto"
 import { readFileSync } from "fs"
 import { join } from "path"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -62,11 +63,13 @@ const signUp = async (
       <Probe />
     </QueryClientProvider>
   )
+  // Made up for each run: a literal here reads as a committed credential.
+  const password = `Pw-${randomUUID()}`
   await hooks.signUp!.mutateAsync({
     name: "Delta Hub",
     email: "Delta@Example.com",
-    password: "Passw0rd!",
-    confirmPassword: "Passw0rd!",
+    password,
+    confirmPassword: password,
     ...answers,
   })
   return backend.sent.find((s) => s.path === "/auth/seller/register-request")!
