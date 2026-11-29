@@ -36,8 +36,8 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
  *   (`h.stores`) and a test calls it as React would.
  *
  * And, as in that file, every later `useState` update is written down
- * (`h.stateUpdates`): the card button's own error is state that a server
- * render never paints again.
+ * (`h.stateUpdates`), with the setter it went through (`h.setterCalls`): the
+ * card button's own error is state that a server render never paints again.
  */
 
 const h = vi.hoisted(() => {
@@ -53,6 +53,8 @@ const h = vi.hoisted(() => {
     /** As in checkout-card-payment-refused.test.tsx: the card button starts as its effect would leave it for a complete card. */
     cardEntered: false,
     stateUpdates: [] as unknown[],
+    /** Each later update, by setter, and how many times Stripe had been asked to confirm a card by then. */
+    setterCalls: [] as Array<{ setter: unknown; next: unknown; confirmsBefore: number }>,
     /** Every `useSyncExternalStore` read: what it subscribes with and what it reads. */
     stores: [] as Array<{ subscribe: (listener: () => void) => () => void; getSnapshot: () => unknown }>,
     /** Read the server snapshot, as a server render of the page does, instead of the browser's. */
@@ -68,6 +70,7 @@ vi.mock("react", async (importOriginal) => {
       const [value, set] = actual.useState(h.cardEntered && initial === true ? false : initial)
       const recordingSet = (next: unknown) => {
         h.stateUpdates.push(next)
+        h.setterCalls.push({ setter: recordingSet, next, confirmsBefore: h.confirmCardPayment.mock.calls.length })
         set(next)
       }
       return [value, recordingSet]
@@ -152,6 +155,7 @@ beforeEach(() => {
   h.payButton.props = undefined
   h.cardEntered = false
   h.stateUpdates.length = 0
+  h.setterCalls.length = 0
   h.stores.length = 0
   h.serverRead = false
   // Module state: what one test recorded is not another's.
@@ -454,20 +458,24 @@ describe("a second press", () => {
     checkout(cart)
     h.confirmCardPayment.mockResolvedValueOnce({ error: { message: DECLINED, payment_intent: { status: "requires_payment_method" } } })
     await h.payButton.props?.onClick?.()
-    expect(h.stateUpdates).toContain(DECLINED)
     expect(h.placeOrder).not.toHaveBeenCalled()
+    // The state Stripe's message was put in: the card's own error.
+    const cardError = h.setterCalls.find((call) => call.next === DECLINED)?.setter
+    expect(cardError).toBeDefined()
 
     // The same button again (a decline brings no new page): the card goes
     // through, and the order is refused with the session kept.
     h.placeOrder.mockResolvedValueOnce(refusal("cart_completion_incomplete", INCOMPLETE_MESSAGE))
-    const atPress = h.stateUpdates.length
+    const atPress = h.setterCalls.length
     await h.payButton.props?.onClick?.()
-    const updates = h.stateUpdates.slice(atPress)
+    const second = h.setterCalls.slice(atPress)
 
+    expect(h.confirmCardPayment).toHaveBeenCalledTimes(2)
     expect(h.placeOrder).toHaveBeenCalledTimes(1)
-    // Submitting, then the card's error set back to none, before Stripe is asked.
-    expect(updates.slice(0, 2)).toEqual([true, null])
-    expect(updates).not.toContain(DECLINED)
+    // That same state set back to none at the press, before Stripe was asked
+    // about this card (one confirmation so far, the first press's), and not
+    // set to anything else after.
+    expect(second.filter((call) => call.setter === cardError)).toEqual([{ setter: cardError, next: null, confirmsBefore: 1 }])
     expect(textOf(checkout(cart))).toContain(INCOMPLETE_MESSAGE)
   })
 })
