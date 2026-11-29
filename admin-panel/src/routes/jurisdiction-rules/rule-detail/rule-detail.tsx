@@ -1,3 +1,4 @@
+import type { ReactNode } from "react"
 import { useState } from "react"
 
 import { ArrowLeft } from "@medusajs/icons"
@@ -312,6 +313,10 @@ export type ReviewFormProps = {
   pending: boolean
   /** The rule is being fetched again: what is on screen may be about to change. */
   refreshing: boolean
+  /** The last refresh failed: what is on screen may be out of date. */
+  refreshFailed?: boolean
+  /** Shown at the top of the panel, above the confirmation (the text-changed warning). */
+  notice?: ReactNode
   onSubmit: () => void
 }
 
@@ -326,9 +331,11 @@ export const ReviewForm = ({
   canSubmit,
   pending,
   refreshing,
+  refreshFailed = false,
+  notice,
   onSubmit,
 }: ReviewFormProps) => (
-  <Container className="px-6 py-4">
+  <Container className="px-6 py-4" data-testid="sign-off">
     <Heading level="h2">Mark reviewed</Heading>
     <Text size="small" className="text-ui-fg-subtle mt-1">
       You are signing off version {rule.version} of <span className="font-mono">{rule.rule_key}</span>: the text, the
@@ -339,6 +346,7 @@ export const ReviewForm = ({
       admin login; only logins on the operator&apos;s reviewer list can sign off.
     </Text>
     <div className="mt-3 flex flex-col gap-3">
+      {notice}
       <Text size="small" weight="plus">
         To confirm, type the name of each document you checked this rule against.
       </Text>
@@ -376,16 +384,23 @@ export const ReviewForm = ({
         />
       </div>
       <Problems problems={problems} />
-      {refreshing && !pending && (
+      {refreshFailed ? (
         <Text size="small" className="text-ui-fg-subtle">
-          Checking the rule with the server before it can be signed off…
+          This page could not refresh the rule, so it cannot be signed off until a refresh succeeds.
         </Text>
+      ) : (
+        refreshing &&
+        !pending && (
+          <Text size="small" className="text-ui-fg-subtle">
+            Checking the rule with the server before it can be signed off…
+          </Text>
+        )
       )}
       <div>
         <Button
           size="small"
           data-testid="mark-reviewed"
-          disabled={!canSubmit || pending || refreshing}
+          disabled={!canSubmit || pending || refreshing || refreshFailed}
           isLoading={pending}
           onClick={onSubmit}
         >
@@ -406,10 +421,14 @@ export const ReviewPanel = ({
   rule,
   onOutcome,
   refreshing = false,
+  refreshFailed = false,
+  notice,
 }: {
   rule: AdminJurisdictionRule
   onOutcome: (o: RuleActionOutcome) => void
   refreshing?: boolean
+  refreshFailed?: boolean
+  notice?: ReactNode
 }) => {
   const review = useReviewJurisdictionRule(rule.id)
   const [typed, setTyped] = useState<Record<string, string>>({})
@@ -446,6 +465,8 @@ export const ReviewPanel = ({
       canSubmit={submission.body !== null}
       pending={review.isPending}
       refreshing={refreshing}
+      refreshFailed={refreshFailed}
+      notice={notice}
       onSubmit={submit}
     />
   )
@@ -460,11 +481,23 @@ export type WithdrawFormProps = {
   problems: string[]
   canSubmit: boolean
   pending: boolean
+  /** The page could not refresh the rule: nothing is sent until it has. */
+  unavailable?: boolean
   onSubmit: () => void
   onCancel: () => void
 }
 
-export const WithdrawForm = ({ rule, reason, onReason, problems, canSubmit, pending, onSubmit, onCancel }: WithdrawFormProps) => (
+export const WithdrawForm = ({
+  rule,
+  reason,
+  onReason,
+  problems,
+  canSubmit,
+  pending,
+  unavailable = false,
+  onSubmit,
+  onCancel,
+}: WithdrawFormProps) => (
   <Container className="px-6 py-4">
     <Heading level="h2">Withdraw version {rule.version}</Heading>
     <Text size="small" className="text-ui-fg-subtle mt-1">
@@ -491,7 +524,7 @@ export const WithdrawForm = ({ rule, reason, onReason, problems, canSubmit, pend
           size="small"
           variant="danger"
           data-testid="withdraw"
-          disabled={!canSubmit || pending}
+          disabled={!canSubmit || pending || unavailable}
           isLoading={pending}
           onClick={onSubmit}
         >
@@ -509,10 +542,12 @@ export const WithdrawPanel = ({
   rule,
   onOutcome,
   onClose,
+  unavailable = false,
 }: {
   rule: AdminJurisdictionRule
   onOutcome: (o: RuleActionOutcome) => void
   onClose: () => void
+  unavailable?: boolean
 }) => {
   const withdraw = useWithdrawJurisdictionRule(rule.id)
   const [reason, setReason] = useState("")
@@ -541,6 +576,7 @@ export const WithdrawPanel = ({
       problems={submission.problems}
       canSubmit={submission.body !== null}
       pending={withdraw.isPending}
+      unavailable={unavailable}
       onSubmit={submit}
       onCancel={onClose}
     />
@@ -557,12 +593,14 @@ export const CorrectionPanel = ({
   sources,
   onOutcome,
   onClose,
+  unavailable = false,
 }: {
   rule: AdminJurisdictionRule
   history: AdminJurisdictionRule[]
   sources: AdminJurisdictionSource[]
   onOutcome: (o: RuleActionOutcome) => void
   onClose: () => void
+  unavailable?: boolean
 }) => {
   const navigate = useNavigate()
   const propose = useProposeJurisdictionRule()
@@ -763,7 +801,7 @@ export const CorrectionPanel = ({
           <Button
             size="small"
             data-testid="propose"
-            disabled={submission.body === null || propose.isPending}
+            disabled={submission.body === null || propose.isPending || unavailable}
             isLoading={propose.isPending}
             onClick={submit}
           >
@@ -809,19 +847,65 @@ export const TextChangedNotice = ({ from, to, onRead }: { from: string; to: stri
   )
 }
 
+/**
+ * Shown when the rule on screen could not be fetched again. The page stays,
+ * with any notice about the last action (which may be the only record of an
+ * outcome the admin has to check), but it may be out of date, so nothing on
+ * it can be acted on until a refresh succeeds.
+ */
+export const RefreshFailedNotice = ({
+  error,
+  retrying,
+  onRetry,
+}: {
+  error: Error
+  retrying: boolean
+  onRetry: () => void
+}) => {
+  const ref = useScrollIntoView(error)
+
+  return (
+    <div ref={ref} role="alert" data-testid="refresh-failed" className="border-ui-tag-orange-border bg-ui-tag-orange-bg rounded-md border px-4 py-3">
+      <Text size="small" weight="plus" className="text-ui-tag-orange-text">
+        This page could not refresh the rule and may be out of date
+      </Text>
+      <Text size="small" className="text-ui-fg-base mt-1">
+        {error.message ? `The server could not be reached or refused the request: ${error.message}. ` : ""}
+        What is shown here is the rule as it was last loaded. Signing off, withdrawing and proposing a correction are
+        unavailable until a refresh succeeds.
+      </Text>
+      <div className="mt-2">
+        <Button size="small" variant="secondary" data-testid="retry-refresh" isLoading={retrying} disabled={retrying} onClick={onRetry}>
+          Try again
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 const RulePage = ({
   rule,
   history,
   sources,
   refreshing,
+  refreshError,
+  onRetry,
 }: {
   rule: AdminJurisdictionRule
   history: AdminJurisdictionRule[]
   sources: AdminJurisdictionSource[]
   refreshing: boolean
+  /** The last fetch of this rule failed; what is on screen is the rule as last loaded. */
+  refreshError: Error | null
+  onRetry: () => void
 }) => {
   const [outcome, setOutcome] = useState<RuleActionOutcome | null>(null)
-  const [open, setOpen] = useState<OpenPanel>(null)
+  // A form is opened on one text: if the version comes back with other text,
+  // the form, and anything typed in it, is gone.
+  const [open, setOpen] = useState<{ panel: OpenPanel; hash: string } | null>(null)
+  const openPanel = open && open.hash === rule.content_sha256 ? open.panel : null
+  const toggle = (panel: OpenPanel) =>
+    setOpen(openPanel === panel ? null : { panel, hash: rule.content_sha256 })
   // The hash this page first showed for this version, until the admin says
   // they have read a changed text.
   const [shownHash, setShownHash] = useState(rule.content_sha256)
@@ -829,6 +913,11 @@ const RulePage = ({
   const coverage =
     jurisdictions?.find((j) => j.jurisdiction_code === rule.jurisdiction_code && j.program === rule.program) ?? null
   const current = inForce(rule.standing)
+  const refreshFailed = refreshError !== null
+  const textChanged =
+    rule.content_sha256 !== shownHash ? (
+      <TextChangedNotice from={shownHash} to={rule.content_sha256} onRead={() => setShownHash(rule.content_sha256)} />
+    ) : null
 
   return (
     <>
@@ -862,53 +951,66 @@ const RulePage = ({
       <Citations rule={rule} />
       <VersionRecord rule={rule} history={history} />
 
-      {rule.content_sha256 !== shownHash && (
-        <TextChangedNotice from={shownHash} to={rule.content_sha256} onRead={() => setShownHash(rule.content_sha256)} />
-      )}
-      {rule.standing === "pending_draft" && (
-        // Keyed by version and hash: a confirmation belongs to one text.
+      {rule.standing === "pending_draft" ? (
+        // Keyed by version and hash: a confirmation belongs to one text. The
+        // text-changed warning sits inside, above the emptied confirmation.
         <ReviewPanel
-          key={`${rule.id}:${rule.content_sha256}`}
+          key={`review:${rule.id}:${rule.content_sha256}`}
           rule={rule}
           onOutcome={setOutcome}
           refreshing={refreshing}
+          refreshFailed={refreshFailed}
+          notice={textChanged}
         />
+      ) : (
+        textChanged
       )}
 
       {current && (
         <Container className="flex flex-wrap items-center gap-2 px-6 py-4">
           <Button
             size="small"
-            variant={open === "correct" ? "primary" : "secondary"}
-            onClick={() => setOpen(open === "correct" ? null : "correct")}
+            variant={openPanel === "correct" ? "primary" : "secondary"}
+            disabled={refreshFailed}
+            onClick={() => toggle("correct")}
           >
             Propose correction
           </Button>
           <Button
             size="small"
-            variant={open === "withdraw" ? "primary" : "secondary"}
-            onClick={() => setOpen(open === "withdraw" ? null : "withdraw")}
+            variant={openPanel === "withdraw" ? "primary" : "secondary"}
+            disabled={refreshFailed}
+            onClick={() => toggle("withdraw")}
           >
             Withdraw
           </Button>
         </Container>
       )}
-      {/* Keyed by version too: a draft or a reason written for one version never stands on another. */}
-      {current && open === "correct" && (
+      {/* Keyed by version and text too (each with its own prefix: the panels are siblings, and a key must
+          be unique among them): a draft or a reason written for one text never stands on another. */}
+      {current && openPanel === "correct" && (
         <CorrectionPanel
-          key={rule.id}
+          key={`correct:${rule.id}:${rule.content_sha256}`}
           rule={rule}
           history={history}
           sources={sources}
           onOutcome={setOutcome}
           onClose={() => setOpen(null)}
+          unavailable={refreshFailed}
         />
       )}
-      {current && open === "withdraw" && (
-        <WithdrawPanel key={rule.id} rule={rule} onOutcome={setOutcome} onClose={() => setOpen(null)} />
+      {current && openPanel === "withdraw" && (
+        <WithdrawPanel
+          key={`withdraw:${rule.id}:${rule.content_sha256}`}
+          rule={rule}
+          onOutcome={setOutcome}
+          onClose={() => setOpen(null)}
+          unavailable={refreshFailed}
+        />
       )}
 
       {/* Below the actions, where the click was, and scrolled into view. */}
+      {refreshError && <RefreshFailedNotice error={refreshError} retrying={refreshing} onRetry={onRetry} />}
       {outcome && <ActionNotice outcome={outcome} onDismiss={() => setOutcome(null)} />}
 
       <HistoryAndDiff rule={rule} history={history} />
@@ -919,7 +1021,7 @@ const RulePage = ({
 export const RuleDetail = () => {
   const { id = "" } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { rule, history, sources, isLoading, isFetching, error } = useJurisdictionRule(id)
+  const { rule, history, sources, isLoading, isFetching, error, refetch } = useJurisdictionRule(id)
 
   const back = (
     <div>
@@ -938,7 +1040,10 @@ export const RuleDetail = () => {
     )
   }
 
-  if (error || !rule) {
+  // Only a rule that never loaded gets the failure page. A rule already on
+  // screen whose refresh failed keeps its page, and the notice of the action
+  // that started the refresh, with the failure said and every action off.
+  if (!rule) {
     return (
       <div className="flex flex-col gap-y-3">
         {back}
@@ -953,7 +1058,15 @@ export const RuleDetail = () => {
     <div className="flex flex-col gap-y-3">
       {back}
       {/* Keyed by version, so a notice or a half-typed confirmation never carries over to another version. */}
-      <RulePage key={rule.id} rule={rule} history={history ?? []} sources={sources ?? []} refreshing={isFetching} />
+      <RulePage
+        key={rule.id}
+        rule={rule}
+        history={history ?? []}
+        sources={sources ?? []}
+        refreshing={isFetching}
+        refreshError={error ? (error as Error) : null}
+        onRetry={() => void refetch()}
+      />
     </div>
   )
 }

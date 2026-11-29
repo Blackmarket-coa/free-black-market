@@ -304,6 +304,18 @@ describe("Mark reviewed", () => {
     expect(textOf(html)).toContain("Checking the rule with the server before it can be signed off")
   })
 
+  it("is not offered on a page whose last refresh failed, even fully confirmed", () => {
+    const html = renderToStaticMarkup(<ReviewForm {...props(permitDraft, named)} refreshFailed />)
+    expect(isDisabled(html, "mark-reviewed")).toBe(true)
+    expect(textOf(html)).toContain("This page could not refresh the rule, so it cannot be signed off until a refresh succeeds.")
+  })
+
+  it("shows the text-changed warning inside the panel, above the confirmation", () => {
+    const html = renderToStaticMarkup(<ReviewForm {...props(permitDraft, {})} notice={<p data-testid="text-changed">changed</p>} />)
+    expect(html.indexOf('data-testid="text-changed"')).toBeGreaterThan(html.indexOf("Mark reviewed"))
+    expect(html.indexOf('data-testid="text-changed"')).toBeLessThan(html.indexOf('id="confirm-jsrc_fact_sheet"'))
+  })
+
   it("names each document to type, and the hash being signed", () => {
     const text = textOf(renderToStaticMarkup(<ReviewForm {...props(permitDraft, {})} />))
     expect(text).toContain("Type CPD Form #2210")
@@ -497,6 +509,24 @@ describe("Withdraw", () => {
     expect(isDisabled(html, "withdraw")).toBe(true)
     expect(textOf(html)).toContain("Say why this version is being withdrawn")
     expect(textOf(html)).toContain("coverage stops reading covered")
+  })
+
+  it("is not sent from a page whose last refresh failed", () => {
+    const submission = withdrawSubmission(statementV2, "The fact sheet was reissued.")
+    const html = renderToStaticMarkup(
+      <WithdrawForm
+        rule={statementV2}
+        reason="The fact sheet was reissued."
+        onReason={() => {}}
+        problems={submission.problems}
+        canSubmit={submission.body !== null}
+        pending={false}
+        unavailable
+        onSubmit={() => {}}
+        onCancel={() => {}}
+      />
+    )
+    expect(isDisabled(html, "withdraw")).toBe(true)
   })
 
   it("is enabled once a reason is written", () => {

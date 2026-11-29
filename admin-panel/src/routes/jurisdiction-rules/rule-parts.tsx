@@ -57,7 +57,9 @@ export const Problems = ({ problems, id }: { problems: string[]; id?: string }) 
 export function useScrollIntoView<T extends HTMLElement = HTMLDivElement>(key: unknown) {
   const ref = useRef<T>(null)
   useEffect(() => {
-    ref.current?.scrollIntoView?.({ block: "center" })
+    // "nearest": just into view. Centring one notice could push another one,
+    // shown above it at the same time, off the top of the screen.
+    ref.current?.scrollIntoView?.({ block: "nearest" })
   }, [key])
 
   return ref
