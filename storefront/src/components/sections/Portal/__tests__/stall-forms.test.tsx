@@ -10,16 +10,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
  * to the data layer's function and nowhere else, the password included, and
  * is emptied from the page once sent.
  *
- * No DOM. The views are rendered from an outcome; the forms are called as
- * the functions they are, with React's hooks stood in for, and submitted
- * with a stand-in for the form element.
+ * And that neither form can be sent by the browser itself: both are React
+ * form actions, which React serves with `action="javascript:throw ..."`, so
+ * a submit before the page's JavaScript has run (or with it off) is never a
+ * GET with the password in the URL (measured in review before the fix).
+ *
+ * No DOM. The views are rendered from their state; the forms are called as
+ * the functions they are, with React's hooks stood in for, and their action
+ * is called with a FormData as React calls it.
  */
 const h = await vi.hoisted(async () => {
   ;(globalThis as { React?: unknown }).React = await import("react")
   return {
     hooks: "real" as "real" | "stood-in",
+    /** The state the stood-in useActionState hands the component. */
+    state: undefined as unknown,
+    /** Every state an action returned. */
     outcomes: [] as unknown[],
     transitions: [] as Array<Promise<unknown>>,
+    effects: [] as Array<{ run: () => void; deps: unknown }>,
+    refs: [] as Array<{ current: { focus: ReturnType<typeof vi.fn> } }>,
     refresh: vi.fn(),
     applyToSell: vi.fn(),
     openStallTools: vi.fn(),
@@ -31,8 +41,24 @@ vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>()
   return {
     ...actual,
-    useState: (initial: unknown) =>
-      h.hooks === "real" ? actual.useState(initial) : [initial, (next: unknown) => h.outcomes.push(next)],
+    useActionState: (action: (state: unknown, formData: FormData) => Promise<unknown>, initial: unknown) => {
+      if (h.hooks === "real") return actual.useActionState(action as never, initial as never)
+      const current = h.state === undefined ? initial : h.state
+      return [
+        current,
+        (formData: FormData) => {
+          h.transitions.push(action(current, formData).then((next) => h.outcomes.push(next)))
+        },
+        false,
+      ]
+    },
+    useEffect: (run: () => void, deps: unknown) => (h.hooks === "real" ? actual.useEffect(run, deps as never) : h.effects.push({ run, deps })),
+    useRef: (initial: unknown) => {
+      if (h.hooks === "real") return actual.useRef(initial)
+      const ref = { current: { focus: vi.fn() } }
+      h.refs.push(ref)
+      return ref
+    },
     useTransition: () =>
       h.hooks === "real"
         ? actual.useTransition()
@@ -43,10 +69,10 @@ vi.mock("next/navigation", () => ({ useParams: () => ({ locale: "us" }), useRout
 vi.mock("@/lib/data/portal", () => ({ applyToSell: h.applyToSell, openStallTools: h.openStallTools }))
 vi.mock("@/lib/data/vendor-auth", () => ({ sellerLogout: h.sellerLogout }))
 
-import { StallApplyForm, StallApplyFormView } from "@/components/sections/Portal/StallApplyForm"
+import { StallApplyForm, StallApplyFormView, type ApplyFormState } from "@/components/sections/Portal/StallApplyForm"
 import { StallPanel } from "@/components/sections/Portal/StallPanel"
 import { StallStepUpForm, StallStepUpFormView } from "@/components/sections/Portal/StallStepUpForm"
-import { applyOutcome, stepUpOutcome, type StallFormOutcome } from "@/lib/portal/stall-outcome"
+import { applyOutcome, focusTargetFor, stepUpOutcome, type StallFormOutcome } from "@/lib/portal/stall-outcome"
 import { resolvePortal } from "@/lib/portal/capabilities"
 import { readPortalBuild, readPortalContext } from "@/lib/portal/types"
 import { appliedBuildBody, buildBody, buyerDecisionBody, shopperContextBody } from "@/lib/portal/__tests__/fixtures"
@@ -67,26 +93,59 @@ const invalidFields = (html: string) =>
     return tag.startsWith("<input") && tag.includes('aria-invalid="true"')
   })
 
-const applyView = (outcome: StallFormOutcome | null, pending = false) =>
-  renderToStaticMarkup(<StallApplyFormView outcome={outcome} pending={pending} memberName="Ada Lovelace" onSubmit={() => {}} />)
+const noAction = () => {}
+const applyState = (outcome: StallFormOutcome | null, storeName = ""): ApplyFormState => ({ outcome, storeName, memberName: "Ada Lovelace" })
+const applyView = (outcome: StallFormOutcome | null, pending = false, storeName = "") =>
+  renderToStaticMarkup(<StallApplyFormView state={applyState(outcome, storeName)} pending={pending} action={noAction} />)
+const stepUpView = (outcome: StallFormOutcome | null) =>
+  renderToStaticMarkup(<StallStepUpFormView outcome={outcome} pending={false} action={noAction} />)
 
-/** A stand-in for the submitted form: its fields by name, as `form.elements.namedItem` gives them. */
-function formWith(values: Record<string, string>) {
-  const fields = Object.fromEntries(Object.entries(values).map(([name, value]) => [name, { value }]))
-  return {
-    fields,
-    event: {
-      preventDefault: vi.fn(),
-      currentTarget: { elements: { namedItem: (name: string) => fields[name] ?? null } },
-    },
-  }
+/** What a submitted form hands its action. */
+function formData(values: Record<string, string>): FormData {
+  const data = new FormData()
+  for (const [name, value] of Object.entries(values)) data.set(name, value)
+  return data
 }
 
 beforeEach(() => {
   h.hooks = "real"
+  h.state = undefined
   h.outcomes.length = 0
   h.transitions.length = 0
+  h.effects.length = 0
+  h.refs.length = 0
   vi.clearAllMocks()
+})
+
+describe("neither form can be sent by the browser itself, so a password never reaches a URL", () => {
+  it.each([
+    ["the application form", () => applyView(null), "stall-apply-form", "stall-password"],
+    ["the step-up form", () => stepUpView(null), "stall-step-up-form", "step-up-password"],
+  ])("%s is a React form action: served with nowhere to send it, and no method", (_label, render, formId, passwordId) => {
+    const html = render()
+    const form = openingTag(html, formId)
+    // React serves a function action as a javascript: URL that throws, which
+    // the browser will not follow: a submit before hydration is held for
+    // React to replay, and with JavaScript off it goes nowhere.
+    expect(attributeValues(form, "action")[0]).toMatch(/^javascript:throw /)
+    expect(form).not.toContain(" method=")
+    // The password field is one a browser and a password manager treat as one.
+    const password = openingTag(html, passwordId)
+    expect(attributeValues(password, "type")).toEqual(["password"])
+    expect(attributeValues(password, "autoComplete")).toEqual(["current-password"])
+    expect(attributeValues(password, "name")).toEqual(["password"])
+    expect(password).not.toContain(" value=")
+  })
+
+  it.each([
+    ["the application form", () => StallApplyForm({ memberName: "Ada" }), StallApplyFormView],
+    ["the step-up form", () => StallStepUpForm(), StallStepUpFormView],
+  ] as const)("%s hands its view a function to submit to, not an address", (_label, component, view) => {
+    h.hooks = "stood-in"
+    const tree = component() as ReactElement
+    const rendered = elements(tree).find((element) => element.type === view)
+    expect(typeof (rendered?.props as { action?: unknown }).action).toBe("function")
+  })
 })
 
 describe("the application form, for each outcome", () => {
@@ -102,6 +161,15 @@ describe("the application form, for each outcome", () => {
     const html = applyView(applyOutcome({ ok: false, reason: "refused", message: "A stall name needs at least one letter.", field: "storeName" }))
     expect(invalidFields(html)).toEqual(["store-name"])
     expect(textOf(elementWith(html, "data-testid", "store-name-error") ?? "")).toBe("Use at least one letter (A to Z) or digit in the name.")
+    // The error is the field's description, for a screen reader.
+    expect(attributeValues(openingTag(html, "store-name"), "aria-describedby")).toEqual(["store-name-error"])
+    expect(html).toContain(' id="store-name-error"')
+  })
+
+  it("the names typed are kept for the next attempt; the password never is", () => {
+    const html = applyView(applyOutcome({ ok: false, reason: "wrong_password", message: "That password is not right." }), false, "Ada's Garden")
+    expect(attributeValues(openingTag(html, "store-name"), "value")).toEqual(["Ada&#x27;s Garden"])
+    expect(openingTag(html, "stall-password")).not.toContain(" value=")
   })
 
   it("any other refusal, a 400 that may be the route failing included, marks no field", () => {
@@ -116,6 +184,8 @@ describe("the application form, for each outcome", () => {
   it("a wrong password marks the password, and only it", () => {
     const html = applyView(applyOutcome({ ok: false, reason: "wrong_password", message: "That password is not right." }))
     expect(invalidFields(html)).toEqual(["stall-password"])
+    expect(attributeValues(openingTag(html, "stall-password"), "aria-describedby")).toEqual(["stall-apply-outcome"])
+    expect(html).toContain(' id="stall-apply-outcome"')
   })
 
   it("the sign-in limit says how long to wait", () => {
@@ -138,9 +208,6 @@ describe("the application form, for each outcome", () => {
 })
 
 describe("the step-up form, for each outcome", () => {
-  const stepUpView = (outcome: StallFormOutcome | null) =>
-    renderToStaticMarkup(<StallStepUpFormView outcome={outcome} pending={false} onSubmit={() => {}} />)
-
   it("asks for the password alone", () => {
     expect(attributeValues(stepUpView(null), "name")).toEqual(["password"])
   })
@@ -151,7 +218,9 @@ describe("the step-up form, for each outcome", () => {
   })
 
   it("a wrong password marks it", () => {
-    expect(invalidFields(stepUpView(stepUpOutcome({ ok: false, reason: "wrong_password", message: "That password is not right." })))).toEqual(["step-up-password"])
+    const html = stepUpView(stepUpOutcome({ ok: false, reason: "wrong_password", message: "That password is not right." }))
+    expect(invalidFields(html)).toEqual(["step-up-password"])
+    expect(attributeValues(openingTag(html, "step-up-password"), "aria-describedby")).toEqual(["stall-step-up-outcome"])
   })
 })
 
@@ -187,44 +256,42 @@ describe("what the forms do with what the member types", () => {
     for (const call of h.refresh.mock.calls) expect(call).toEqual([])
   }
 
-  const submit = (component: () => unknown, values: Record<string, string> | ReturnType<typeof formWith>) => {
+  /** Submit the form as React does: its action, called with what was typed. */
+  const submit = (component: () => unknown, values: Record<string, string>) => {
     const tree = component() as ReactElement
-    const form = elements(tree).find((element) => element.type === StallApplyFormView || element.type === StallStepUpFormView)
-    const prepared = "event" in values ? (values as ReturnType<typeof formWith>) : formWith(values as Record<string, string>)
-    ;(form?.props as { onSubmit: (e: unknown) => void }).onSubmit(prepared.event)
-    return prepared
+    const view = elements(tree).find((element) => element.type === StallApplyFormView || element.type === StallStepUpFormView)
+    ;(view?.props as { action: (data: FormData) => void }).action(formData(values))
   }
 
-  it("applying sends the three fields to applyToSell as typed, empties the password at once, and shows the outcome", async () => {
+  it("applying sends the three fields to applyToSell as typed, and keeps only the names and the outcome", async () => {
     const password = newTestPassword("apply")
     const storeName = `Ada's Garden ${opaque("s").slice(0, 8)}`
-    let passwordWhenSent: string | undefined
-    const prepared = formWith({ store_name: storeName, member_name: "Ada Lovelace", password })
-    h.applyToSell.mockImplementation(async () => {
-      passwordWhenSent = prepared.fields.password.value
-      return { ok: true, created: true, message: "Application received; an organizer reviews new stalls." }
-    })
+    h.applyToSell.mockResolvedValue({ ok: true, created: true, message: "Application received; an organizer reviews new stalls." })
 
-    const { fields, event } = submit(() => StallApplyForm({ memberName: "Ada Lovelace" }), prepared)
+    submit(() => StallApplyForm({ memberName: "Ada Lovelace" }), { store_name: storeName, member_name: "Ada Lovelace", password })
     await Promise.all(h.transitions)
 
-    expect(event.preventDefault).toHaveBeenCalled()
     expect(h.applyToSell).toHaveBeenCalledTimes(1)
     expect(h.applyToSell).toHaveBeenCalledWith({ storeName, memberName: "Ada Lovelace", password })
-    expect(passwordWhenSent).toBe("")
-    expect(fields.store_name.value).toBe(storeName)
-    expect(h.outcomes).toEqual([applyOutcome({ ok: true, created: true, message: "Application received; an organizer reviews new stalls." })])
+    expect(h.outcomes).toEqual([
+      {
+        outcome: applyOutcome({ ok: true, created: true, message: "Application received; an organizer reviews new stalls." }),
+        storeName,
+        memberName: "Ada Lovelace",
+      },
+    ])
     expect(h.refresh).toHaveBeenCalledTimes(1)
-    nowhereElse([storeName, password])
+    nowhereElse([password])
   })
 
   it("a refusal shows its outcome and leaves the page as it is", async () => {
     const password = newTestPassword("apply")
     h.applyToSell.mockResolvedValue({ ok: false, reason: "wrong_password", message: "That password is not right." })
-    const { fields } = submit(() => StallApplyForm({ memberName: "" }), { store_name: "Ada's Garden", member_name: "Ada", password })
+    submit(() => StallApplyForm({ memberName: "" }), { store_name: "Ada's Garden", member_name: "Ada", password })
     await Promise.all(h.transitions)
-    expect(fields.password.value).toBe("")
-    expect(h.outcomes).toEqual([{ tone: "error", text: "That password is not right.", invalid: "password" }])
+    expect(h.outcomes).toEqual([
+      { outcome: { tone: "error", text: "That password is not right.", invalid: "password" }, storeName: "Ada's Garden", memberName: "Ada" },
+    ])
     expect(h.refresh).not.toHaveBeenCalled()
     nowhereElse([password])
   })
@@ -233,19 +300,63 @@ describe("what the forms do with what the member types", () => {
     h.applyToSell.mockRejectedValue(new Error("Failed to fetch"))
     submit(() => StallApplyForm({ memberName: "" }), { store_name: "Ada's Garden", member_name: "Ada", password: newTestPassword("apply") })
     await Promise.all(h.transitions)
-    expect(h.outcomes).toEqual([{ tone: "error", text: "We couldn't reach the server just now. Try again in a moment." }])
+    expect((h.outcomes[0] as ApplyFormState).outcome).toEqual({ tone: "error", text: "We couldn't reach the server just now. Try again in a moment." })
   })
 
-  it("opening stall tools sends the password alone to openStallTools, empties it, and shows the page afresh", async () => {
+  it("opening stall tools sends the password alone to openStallTools, and shows the page afresh", async () => {
     const password = newTestPassword("step-up")
     h.openStallTools.mockResolvedValue({ ok: true, alreadyOpen: false })
-    const { fields } = submit(() => StallStepUpForm(), { password })
+    submit(() => StallStepUpForm(), { password })
     await Promise.all(h.transitions)
     expect(h.openStallTools).toHaveBeenCalledWith({ password })
-    expect(fields.password.value).toBe("")
     expect(h.outcomes).toEqual([{ tone: "success", text: "Your stall's tools are open on this device.", refresh: true }])
     expect(h.refresh).toHaveBeenCalledTimes(1)
     nowhereElse([password])
+  })
+
+  it("an opening of stall tools whose action could not be reached says so, rather than failing the page", async () => {
+    h.openStallTools.mockRejectedValue(new Error("Failed to fetch"))
+    submit(() => StallStepUpForm(), { password: newTestPassword("step-up") })
+    await Promise.all(h.transitions)
+    expect(h.outcomes).toEqual([{ tone: "error", text: "We couldn't reach the server just now. Try again in a moment." }])
+    expect(h.refresh).not.toHaveBeenCalled()
+  })
+})
+
+describe("where focus goes after an attempt", () => {
+  it("to the field to look at again, else the notice, and nowhere after a success", () => {
+    expect(focusTargetFor(null)).toBeNull()
+    expect(focusTargetFor(applyOutcome({ ok: false, reason: "wrong_password", message: "x" }))).toBe("password")
+    expect(focusTargetFor(applyOutcome({ ok: false, reason: "refused", message: "x", field: "storeName" }))).toBe("storeName")
+    expect(focusTargetFor(applyOutcome({ ok: false, reason: "needs_support", message: "x" }))).toBe("notice")
+    expect(focusTargetFor(applyOutcome({ ok: true, created: true, message: "x" }))).toBeNull()
+  })
+
+  /** Render the form with this state, run its one effect, and say which of its refs was focused. */
+  const focusedAfter = (component: () => unknown, state: unknown, names: string[]) => {
+    h.hooks = "stood-in"
+    h.state = state
+    component()
+    expect(h.effects).toHaveLength(1)
+    h.effects[0].run()
+    return names.filter((_name, index) => h.refs[index].current.focus.mock.calls.length > 0)
+  }
+
+  it.each([
+    ["a wrong password: the password", applyOutcome({ ok: false, reason: "wrong_password", message: "x" }), ["password"]],
+    ["the stall name refused: the stall name", applyOutcome({ ok: false, reason: "refused", message: "x", field: "storeName" }), ["storeName"]],
+    ["anything else that failed: the notice", applyOutcome({ ok: false, reason: "unavailable", message: "x" }), ["notice"]],
+    ["a success: nothing", applyOutcome({ ok: true, created: true, message: "x" }), []],
+  ] as const)("the application form after %s", (_label, outcome, focused) => {
+    expect(focusedAfter(() => StallApplyForm({ memberName: "" }), applyState(outcome), ["storeName", "password", "notice"])).toEqual(focused)
+    expect(h.effects[0].deps).toEqual([outcome])
+  })
+
+  it.each([
+    ["a wrong password: the password", stepUpOutcome({ ok: false, reason: "wrong_password", message: "x" }), ["password"]],
+    ["another account's session: the notice", stepUpOutcome({ ok: false, reason: "other_seller_session", message: "x" }), ["notice"]],
+  ] as const)("the step-up form after %s", (_label, outcome, focused) => {
+    expect(focusedAfter(() => StallStepUpForm(), outcome, ["password", "notice"])).toEqual(focused)
   })
 })
 
@@ -278,6 +389,16 @@ describe("the stall page's panel: what an application would carry", () => {
       expect(textOf(html)).toContain("Your build isn't about selling yet, so your application starts as a general Stall.")
       expect(attributeValues(html, "href")).toContain("/us/user/build")
     }
+  })
+
+  it("the context could not be read: the notice, and the panel's own way to the orders", () => {
+    const html = renderToStaticMarkup(
+      <StallPanel portal={null} contextNotice="We couldn't load this part of your account just now." build={null} buildFailed memberName="Ada" />
+    )
+    const panelHtml = elementWith(html, "data-testid", "stall-panel") ?? ""
+    expect(textOf(elementWith(panelHtml, "data-testid", "context-notice") ?? "")).toBe("We couldn't load this part of your account just now.")
+    expect(attributeValues(panelHtml, "href")).toEqual(["/us/user/stall", "/us/user/orders"])
+    expect(panelHtml).not.toContain("stall-apply-form")
   })
 
   it("a build that could not be read: says so, and still offers the form", () => {

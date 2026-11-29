@@ -1,24 +1,27 @@
 /**
- * The little the stall forms need of the form element they were submitted
- * from: a field's value, and emptying the password field.
+ * The little the stall forms need of what was submitted, and where focus
+ * goes after an attempt.
  *
- * Typed structurally, so a spec can hand in a stand-in form; in the browser
- * it is the real `HTMLFormElement`.
+ * Both forms are React form actions (`<form action={fn}>`), never a form
+ * with a URL. React serves such a form with `action="javascript:throw ..."`,
+ * so a submit made before the page's JavaScript has run is not sent anywhere
+ * by the browser: React's inline script holds it and replays it once the
+ * page is ready, and with JavaScript off it goes nowhere. A plain
+ * `<form onSubmit>` falls back to a GET on the page's own URL, which put the
+ * password in the address bar, the history and any proxy's log (measured in
+ * review).
  */
-export type FormLike = {
-  elements: { namedItem(name: string): unknown }
+
+/** What is in a field of the submitted form, exactly as typed; empty when absent. */
+export const fieldOf = (formData: FormData, name: string): string => {
+  const value = formData.get(name)
+  return typeof value === "string" ? value : ""
 }
 
-const fieldOf = (form: FormLike, name: string): { value: string } | null => {
-  const field = form.elements.namedItem(name)
-  return field && typeof (field as { value?: unknown }).value === "string" ? (field as { value: string }) : null
-}
+/** Something that can take focus: an element, or a stand-in for one in a spec. */
+export type Focusable = { focus: () => void } | null
 
-/** What is in a field, exactly as typed. */
-export const readField = (form: FormLike, name: string): string => fieldOf(form, name)?.value ?? ""
-
-/** Empty the password field, so what was typed does not stay in the page once it has been sent. */
-export const clearPassword = (form: FormLike): void => {
-  const field = fieldOf(form, "password")
-  if (field) field.value = ""
+/** Focus `target` if it is there. */
+export const focusOn = (target: Focusable): void => {
+  target?.focus()
 }

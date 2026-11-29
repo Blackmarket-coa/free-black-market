@@ -12,13 +12,22 @@ export const PortalNotice = ({
   children,
   className,
   testId,
+  id,
+  focusRef,
 }: {
   tone: PortalNoticeTone
   children: React.ReactNode
   className?: string
   testId?: string
+  /** For a field's `aria-describedby`. */
+  id?: string
+  /** Set when a page moves focus here after a failure; the notice then takes focus without joining the tab order. */
+  focusRef?: React.Ref<HTMLDivElement>
 }) => (
   <div
+    ref={focusRef}
+    id={id}
+    tabIndex={focusRef ? -1 : undefined}
     role={tone === "error" ? "alert" : "status"}
     data-notice={tone}
     data-testid={testId}

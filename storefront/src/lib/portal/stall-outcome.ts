@@ -118,3 +118,14 @@ export function stepUpOutcome(result: OpenStallToolsResult): StallFormOutcome {
       return shared(result) ?? { tone: "error", text: result.message }
   }
 }
+
+/**
+ * Where focus goes after an attempt that failed: the field to look at again,
+ * or the notice that says what happened. Nowhere after a success, which the
+ * notice announces as a status. Without this, focus fell to the page's body
+ * after every failed submit (measured in review).
+ */
+export function focusTargetFor(outcome: StallFormOutcome | null): "storeName" | "password" | "notice" | null {
+  if (!outcome || outcome.tone !== "error") return null
+  return outcome.invalid ?? "notice"
+}
