@@ -195,6 +195,18 @@ key:
 - **Numbers are numbers.** Recipes and lines are answered through
   `toRecipeDTO` / `toRecipeLineDTO` (`service.ts`): named fields only, every
   numeric one through `Number()`, a null left null.
+- **Only what the store gives back is taken.** A `bigNumber` column hands back
+  0 for anything at or below MEDUSA_EPSILON (0.0001 by default;
+  `BIGNUMBER_ZERO_AT_OR_BELOW` in `models/production-recipe.ts`), and above it
+  every value comes back exactly as written (measured on Postgres, 11 and 16
+  decimals included). So a quantity, yield, spoilage or margin, saved or tried
+  in the costing query, has at most 4 decimal places counted on the decimal as
+  written, and is 0 or more than 0.0001; anything else is 400. The bounds:
+  `yield_qty` 0.0002 to 1,000,000,000; a line's `quantity` 0.0002 to
+  1,000,000; `spoilage_percent` and `target_margin_percent` 0, or 0.0002 to
+  99.9999. In the arithmetic a yield is rounded down and a quantity up at the
+  sixth decimal (`scaledQuantity`), on the decimal as written, so no rounding
+  makes a unit cheaper.
 - **Two saves at once leave one list.** Replacing lines is "delete what is
   there, insert the new list" in one transaction, and the transaction first
   locks the recipe's row (`lockOwnedRecipe_`, `SELECT ... FOR UPDATE` by id

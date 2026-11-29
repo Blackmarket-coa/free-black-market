@@ -222,7 +222,7 @@ const RATE_SCALE = 10_000
 /** 100% in ten-thousandths of a percent. */
 const WHOLE = 100 * RATE_SCALE
 
-/** Quantities and yields are honoured to six decimal places. */
+/** Quantities and yields are honoured to six decimal places (`scaledQuantity`). */
 const QUANTITY_SCALE = 1_000_000
 
 function finiteNumber(value: unknown): number | null {
@@ -281,13 +281,28 @@ export function ceilPercentOfCents(amountCents: number, percent: number): number
   return Number((numerator + denominator - BigInt(1)) / denominator)
 }
 
-/** `value` x 10^6 as an exact integer, or null when it is not a usable positive quantity. */
-function scaledQuantity(value: unknown): bigint | null {
-  const n = finiteNumber(value)
-  if (n === null || n <= 0) return null
-  const scaled = Math.round(n * QUANTITY_SCALE)
-  if (!Number.isSafeInteger(scaled) || scaled <= 0) return null
-  return BigInt(scaled)
+/**
+ * `value` x 10^6 as an integer, or null when it is not a usable positive
+ * quantity. Worked on the decimal as written (`exactDecimal`), so 0.0157 is
+ * 15 700 and not the float's 15 699.999999999998. A value with more than six
+ * decimals is rounded towards the higher cost: a line's quantity UP (more
+ * used, more cost), a recipe's yield DOWN (fewer units, more cost each), so
+ * no rounding can make a unit look cheaper than it is. The routes take at
+ * most four decimals, so for anything they let in this is exact.
+ */
+function scaledQuantity(value: unknown, round: "up" | "down"): bigint | null {
+  const decimal = exactDecimal(value)
+  if (decimal === null || decimal.digits <= BigInt(0)) return null
+  const SCALE_DIGITS = 6
+  let scaled: bigint
+  if (decimal.scale <= SCALE_DIGITS) {
+    scaled = decimal.digits * BigInt(10) ** BigInt(SCALE_DIGITS - decimal.scale)
+  } else {
+    const divisor = BigInt(10) ** BigInt(decimal.scale - SCALE_DIGITS)
+    const whole = decimal.digits / divisor
+    scaled = round === "up" && whole * divisor !== decimal.digits ? whole + BigInt(1) : whole
+  }
+  return scaled > BigInt(0) ? scaled : null
 }
 
 /** ceil(numerator / denominator) for non-negative numerator and positive denominator. */
@@ -321,7 +336,7 @@ export function recipeLineAmountCents(
   quantity: number | string | null | undefined,
   unitAmountCents: number | string | null | undefined
 ): number | null {
-  const q = scaledQuantity(quantity)
+  const q = scaledQuantity(quantity, "up")
   const unit = finiteNumber(unitAmountCents)
   if (q === null || unit === null) return null
   if (!Number.isSafeInteger(unit) || unit < 0) return null
@@ -388,7 +403,7 @@ export function resolveCostPerSoldUnit(input: {
   if (total === null || total === undefined || !Number.isSafeInteger(total) || total < 0) {
     return { cents: null, reason: "total_unknown" }
   }
-  const yieldScaled = scaledQuantity(input.yield_qty)
+  const yieldScaled = scaledQuantity(input.yield_qty, "down")
   if (yieldScaled === null) return { cents: null, reason: "yield_unknown" }
 
   const spoilage = finiteNumber(input.spoilage_percent ?? 0)

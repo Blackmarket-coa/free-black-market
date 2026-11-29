@@ -1,4 +1,27 @@
-import { model } from "@medusajs/framework/utils"
+import { MEDUSA_EPSILON, model } from "@medusajs/framework/utils"
+
+/**
+ * The size at or below which a `bigNumber` column of these two tables hands
+ * a value back as 0.
+ *
+ * Medusa's BigNumber reads any value whose size is at or below
+ * MEDUSA_EPSILON (0.0001 unless the MEDUSA_EPSILON env var says otherwise)
+ * as 0, and that 0 is what is written to the NUMERIC column; only the `raw_`
+ * twin keeps the value. Measured on Postgres (PL-5 review round, through the
+ * module service): 0.00001, 0.00005 and 0.0001 came back 0, as a spoilage or
+ * margin silently and as a yield or quantity a refused insert (its `> 0`
+ * CHECK), which the route answered 500; 0.000100001, 0.00011, 0.0002 and every
+ * larger value tried (to 9,007,199,254,740.99) came back exactly as written,
+ * 11 and 16 decimals included. So a value is held if it is 0 or larger than
+ * this; the routes refuse the rest (`api/vendor/production-recipes/_helpers.ts`).
+ */
+export const BIGNUMBER_ZERO_AT_OR_BELOW: number = (() => {
+  const epsilon = Number(MEDUSA_EPSILON.raw?.value)
+  return Number.isFinite(epsilon) && epsilon >= 0 ? epsilon : 0.0001
+})()
+
+/** Decimal places a recipe's quantities and percentages are taken to. */
+export const RECIPE_DECIMAL_PLACES = 4
 
 /**
  * Production Recipe: what a seller plans to make, and the inputs its floor

@@ -653,6 +653,14 @@ describe("bodies and queries are checked before anything is stored", () => {
     ["a jurisdiction that is not ISO 3166-2", { name: "x", jurisdiction_code: "South Carolina" }],
     ["a misspelt field", { name: "x", spoilage_precent: 5 }],
     ["a number sent as text", { name: "x", yield_qty: "24" }],
+    // What the store would hand back as 0 (measured on Postgres): a yield of
+    // 0.0001 was a 500, a spoilage or margin of 0.0001 was saved as 0.
+    ["a yield the store keeps as 0", { name: "x", yield_qty: 0.0001 }],
+    ["a spoilage the store keeps as 0", { name: "x", spoilage_percent: 0.0001 }],
+    ["a margin the store keeps as 0", { name: "x", target_margin_percent: 0.0001 }],
+    ["a yield of 11 decimals, which a float test let through", { name: "x", yield_qty: 0.99999999995 }],
+    ["a spoilage of 11 decimals", { name: "x", spoilage_percent: 99.99999999995 }],
+    ["a yield written with an exponent below the store's size", { name: "x", yield_qty: 1e-7 }],
   ])("create: %s", async (_name, body) => {
     const { call, recipes } = makeWorld()
     const res = await call(createRecipe, "mem_owner", { body })
@@ -671,6 +679,8 @@ describe("bodies and queries are checked before anything is stored", () => {
     ["a zero quantity", { category: "material", label: "x", quantity: 0, unit: "g", amount_cents: 1 }],
     ["a unit price with no quantity", { category: "material", label: "x", unit_amount_cents: 100 }],
     ["allergens that are not a list", { category: "material", label: "x", amount_cents: 1, allergens: "milk" }],
+    ["a quantity the store keeps as 0", { category: "material", label: "x", quantity: 0.0001, unit: "kg", amount_cents: 1 }],
+    ["a quantity of 11 decimals", { category: "material", label: "x", quantity: 2.99999999996, unit: "kg", unit_amount_cents: 100 }],
   ])("lines: %s", async (_name, line) => {
     const { call, id, lines } = await bakery()
     const res = await call(replaceLines, "mem_owner", { params: { id }, body: { lines: [line] } })
@@ -685,6 +695,37 @@ describe("bodies and queries are checked before anything is stored", () => {
       expect((await call(replaceLines, "mem_owner", { params: { id }, body })).status).toBe(400)
     }
     expect(lines).toHaveLength(6)
+  })
+
+  it("the smallest values the store gives back are taken, and come back as sent", async () => {
+    const { call, lines } = await bakery()
+    const made = await call(createRecipe, "mem_owner", {
+      body: { name: "Tiny", yield_qty: 0.0002, spoilage_percent: 0.0002, target_margin_percent: 99.9999 },
+    })
+    expect(made.status).toBe(201)
+    expect(made.body.production_recipe).toMatchObject({ yield_qty: 0.0002, spoilage_percent: 0.0002, target_margin_percent: 99.9999 })
+    const id = made.body.production_recipe.id as string
+    const lined = await call(replaceLines, "mem_owner", {
+      params: { id },
+      body: { lines: [{ category: "material", label: "Saffron", quantity: 0.0002, unit: "kg", unit_amount_cents: 100_000_000 }] },
+    })
+    expect(lined.status).toBe(200)
+    // 0.0002 kg at $1,000,000 a kg is exactly 20,000 cents.
+    expect(lined.body.production_recipe.lines[0]).toMatchObject({ quantity: 0.0002, amount_cents: 20_000 })
+    expect(lines.filter((l) => l.recipe_id === id)).toHaveLength(1)
+    const costing = await call(readCosting, "mem_owner", { params: { id }, query: { spoilage_percent: "0.0002" } })
+    expect(costing.status).toBe(200)
+    expect(costing.body.costing.inputs.spoilage_percent).toBe(0.0002)
+  })
+
+  it("an update with a value the store cannot hold is refused and changes nothing", async () => {
+    const { call, id, recipes } = await bakery()
+    for (const body of [{ yield_qty: 0.0001 }, { spoilage_percent: 0.00005 }, { target_margin_percent: 0.0001 }, { yield_qty: 0.99999999995 }]) {
+      const res = await call(updateRecipe, "mem_owner", { params: { id }, body })
+      expect(res.status).toBe(400)
+      expect(res.body.type).toBe("invalid_data")
+    }
+    expect(recipes[0]).toMatchObject({ yield_qty: 24, spoilage_percent: 0, target_margin_percent: 35 })
   })
 
   it("an empty update is refused", async () => {
@@ -702,6 +743,9 @@ describe("bodies and queries are checked before anything is stored", () => {
     ["text for a number", { units_per_order: "six" }],
     ["no units", { units_per_order: "0" }],
     ["an exponent", { price_cents: "1e3" }],
+    ["a spoilage of 5 decimals", { spoilage_percent: "12.12345" }],
+    ["a margin of 8 decimals", { target_margin_percent: "35.00000001" }],
+    ["a spoilage a saved recipe could not hold", { spoilage_percent: "0.0001" }],
   ])("costing query: %s", async (_name, query) => {
     const { call, id } = await bakery()
     const res = await call(readCosting, "mem_owner", { params: { id }, query: query as Record<string, string> })

@@ -366,6 +366,31 @@ medusaIntegrationTestRunner({
         expect(granola.status).toBe(201)
         const got = (await read(seller, granola.data.production_recipe.id)).data.production_recipe
         expect([got.yield_qty, got.spoilage_percent, got.target_margin_percent]).toEqual([2.5, 12.5, 33.33])
+
+        // What the store would hand back as 0 is refused (PL-5 review). A
+        // bigNumber column reads anything at or below MEDUSA_EPSILON (0.0001)
+        // as 0 and writes that 0 to the NUMERIC column: a yield or quantity of
+        // 0.0001 then failed its `> 0` CHECK (a 500), and a spoilage or margin
+        // of 0.0001 was saved as 0. An 11-decimal yield got past a float test.
+        for (const body of [{ yield_qty: 0.0001 }, { spoilage_percent: 0.0001 }, { target_margin_percent: 0.0001 }, { yield_qty: 0.99999999995 }]) {
+          const refused = await create(seller, { name: "Too fine", ...body })
+          expect([refused.status, refused.data.type]).toEqual([400, "invalid_data"])
+        }
+        // The smallest size above it is held exactly, in the column and the answer.
+        const fine = await create(seller, { name: "Saffron", yield_qty: 0.0002, spoilage_percent: 0.0002, target_margin_percent: 99.9999 })
+        expect(fine.status).toBe(201)
+        const fineId: string = fine.data.production_recipe.id
+        expect((await setLines(seller, fineId, [{ category: "material", label: "Saffron", quantity: 0.0001, unit: "kg", amount_cents: 1 }])).status).toBe(400)
+        const fineLines = await setLines(seller, fineId, [{ category: "material", label: "Saffron", quantity: 0.0002, unit: "kg", unit_amount_cents: 100_000_000 }])
+        expect(fineLines.status).toBe(200)
+        expect(fineLines.data.production_recipe.lines[0]).toMatchObject({ quantity: 0.0002, amount_cents: 20_000 })
+        const pg = container().resolve(ContainerRegistrationKeys.PG_CONNECTION)
+        const stored = (await pg.raw(`SELECT yield_qty::text AS y, spoilage_percent::text AS s, target_margin_percent::text AS m FROM production_recipe WHERE id = ?`, [fineId])).rows[0]
+        expect(stored).toEqual({ y: "0.0002", s: "0.0002", m: "99.9999" })
+        const storedLine = (await pg.raw(`SELECT quantity::text AS q FROM production_recipe_line WHERE recipe_id = ?`, [fineId])).rows[0]
+        expect(storedLine).toEqual({ q: "0.0002" })
+        const fineBack = (await read(seller, fineId)).data.production_recipe
+        expect([fineBack.yield_qty, fineBack.spoilage_percent, fineBack.target_margin_percent, fineBack.lines[0].quantity]).toEqual([0.0002, 0.0002, 99.9999, 0.0002])
       })
     })
 

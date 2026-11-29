@@ -5,11 +5,16 @@ import type ProductionCostingModuleService from "../../../modules/production-cos
 import {
   MAX_PRICING_ORDER_CENTS,
   MAX_UNITS_PER_ORDER,
+  exactDecimal,
 } from "../../../modules/production-costing/costing"
 import {
   CostCategory,
   CostSource,
 } from "../../../modules/production-costing/models/production-cost-entry"
+import {
+  BIGNUMBER_ZERO_AT_OR_BELOW,
+  RECIPE_DECIMAL_PLACES,
+} from "../../../modules/production-costing/models/production-recipe"
 import { RECIPE_LINE_UNITS } from "../../../modules/production-costing/models/production-recipe-line"
 import { sellerFeeContextOrNull, type SellerFeeContext } from "../../../shared/platform-fee"
 import { sellerOwnsProduct } from "../../../shared/product-sellers"
@@ -34,6 +39,11 @@ import { getSellerId } from "../quests/_helpers"
  *   does not exist both answer 403 with the same body.
  * - **Unknown stays unknown.** No schema fills a quantity, a yield or a
  *   price that was not sent.
+ * - **Only what the store gives back is taken.** A quantity, yield, spoilage
+ *   or margin has at most 4 decimal places, counted on the decimal it is
+ *   written as, and is 0 or larger than `BIGNUMBER_ZERO_AT_OR_BELOW` (0.0001):
+ *   a smaller one is stored as 0 (measured on Postgres). Anything else is a
+ *   400, never a 500 and never a value changed on the way in.
  */
 
 /** The costing service, by its imported registration key. */
@@ -69,17 +79,37 @@ function invalid(res: MedusaResponse, error: z.ZodError): void {
   })
 }
 
-/** At most `places` decimal places, tested on the decimal value, not the float's tail. */
+/**
+ * At most `places` decimal places, counted on the decimal the number is
+ * written as (`exactDecimal`): 0.99999999995 has 11 and is refused, where a
+ * test on the float (`x * 10^4` within 1e-6 of a whole number) let it in.
+ */
 const decimals = (places: number) => (value: number) => {
-  const scaled = value * 10 ** places
-  return Math.abs(scaled - Math.round(scaled)) < 1e-6
+  const decimal = exactDecimal(value)
+  return decimal !== null && decimal.scale <= places
 }
+const DECIMALS_MESSAGE = `at most ${RECIPE_DECIMAL_PLACES} decimal places`
+
+/** 0, or larger than the size the store hands back as 0. */
+const storable = (value: number) => value === 0 || Math.abs(value) > BIGNUMBER_ZERO_AT_OR_BELOW
+const STORABLE_MESSAGE = `0, or more than ${BIGNUMBER_ZERO_AT_OR_BELOW}: a smaller value is stored as 0`
+const POSITIVE_STORABLE_MESSAGE = `more than ${BIGNUMBER_ZERO_AT_OR_BELOW}: a smaller value is stored as 0`
+
+/** A stored quantity or yield: positive, up to `max`, held exactly. */
+const storedPositive = (max: number) =>
+  z
+    .number()
+    .positive()
+    .max(max)
+    .refine(decimals(RECIPE_DECIMAL_PLACES), DECIMALS_MESSAGE)
+    .refine(storable, POSITIVE_STORABLE_MESSAGE)
 
 const percentBelow100 = z
   .number()
   .min(0)
   .lt(100)
-  .refine(decimals(4), "at most 4 decimal places")
+  .refine(decimals(RECIPE_DECIMAL_PLACES), DECIMALS_MESSAGE)
+  .refine(storable, STORABLE_MESSAGE)
 
 const wholeCents = (max: number) => z.number().int().min(0).max(max)
 
@@ -92,7 +122,7 @@ const recipeFields = {
     .nullable(),
   suggestion_key: z.string().trim().min(1).max(200).nullable(),
   /** Units one run makes. Null (or left out on create) means not known yet. */
-  yield_qty: z.number().positive().max(1_000_000_000).refine(decimals(4), "at most 4 decimal places").nullable(),
+  yield_qty: storedPositive(1_000_000_000).nullable(),
   yield_unit_label: z.string().trim().min(1).max(60).nullable(),
   spoilage_percent: percentBelow100,
   fulfilment_cents_per_unit: wholeCents(100_000_000),
@@ -128,7 +158,7 @@ const LineInput = z
     category: z.enum(Object.values(CostCategory) as [CostCategory, ...CostCategory[]]),
     source: z.enum(Object.values(CostSource) as [CostSource, ...CostSource[]]).optional(),
     label: z.string().trim().min(1).max(200),
-    quantity: z.number().positive().max(1_000_000).refine(decimals(4), "at most 4 decimal places").nullish(),
+    quantity: storedPositive(1_000_000).nullish(),
     unit: z.enum(RECIPE_LINE_UNITS).optional(),
     /** Price of one `unit`, whole cents. */
     unit_amount_cents: wholeCents(100_000_000).nullish(),
@@ -164,8 +194,10 @@ const integerString = z.string().regex(/^\d{1,10}$/, "a whole number")
  */
 export const CostingQuery = z
   .object({
-    target_margin_percent: decimalString.transform(Number).pipe(z.number().min(0).lt(100)),
-    spoilage_percent: decimalString.transform(Number).pipe(z.number().min(0).lt(100)),
+    // Not stored, but held to the rule a saved value is, so a figure tried
+    // here can be saved as it is.
+    target_margin_percent: decimalString.transform(Number).pipe(z.number().min(0).lt(100).refine(storable, STORABLE_MESSAGE)),
+    spoilage_percent: decimalString.transform(Number).pipe(z.number().min(0).lt(100).refine(storable, STORABLE_MESSAGE)),
     fulfilment_cents_per_unit: integerString.transform(Number).pipe(wholeCents(100_000_000)),
     units_per_order: integerString.transform(Number).pipe(z.number().int().min(1).max(MAX_UNITS_PER_ORDER)),
     price_cents: integerString.transform(Number).pipe(z.number().int().min(1).max(MAX_PRICING_ORDER_CENTS)),

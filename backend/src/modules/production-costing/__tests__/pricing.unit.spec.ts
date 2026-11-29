@@ -673,6 +673,21 @@ describe("cost per sold unit: spoilage, fulfilment and unknowns", () => {
     expect(costPerSoldUnitCents(1000, "24", "12.5", "10")).toBe(58) // 1000 / 21 = 47.6 -> 48, + 10
   })
 
+  it("a yield is never rounded up: fewer units, never more, so the cost per unit is never understated", () => {
+    // 100 cents over 0.99999999995 units is 100.000000005: 101 rounded up.
+    // Rounded to the nearest millionth the yield became 1 and the cost 100.
+    expect(resolveCostPerSoldUnit({ total_cents: 100, yield_qty: 0.99999999995 })).toEqual({ cents: 101, reason: null })
+    expect(resolveCostPerSoldUnit({ total_cents: 300, yield_qty: 2.99999999996 })).toEqual({ cents: 101, reason: null })
+    expect(resolveCostPerSoldUnit({ total_cents: 100, yield_qty: "0.99999999995" })).toEqual({ cents: 101, reason: null })
+    // Within the six decimals kept, exact: 157 over 0.0157 units is 10,000.
+    // The float 0.0157 x 10^6 is 15699.999999999998; floored, that made 10,001.
+    expect(0.0157 * 1_000_000).toBeLessThan(15_700)
+    expect(resolveCostPerSoldUnit({ total_cents: 157, yield_qty: 0.0157 })).toEqual({ cents: 10_000, reason: null })
+    expect(resolveCostPerSoldUnit({ total_cents: 57, yield_qty: 0.57 })).toEqual({ cents: 100, reason: null })
+    // Smaller than a millionth of a unit: no unit to cost, not a division by zero.
+    expect(resolveCostPerSoldUnit({ total_cents: 1, yield_qty: 1e-7 })).toEqual({ cents: null, reason: "yield_unknown" })
+  })
+
   it("an unknown yield is unknown: null and a reason, never 0 and never a division by zero", () => {
     for (const yieldQty of [null, undefined, 0, -3, Number.NaN, Number.POSITIVE_INFINITY, "", "abc", "0"]) {
       const got = resolveCostPerSoldUnit({ total_cents: 1000, yield_qty: yieldQty as never })
@@ -732,6 +747,17 @@ describe("recipeLineAmountCents", () => {
     expect(recipeLineAmountCents(1.1, 100)).toBe(110)
     expect(recipeLineAmountCents("2.5", "1250")).toBe(3125)
     expect(recipeLineAmountCents(3, 0)).toBe(0)
+  })
+
+  it("takes the quantity as written, and rounds one finer than a millionth up", () => {
+    // 0.0157 x 10^6 is 15699.999999999998 in floating point; floored, the
+    // line lost a whole dollar at $1,000,000 a unit.
+    expect(recipeLineAmountCents(0.0157, 100_000_000)).toBe(1_570_000)
+    expect(recipeLineAmountCents("0.0157", 100_000_000)).toBe(1_570_000)
+    expect(recipeLineAmountCents(0.57, 100_000_000)).toBe(57_000_000)
+    // Half a millionth of a unit is costed as a whole millionth: never less.
+    expect(recipeLineAmountCents(0.0000005, 100_000_000)).toBe(100)
+    expect(recipeLineAmountCents(1.0000005, 1_000_000)).toBe(1_000_001)
   })
 
   it("a line with no quantity or no price has no amount: null, not 0", () => {
