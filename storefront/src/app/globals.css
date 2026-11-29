@@ -371,9 +371,12 @@ html[data-blackout-night] body {
 
 /*
  * Inside the card, the other classes of @medusajs/ui's that do not exist
- * here: the icon beside the text rather than above it, in its variant's
- * colour rather than black, and a title that reads as one over a smaller
- * description (measured in a browser in review, 288 x 69 at 360 px wide).
+ * here: the icon beside the text rather than above it, red for an error and
+ * green for a success rather than black, and a title that reads as one over
+ * a smaller description (measured in a browser in review, 288 x 69 at 360 px
+ * wide). An info toast's icon keeps @medusajs/ui's own base colour, the
+ * card's text colour: its `text-ui-tag-blue-icon` class is the loading
+ * spinner's, which the helper never sends.
  */
 [data-sonner-toast] > .bg-ui-bg-component .grid-cols-\[20px_1fr\] {
   grid-template-columns: 20px 1fr;
@@ -391,8 +394,4 @@ html[data-blackout-night] body {
 }
 [data-sonner-toast] > .bg-ui-bg-component .text-ui-tag-green-icon {
   color: rgba(var(--content-positive-primary));
-}
-/* The helper's `info`. */
-[data-sonner-toast] > .bg-ui-bg-component .text-ui-tag-blue-icon {
-  color: rgba(var(--blue-600));
 }

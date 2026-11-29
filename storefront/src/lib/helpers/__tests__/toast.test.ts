@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import type { ReactElement } from "react"
+import ts from "typescript"
 import { beforeAll, describe, expect, it } from "vitest"
 import { Toaster } from "@medusajs/ui"
 import * as storefrontSonner from "sonner"
@@ -58,9 +59,26 @@ describe("toast", () => {
   it("is mounted once, and it is @medusajs/ui's Toaster", () => {
     const layout = readFileSync(path.join(SRC, "app/layout.tsx"), "utf8")
     expect(layout).toMatch(/import \{[^}]*\bToaster\b[^}]*\} from "@medusajs\/ui"/)
-    // Mounted on a line of its own, as it is: not behind a condition, and
-    // with no prop that hides what it draws (visibleToasts, say).
+    // Written exactly so: no prop that hides what it draws (visibleToasts,
+    // say).
     expect(layout).toMatch(/^\s*<Toaster position="top-right" \/>\s*$/m)
+    // And not behind a condition, on one line or several: nothing between the
+    // element and the component's returned tree is an expression.
+    const source = ts.createSourceFile("layout.tsx", layout, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+    const toasters: ts.Node[] = []
+    const find = (node: ts.Node) => {
+      if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(source) === "Toaster") toasters.push(node)
+      ts.forEachChild(node, find)
+    }
+    find(source)
+    expect(toasters).toHaveLength(1)
+    const conditional: string[] = []
+    for (let node = toasters[0].parent; node && !ts.isReturnStatement(node); node = node.parent) {
+      if (ts.isJsxExpression(node) || ts.isConditionalExpression(node) || ts.isBinaryExpression(node)) {
+        conditional.push(ts.SyntaxKind[node.kind])
+      }
+    }
+    expect(conditional).toEqual([])
 
     const mounts: string[] = []
     const walk = (dir: string) => {
