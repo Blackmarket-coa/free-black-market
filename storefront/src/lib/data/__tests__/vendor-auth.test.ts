@@ -39,6 +39,7 @@ import {
   sellerLogin,
   sellerLogout,
 } from "@/lib/data/vendor-auth"
+import { PUSH_DETACH_TIMEOUT_MS } from "@/lib/data/portal-session"
 import { KEEPER_RENEWAL_LIMIT_MS } from "@/lib/helpers/seller-token"
 import {
   DAY,
@@ -440,6 +441,54 @@ describe.each([
     // The shopper session on the same device is untouched.
     expect(h.jar.get("_medusa_jwt")).toBe(customer)
     expect(h.revalidatePath).toHaveBeenCalledWith("/", "layout")
+  })
+
+  it("sellerLogout clears the seller session before it tells the push service, and still sends the ended session's token", async () => {
+    const seller = ownSeller({ issuedAt: NOW - HOUR })
+    h.jar.set("_fbm_seller_jwt", seller)
+    h.jar.set("_fbm_seller_since", sinceFor(LOGIN_A, NOW - HOUR))
+    h.backend([{ ...DETACH, answer: { status: 200, body: { ok: true, detached: true } } }])
+
+    await sellerLogout()
+
+    expect(h.calls).toHaveLength(1)
+    expect(h.calls[0].headers.authorization).toBe(`Bearer ${seller}`)
+    // What the device held when the detach went out: the session was already gone.
+    expect(Object.keys(h.cookiesAtCall[0])).not.toContain("_fbm_seller_jwt")
+    expect(Object.keys(h.cookiesAtCall[0])).not.toContain("_fbm_seller_since")
+  })
+
+  it("a push service that never answers does not hold sellerLogout up: the detach is given three seconds, and the vendor is signed out either way", async () => {
+    const seller = ownSeller({ issuedAt: NOW - HOUR })
+    h.jar.set("_fbm_seller_jwt", seller)
+    h.jar.set("_fbm_seller_since", sinceFor(LOGIN_A, NOW - HOUR))
+    h.backend([{ ...DETACH, answer: "never" }])
+    // Three seconds is too long to sit through here: record what the request
+    // asked for and let the wait end after a few milliseconds instead. A
+    // detach sent with no bound at all is never let go, and the race below
+    // says so rather than timing the spec out.
+    const asked: number[] = []
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      asked.push(ms)
+      return realTimeout(5)
+    })
+
+    const outcome = await Promise.race([
+      sellerLogout().then(() => "signed out"),
+      new Promise((resolve) => setTimeout(() => resolve("still waiting on the push service"), 1_000)),
+    ])
+    timeout.mockRestore()
+
+    expect(outcome).toBe("signed out")
+    expect(asked).toEqual([PUSH_DETACH_TIMEOUT_MS])
+    expect(PUSH_DETACH_TIMEOUT_MS).toBe(3_000)
+    expect(h.calls).toHaveLength(1)
+    expect(h.jar.has("_fbm_seller_jwt")).toBe(false)
+    expect(h.jar.has("_fbm_seller_since")).toBe(false)
+    expect(h.revalidatePath).toHaveBeenCalledWith("/", "layout")
+    // The wait that was given up is logged as a failed detach, with no token.
+    expect(leaks(h.logs, [seller])).toEqual([])
   })
 })
 

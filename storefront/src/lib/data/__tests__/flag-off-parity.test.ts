@@ -34,6 +34,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
  * flag is off. The `/vendor` sign-in and sign-out records below leave out
  * writes to that one cookie, by name, and nothing else; the writes
  * themselves are pinned in vendor-auth.test.ts.
+ *
+ * And one thing about `sellerLogout` is deliberately not the same, with the
+ * flag off too, and is outside what these records hold (each lists requests
+ * and cookie writes apart, not interleaved): its push detach is now given
+ * three seconds (`PUSH_DETACH_TIMEOUT_MS`), and the seller cookies are
+ * cleared before it is sent rather than after it answers. The request, its
+ * bearer, its body and every cookie write are as before, which is what the
+ * records below check. The bound and the order are pinned in
+ * vendor-auth.test.ts.
  */
 const h = await vi.hoisted(async () => {
   const harness = await import("./support/portal-harness")

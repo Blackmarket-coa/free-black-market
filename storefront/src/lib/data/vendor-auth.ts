@@ -19,6 +19,7 @@ import {
   readSellerClaims,
   shouldRefreshToken,
 } from "../helpers/seller-token"
+import { PUSH_DETACH_TIMEOUT_MS } from "./portal-session"
 import { startSellerSessionClock } from "./seller-step-up"
 
 /**
@@ -97,34 +98,49 @@ export async function sellerLogin(input: {
 }
 
 /**
- * Sign the seller out. Detaches this device from seller pushes first so a
- * signed-out phone stops receiving vendor notifications, then clears the
- * cookie. The shopper session on the same device is untouched.
+ * Sign the seller out: clear the session, then detach this device from
+ * seller pushes so a signed-out phone stops receiving vendor notifications.
+ * The shopper session on the same device is untouched.
+ *
+ * The detach is told, not waited on: it is sent with the ended session's
+ * token and given `PUSH_DETACH_TIMEOUT_MS` (three seconds), as the portal's
+ * sign-out gives it (lib/data/portal-session.ts). Before, a push service that
+ * did not answer held the sign-out, with the seller cookie still set, for as
+ * long as the connection stayed open (measured in review: still waiting at
+ * eight seconds). The browser receives the cleared cookies only with this
+ * action's response, so the bound is what makes the sign-out end; clearing
+ * first orders the server's own cookie store the same way.
+ *
+ * The same with the portal flag on or off: the bound is strictly safer, and
+ * the request itself (path, bearer, body) is what it always was.
  */
 export async function sellerLogout(pushToken?: string): Promise<void> {
+  // The ended session's own bearer, read before it is cleared.
+  const headers = await getSellerAuthHeaders()
+
+  await removeSellerAuthToken()
+  await removeSellerSince()
+  revalidatePath("/", "layout")
+
   // Always call the detach, with the token when we have one and without it
   // otherwise. The FCM registration event fires once at launch and may not
   // have arrived, so gating this on a client-held token left signed-out
   // phones still receiving that vendor's order pushes. Omitting the token
   // detaches every device for the authenticated seller.
+  if (!headers) return
   try {
-    const headers = await getSellerAuthHeaders()
-    if (headers) {
-      await medusaFetch("/v1/seller/push-tokens", {
-        method: "DELETE",
-        body: pushToken ? { token: pushToken } : {},
-        cache: "no-store",
-        headers,
-      })
-    }
+    await medusaFetch("/v1/seller/push-tokens", {
+      method: "DELETE",
+      body: pushToken ? { token: pushToken } : {},
+      cache: "no-store",
+      headers,
+      signal: AbortSignal.timeout(PUSH_DETACH_TIMEOUT_MS),
+    })
   } catch (error) {
-    // Best-effort: never block sign-out on the push detach.
+    // Best-effort: never block sign-out on the push detach. A detach that
+    // took longer than the bound lands here too.
     logger.warn("[vendor-auth] push detach on logout failed", error)
   }
-
-  await removeSellerAuthToken()
-  await removeSellerSince()
-  revalidatePath("/", "layout")
 }
 
 /**
