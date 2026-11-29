@@ -100,7 +100,11 @@ export async function withSessionLock<T>(
   try {
     await locks.request(SESSION_LOCK_NAME, { signal: waiting.signal }, async () => {
       clearTimeout(giveUp)
-      outcome = action()
+      // Started inside a promise, so an action that throws before it returns
+      // one is a rejection of `outcome`, not a throw out of this callback:
+      // thrown from here it would reject the lock request, `outcome` would be
+      // unset, and the fallback below would run the action a second time.
+      outcome = Promise.resolve().then(action)
       let release: ReturnType<typeof setTimeout> | undefined
       await Promise.race([
         settled(outcome),

@@ -120,6 +120,39 @@ describe("withSessionLock", () => {
     expect(locks.held).toBe(false)
   })
 
+  it.each([
+    ["holding the lock", () => {}],
+    ["with no lock manager", () => vi.stubGlobal("navigator", {})],
+    ["with the portal flag off", () => (h.flags.unifiedPortal = false)],
+  ])(
+    "an action that throws before it returns a promise runs once, %s, and its error reaches the caller",
+    async (_label, arrange) => {
+      arrange()
+      // Not an async function: it throws synchronously, as a plain function
+      // that fails before its first await does. Measured in review: inside the
+      // lock this ran twice, once in the lock's callback and again in the
+      // fallback that runs an action the lock never got to.
+      const refused = new Error("refused before any request")
+      const action = vi.fn((): Promise<string> => {
+        throw refused
+      })
+
+      await expect(withSessionLock(action)).rejects.toBe(refused)
+      expect(action).toHaveBeenCalledTimes(1)
+      expect(locks.held).toBe(false)
+    }
+  )
+
+  it("a keeper's action that throws synchronously runs once too, and is not retried as skipped", async () => {
+    const refused = new Error("refused before any request")
+    const action = vi.fn((): Promise<string> => {
+      throw refused
+    })
+
+    await expect(withSessionLock(action, "skip")).rejects.toBe(refused)
+    expect(action).toHaveBeenCalledTimes(1)
+  })
+
   it("a sign-out waits for a refresh that is on its way, so the refresh lands first", async () => {
     const order: string[] = []
     const refresh = deferred<string>()
