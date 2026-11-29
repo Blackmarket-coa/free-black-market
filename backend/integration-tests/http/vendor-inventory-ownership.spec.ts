@@ -10,6 +10,8 @@ import { TICKET_BOOKING_MODULE } from "../../src/modules/ticket-booking"
 import { linkUnownedInventoryItems } from "../../src/scripts/link-unowned-inventory-items"
 import { assignSellerPlan, ensureStoreInfra } from "./helpers/seller-auth"
 import { newTestPassword } from "./helpers/test-password"
+import { trackSubscribers } from "./helpers/drain-subscribers"
+import { createPublishableKeyToken, pakHeaders } from "./_publishable-key"
 
 jest.setTimeout(300 * 1000)
 
@@ -522,6 +524,91 @@ medusaIntegrationTestRunner({
         expect(await xpOf(stranger.id)).toBe(0)
         expect(sent.filter((n) => n.receiver_id === stranger.id)).toEqual([])
         expect(await container().resolve(HAWALA_LEDGER_MODULE).listLedgerEntries({ order_id: orderId })).toEqual([])
+      })
+
+      it("the hawala subscriber skips a real POS order and still settles an order made from a cart a buyer stamped pos; the public channel route refuses pos", async () => {
+        const drain = trackSubscribers(container)
+        const logs = (["log", "warn", "error"] as const).map((method) => jest.spyOn(console, method))
+        const logged = () => logs.flatMap((spy) => spy.mock.calls.map((args) => args.map(String).join(" ")))
+        const waitFor = async (text: string, ms = 15000) => {
+          const end = Date.now() + ms
+          while (Date.now() < end) {
+            if (logged().some((line) => line.includes(text))) return true
+            await new Promise((resolve) => setTimeout(resolve, 250))
+          }
+          return false
+        }
+        const skipLine = (orderId: string) => `[Hawala] Order ${orderId} is a counter sale (pos)`
+        const settleLine = (orderId: string) => `[Hawala] Processing payment for order: ${orderId}`
+
+        // A buyer's cart, paid through Medusa's system provider (as complete-cart-validate-guards.spec.ts makes one).
+        const id = uid()
+        const [channel] = await container().resolve(Modules.SALES_CHANNEL).createSalesChannels([{ name: `Storefront ${id}` }])
+        const [product] = await container()
+          .resolve(Modules.PRODUCT)
+          .createProducts([{ title: `Greens ${id}`, status: "published", options: [{ title: "Size", values: ["Bunch"] }], variants: [{ title: "Bunch", manage_inventory: false, options: { Size: "Bunch" } }] }])
+        await link().create({ [Modules.PRODUCT]: { product_id: product.id }, [Modules.SALES_CHANNEL]: { sales_channel_id: channel.id } })
+        const [buyer] = await container().resolve(Modules.CUSTOMER).createCustomers([{ email: `buyer-${id}@example.com` }])
+        const [region] = await container().resolve(Modules.REGION).createRegions([{ name: `US ${id}`, currency_code: "usd" }])
+        const [cart] = await container()
+          .resolve(Modules.CART)
+          .createCarts([
+            {
+              currency_code: "usd",
+              region_id: region.id,
+              sales_channel_id: channel.id,
+              customer_id: buyer.id,
+              email: buyer.email,
+              items: [{ title: product.title, product_id: product.id, variant_id: product.variants[0].id, quantity: 1, unit_price: 5, requires_shipping: false }],
+            },
+          ])
+
+        // The public channel route no longer hands out the stamp; another channel still works.
+        const pak = pakHeaders(await createPublishableKeyToken(getContainer))
+        const refused = await call(api.post(`/store/carts/${cart.id}/channel`, { channel: "pos" }, pak))
+        expect({ status: refused.status, message: refused.data?.message }).toEqual({
+          status: 400,
+          message: "pos is the channel of a counter sale, which is made at the vendor's point of sale, not from a cart",
+        })
+        const cartMetadata = async () => (await pg().raw(`SELECT metadata FROM cart WHERE id = ?`, [cart.id])).rows[0].metadata
+        expect((await cartMetadata())?.order_channel).toBeUndefined()
+        const pickup = await call(api.post(`/store/carts/${cart.id}/channel`, { channel: "pickup" }, pak))
+        expect(pickup.status).toBe(200)
+
+        // Medusa's store cart create and update still take any metadata
+        // (`@medusajs/medusa` store/carts/validators.js), so a buyer can still
+        // write the stamp. Written here through the cart module: this test's
+        // cart has no price set, which the store update route reprices against.
+        await container().resolve(Modules.CART).updateCarts(cart.id, { metadata: { order_channel: "pos" } })
+        expect((await cartMetadata())?.order_channel).toBe("pos")
+        const payments = container().resolve(Modules.PAYMENT)
+        const [collection] = await payments.createPaymentCollections([{ currency_code: "usd", amount: 5 }])
+        await link().create({ [Modules.CART]: { cart_id: cart.id }, [Modules.PAYMENT]: { payment_collection_id: collection.id } })
+        await payments.createPaymentSession(collection.id, { provider_id: "pp_system_default", amount: 5, currency_code: "usd", data: {} })
+        const { completeCartWorkflow } = require("@medusajs/medusa/core-flows")
+        const completed = await completeCartWorkflow(container()).run({ input: { id: cart.id }, throwOnError: false })
+        const onlineOrderId: string | undefined = completed.result?.id
+        if (!onlineOrderId) throw new Error("The completion handed back no order id (the SD-53 engine stall, not this check). Re-run the spec.")
+        // completeCartWorkflow copied the stamp, and linked the order to its cart.
+        const { data: onlineOrder } = await query().graph({ entity: "order", fields: ["metadata"], filters: { id: onlineOrderId } })
+        expect(onlineOrder[0].metadata?.order_channel).toBe("pos")
+        const { data: cartLinks } = await query().graph({ entity: "order_cart", fields: ["cart_id"], filters: { order_id: onlineOrderId } })
+        expect(cartLinks.map((l: { cart_id: string }) => l.cart_id)).toEqual([cart.id])
+
+        // A real counter sale.
+        const sale = await call(api.post("/vendor/pos/orders", { items: [{ title: "Coffee", quantity: 1, unit_price: 2 }], email: `receipt-${id}@example.org` }, bearer((await team(`Counter P ${uid()}`)).owner)))
+        expect(sale.status).toBe(201)
+        const posOrderId: string = sale.data.order.id
+
+        // The online order reaches settlement; the counter sale is skipped.
+        expect(await waitFor(settleLine(onlineOrderId))).toBe(true)
+        expect(await waitFor(skipLine(posOrderId))).toBe(true)
+        await drain()
+        expect({
+          onlineSkipped: logged().some((line) => line.includes(skipLine(onlineOrderId))),
+          onlineFromCart: logged().some((line) => line.includes(`[Hawala] Order ${onlineOrderId} is stamped pos but was made from a cart`)),
+          posSettled: logged().some((line) => line.includes(settleLine(posOrderId))),
+        }).toEqual({ onlineSkipped: false, onlineFromCart: true, posSettled: false })
       })
     })
 
