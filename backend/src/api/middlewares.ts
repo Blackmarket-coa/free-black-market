@@ -1480,6 +1480,16 @@ export default defineMiddlewares({
         requirePlanFeature("vendor.production_ledger"),
       ],
     },
+    // Recipe costing (Plates Phase 5, PL-5): the same kill switch and the
+    // same plan key as batch costing, so the two go on and off together.
+    {
+      matcher: "/vendor/production-recipes*",
+      middlewares: [
+        authenticate("seller", "bearer"),
+        requireFeatureFlagMiddleware("PRODUCTION_COSTING_V1"),
+        requirePlanFeature("vendor.production_ledger"),
+      ],
+    },
     {
       matcher: "/vendor/funds*",
       middlewares: [

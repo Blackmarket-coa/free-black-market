@@ -106,7 +106,7 @@ describe("plan gate coverage", () => {
     expect([...freeKeys].sort()).toEqual([...UNIVERSAL_FEATURE_KEYS].sort())
   })
 
-  it("keeps the kill switch and the plan gate on both production matchers", () => {
+  it("keeps the kill switch and the plan gate on the three production matchers", () => {
     // `vendor.production_ledger` is universal (PL-1), so its plan gate passes
     // every seller today. It stays registered on purpose: emptying
     // `UNIVERSAL_FEATURE_KEYS` then puts the paywall back with no route
@@ -127,6 +127,20 @@ describe("plan gate coverage", () => {
     const costs = gatesOf("/vendor/production-costs*")
     expect(costs).toContain('requireFeatureFlagMiddleware("PRODUCTION_COSTING_V1")')
     expect(costs).toContain('requirePlanFeature("vendor.production_ledger")')
+
+    // Recipe costing (PL-5) is batch costing's sibling: the same kill switch
+    // and the same key, behind the same seller sign-in, in the same order.
+    const recipes = gatesOf("/vendor/production-recipes*")
+    const gates = (block: string) =>
+      [...block.matchAll(/(authenticate|requireFeatureFlagMiddleware|requirePlanFeature)\(([^)]*)\)/g)].map((m) => m[0])
+    expect(gates(recipes)).toEqual([
+      'authenticate("seller", "bearer")',
+      'requireFeatureFlagMiddleware("PRODUCTION_COSTING_V1")',
+      'requirePlanFeature("vendor.production_ledger")',
+    ])
+    expect(gates(recipes)).toEqual(gates(costs))
+    // No method on the matcher: every verb of every recipe route is gated.
+    expect(recipes).not.toContain("method:")
 
     for (const key of UNIVERSAL_FEATURE_KEYS) {
       expect(registeredFeatureKeys()).toContain(key)

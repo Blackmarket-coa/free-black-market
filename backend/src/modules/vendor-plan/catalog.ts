@@ -45,10 +45,10 @@ export function isVendorFeatureKey(key: unknown): key is VendorFeatureKey {
  * Feature keys every plan carries, `free` included: tools FBM no longer
  * sells as a tier.
  *
- * `vendor.production_ledger` covers the production ledger and batch costing
- * (`/vendor/production-batches*`, `/vendor/production-costs*`). Owner decision
- * 2026-11-17 (PL-1): costing goes in every plan, not behind Scale or a
- * recurring add-on.
+ * `vendor.production_ledger` covers the production ledger, batch costing and
+ * recipe costing (`/vendor/production-batches*`, `/vendor/production-costs*`,
+ * and since PL-5 `/vendor/production-recipes*`). Owner decision 2026-11-17
+ * (PL-1): costing goes in every plan, not behind Scale or a recurring add-on.
  *
  * The key stays a `VendorFeatureKey` and both `requirePlanFeature` gates in
  * `api/middlewares.ts` stay registered. Every plan row below spreads this

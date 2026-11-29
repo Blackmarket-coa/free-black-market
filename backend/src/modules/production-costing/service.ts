@@ -1,18 +1,29 @@
-import { MedusaService } from "@medusajs/framework/utils"
-import { ProductionCostEntry } from "./models"
+import type { Context } from "@medusajs/framework/types"
+import { InjectTransactionManager, MedusaContext, MedusaService } from "@medusajs/framework/utils"
+import { ProductionCostEntry, ProductionRecipe, ProductionRecipeLine } from "./models"
 import { CostCategory, CostSource } from "./models/production-cost-entry"
+import type { RecipeLineUnit } from "./models/production-recipe-line"
 import {
   lineAmountCents,
   marginPercentAtPrice,
   priceAtMarginCents,
+  recipeLineAmountCents,
   resolveIsCashOutlay,
   rollupCosts,
   unitCostCents,
   type CostRollup,
 } from "./costing"
+import {
+  DEFAULT_TARGET_MARGINS,
+  buildRecipeCosting,
+  type PricingFeeContext,
+  type RecipeCosting,
+  type RecipeCostingOverrides,
+  type RecipeDTO,
+  type RecipeLineDTO,
+} from "./recipe-costing"
 
-/** Margins a vendor is offered as a starting point on the costing view. */
-export const DEFAULT_TARGET_MARGINS = [20, 30, 40, 50] as const
+export { DEFAULT_TARGET_MARGINS }
 
 export interface RecordCostInput {
   seller_id: string
@@ -81,6 +92,99 @@ export function toCostEntryDTO<T extends CostEntryNumerics>(
   }
 }
 
+/** What a seller may say about a recipe. `seller_id` is never among it. */
+export interface RecipeInput {
+  name: string
+  product_id?: string | null
+  jurisdiction_code?: string | null
+  suggestion_key?: string | null
+  yield_qty?: number | null
+  yield_unit_label?: string | null
+  spoilage_percent?: number
+  fulfilment_cents_per_unit?: number
+  units_per_order?: number
+  target_margin_percent?: number | null
+  currency_code?: string
+  notes?: string | null
+}
+
+/** One input of a recipe, as a seller gives it. */
+export interface RecipeLineInput {
+  category: CostCategory
+  source?: CostSource
+  label: string
+  quantity?: number | null
+  unit?: RecipeLineUnit
+  unit_amount_cents?: number | null
+  /** Wins over quantity x unit_amount_cents when given. */
+  amount_cents?: number | null
+  is_cash_outlay?: boolean
+  price_note?: string | null
+  /** Defaults to true for a material, false for anything else. */
+  on_label?: boolean
+  allergens?: string[] | null
+}
+
+export type RecipeWithLinesDTO = RecipeDTO & { lines: RecipeLineDTO[] }
+
+/** A stored number that may be null: null stays null, never 0. */
+function numberOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
+/**
+ * A stored recipe as the API answers it.
+ *
+ * Only the fields named here leave the module: the `raw_*` twins and anything
+ * a later column adds do not. Every numeric column goes through `Number()`
+ * (`numberOrNull` for the nullable ones), so the answer's types do not depend
+ * on which read produced the row: a NUMERIC column can come back as a string
+ * (PL-1 measured that for `production_cost_entry.quantity`), and the costing
+ * must never add a string to a number.
+ */
+export function toRecipeDTO(row: Record<string, unknown>): RecipeDTO {
+  return {
+    id: String(row.id),
+    seller_id: String(row.seller_id),
+    name: String(row.name),
+    product_id: (row.product_id as string | null) ?? null,
+    jurisdiction_code: (row.jurisdiction_code as string | null) ?? null,
+    suggestion_key: (row.suggestion_key as string | null) ?? null,
+    yield_qty: numberOrNull(row.yield_qty),
+    yield_unit_label: (row.yield_unit_label as string | null) ?? null,
+    spoilage_percent: Number(row.spoilage_percent ?? 0),
+    fulfilment_cents_per_unit: Number(row.fulfilment_cents_per_unit ?? 0),
+    units_per_order: Number(row.units_per_order ?? 1),
+    target_margin_percent: numberOrNull(row.target_margin_percent),
+    currency_code: String(row.currency_code ?? "usd"),
+    notes: (row.notes as string | null) ?? null,
+    created_at: (row.created_at as string | Date | null) ?? null,
+    updated_at: (row.updated_at as string | Date | null) ?? null,
+  }
+}
+
+/** A stored recipe line as the API answers it. See `toRecipeDTO`. */
+export function toRecipeLineDTO(row: Record<string, unknown>): RecipeLineDTO {
+  return {
+    id: String(row.id),
+    recipe_id: String(row.recipe_id),
+    position: Number(row.position ?? 0),
+    category: String(row.category),
+    source: String(row.source),
+    label: String(row.label),
+    quantity: numberOrNull(row.quantity),
+    unit: String(row.unit),
+    unit_amount_cents: numberOrNull(row.unit_amount_cents),
+    amount_cents: numberOrNull(row.amount_cents),
+    is_cash_outlay: row.is_cash_outlay !== false,
+    price_note: (row.price_note as string | null) ?? null,
+    on_label: row.on_label === true,
+    allergens: Array.isArray(row.allergens) ? (row.allergens as string[]) : null,
+  }
+}
+
 export interface BatchCosting extends CostRollup {
   production_batch_id: string
   currency_code: string
@@ -104,6 +208,8 @@ export interface BatchCosting extends CostRollup {
  */
 class ProductionCostingModuleService extends MedusaService({
   ProductionCostEntry,
+  ProductionRecipe,
+  ProductionRecipeLine,
 }) {
   /** Records one costed line, deriving the amount and cash flag when omitted. */
   async recordCost(input: RecordCostInput) {
@@ -191,6 +297,242 @@ class ProductionCostingModuleService extends MedusaService({
     const costing = await this.getBatchCosting(sellerId, productionBatchId, yieldQty)
     if (costing.unit_cost_cents === null) return null
     return marginPercentAtPrice(costing.unit_cost_cents, priceCents)
+  }
+
+  /* ------------------------------ recipes (PL-5) ----------------------------- */
+
+  /**
+   * The one place a recipe is looked up for a seller: by id AND store, in a
+   * single query. Null when there is no such recipe or it is another store's;
+   * callers answer both 404, so nothing confirms that another store's recipe
+   * exists. Every recipe method below goes through it, and none takes a
+   * store id from anywhere but its `sellerId` argument.
+   */
+  protected async ownedRecipeRow_(
+    sellerId: string,
+    recipeId: string,
+    sharedContext?: Context
+  ): Promise<Record<string, unknown> | null> {
+    // An empty id would drop out of the filter and match the store's first
+    // recipe; an empty store would match every store's.
+    if (typeof sellerId !== "string" || !sellerId) return null
+    if (typeof recipeId !== "string" || !recipeId) return null
+    const rows = await this.listProductionRecipes(
+      { id: recipeId, seller_id: sellerId },
+      { take: 1 },
+      sharedContext
+    )
+    const row = rows[0] as Record<string, unknown> | undefined
+    // Checked again on the row itself, so a filter that was dropped or
+    // ignored cannot hand back another store's recipe.
+    if (!row || row.id !== recipeId || row.seller_id !== sellerId) return null
+    return row
+  }
+
+  protected async recipeLineRows_(
+    sellerId: string,
+    recipeId: string,
+    sharedContext?: Context
+  ): Promise<RecipeLineDTO[]> {
+    const rows = await this.listProductionRecipeLines(
+      { recipe_id: recipeId, seller_id: sellerId },
+      { order: { position: "ASC" } },
+      sharedContext
+    )
+    return (rows as Record<string, unknown>[])
+      .map((row) => toRecipeLineDTO(row))
+      .sort((a, b) => a.position - b.position)
+  }
+
+  async createRecipe(sellerId: string, input: RecipeInput): Promise<RecipeWithLinesDTO> {
+    if (typeof sellerId !== "string" || !sellerId) {
+      throw new Error("createRecipe: a store id is required")
+    }
+    const created = await this.createProductionRecipes({
+      seller_id: sellerId,
+      name: input.name,
+      product_id: input.product_id ?? null,
+      jurisdiction_code: input.jurisdiction_code ?? null,
+      suggestion_key: input.suggestion_key ?? null,
+      yield_qty: input.yield_qty ?? null,
+      yield_unit_label: input.yield_unit_label ?? null,
+      spoilage_percent: input.spoilage_percent ?? 0,
+      fulfilment_cents_per_unit: input.fulfilment_cents_per_unit ?? 0,
+      units_per_order: input.units_per_order ?? 1,
+      target_margin_percent: input.target_margin_percent ?? null,
+      currency_code: input.currency_code ?? "usd",
+      notes: input.notes ?? null,
+    })
+    return { ...toRecipeDTO(created as Record<string, unknown>), lines: [] }
+  }
+
+  /** The store's recipes, newest first, without their lines. */
+  async listRecipesForSeller(sellerId: string): Promise<RecipeDTO[]> {
+    if (typeof sellerId !== "string" || !sellerId) return []
+    const rows = await this.listProductionRecipes(
+      { seller_id: sellerId },
+      { order: { created_at: "DESC" } }
+    )
+    return (rows as Record<string, unknown>[])
+      .filter((row) => row.seller_id === sellerId)
+      .map((row) => toRecipeDTO(row))
+  }
+
+  /** One of the store's recipes with its lines, or null. */
+  async retrieveRecipeForSeller(
+    sellerId: string,
+    recipeId: string
+  ): Promise<RecipeWithLinesDTO | null> {
+    const row = await this.ownedRecipeRow_(sellerId, recipeId)
+    if (!row) return null
+    return { ...toRecipeDTO(row), lines: await this.recipeLineRows_(sellerId, recipeId) }
+  }
+
+  /**
+   * Change the fields given, and only those, on one of the store's recipes.
+   * Null when it is not the store's. The store itself cannot be changed.
+   */
+  async updateRecipeForSeller(
+    sellerId: string,
+    recipeId: string,
+    patch: Partial<RecipeInput>
+  ): Promise<RecipeWithLinesDTO | null> {
+    const row = await this.ownedRecipeRow_(sellerId, recipeId)
+    if (!row) return null
+    const fields = [
+      "name",
+      "product_id",
+      "jurisdiction_code",
+      "suggestion_key",
+      "yield_qty",
+      "yield_unit_label",
+      "spoilage_percent",
+      "fulfilment_cents_per_unit",
+      "units_per_order",
+      "target_margin_percent",
+      "currency_code",
+      "notes",
+    ] as const
+    const update: Record<string, unknown> = { id: recipeId }
+    for (const field of fields) {
+      if (patch[field] !== undefined) update[field] = patch[field]
+    }
+    await this.updateProductionRecipes(update as { id: string })
+    return this.retrieveRecipeForSeller(sellerId, recipeId)
+  }
+
+  /** Remove one of the store's recipes and its lines. False when it is not the store's. */
+  async deleteRecipeForSeller(sellerId: string, recipeId: string): Promise<boolean> {
+    return this.deleteRecipeInTransaction_(sellerId, recipeId)
+  }
+
+  @InjectTransactionManager()
+  protected async deleteRecipeInTransaction_(
+    sellerId: string,
+    recipeId: string,
+    @MedusaContext() sharedContext: Context = {}
+  ): Promise<boolean> {
+    const row = await this.ownedRecipeRow_(sellerId, recipeId, sharedContext)
+    if (!row) return false
+    const lines = await this.recipeLineRows_(sellerId, recipeId, sharedContext)
+    if (lines.length > 0) {
+      await this.deleteProductionRecipeLines(
+        lines.map((line) => line.id),
+        sharedContext
+      )
+    }
+    await this.deleteProductionRecipes(recipeId, sharedContext)
+    return true
+  }
+
+  /**
+   * Replace every line of one of the store's recipes, in one transaction: a
+   * failure part-way leaves the lines as they were. Null when the recipe is
+   * not the store's.
+   *
+   * A line's cost is `amount_cents` when given; otherwise quantity x unit
+   * price, rounded up (`recipeLineAmountCents`); otherwise null. Null is "no
+   * price yet", and is stored as null: a recipe with such a line has no
+   * known cost.
+   */
+  async replaceRecipeLinesForSeller(
+    sellerId: string,
+    recipeId: string,
+    lines: readonly RecipeLineInput[]
+  ): Promise<RecipeWithLinesDTO | null> {
+    const replaced = await this.replaceRecipeLinesInTransaction_(sellerId, recipeId, lines)
+    return replaced ? this.retrieveRecipeForSeller(sellerId, recipeId) : null
+  }
+
+  @InjectTransactionManager()
+  protected async replaceRecipeLinesInTransaction_(
+    sellerId: string,
+    recipeId: string,
+    lines: readonly RecipeLineInput[],
+    @MedusaContext() sharedContext: Context = {}
+  ): Promise<boolean> {
+    const row = await this.ownedRecipeRow_(sellerId, recipeId, sharedContext)
+    if (!row) return false
+
+    const existing = await this.recipeLineRows_(sellerId, recipeId, sharedContext)
+    if (existing.length > 0) {
+      await this.deleteProductionRecipeLines(
+        existing.map((line) => line.id),
+        sharedContext
+      )
+    }
+    if (lines.length > 0) {
+      await this.createProductionRecipeLines(
+        lines.map((line, position) => {
+          const source = line.source ?? CostSource.PURCHASED
+          const quantity = line.quantity ?? null
+          const unitAmount = line.unit_amount_cents ?? null
+          const amount =
+            line.amount_cents !== undefined && line.amount_cents !== null
+              ? line.amount_cents
+              : recipeLineAmountCents(quantity, unitAmount)
+          return {
+            // The store and the recipe come from the recipe that was just
+            // looked up for this store, never from the line.
+            seller_id: sellerId,
+            recipe_id: recipeId,
+            position,
+            category: line.category,
+            source,
+            label: line.label,
+            quantity,
+            unit: line.unit ?? "each",
+            unit_amount_cents: unitAmount,
+            amount_cents: amount,
+            is_cash_outlay: resolveIsCashOutlay(source, line.is_cash_outlay),
+            price_note: line.price_note ?? null,
+            on_label: line.on_label ?? line.category === CostCategory.MATERIAL,
+            // A list, in a JSONB column the DML types as an object.
+            allergens: (line.allergens ?? null) as unknown as Record<string, unknown> | null,
+          }
+        }),
+        sharedContext
+      )
+    }
+    return true
+  }
+
+  /**
+   * The costing of one of the store's recipes, or null when it is not the
+   * store's. `feeContext` is resolved by the caller (the module reads no
+   * other module); null means the fees could not be read, and then the costs
+   * are stated and no price is.
+   */
+  async getRecipeCosting<F extends PricingFeeContext>(
+    sellerId: string,
+    recipeId: string,
+    feeContext: F | null,
+    overrides: RecipeCostingOverrides = {}
+  ): Promise<RecipeCosting<F> | null> {
+    const recipe = await this.retrieveRecipeForSeller(sellerId, recipeId)
+    if (!recipe) return null
+    const { lines, ...row } = recipe
+    return buildRecipeCosting(row, lines, feeContext, overrides)
   }
 }
 
