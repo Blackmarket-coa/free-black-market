@@ -144,12 +144,21 @@ describe("postRuleAction", () => {
     })
   })
 
-  it("a refusal with no JSON body still says its status", async () => {
+  it("a refusal with no JSON body still says its status, and is marked as not the backend's", async () => {
     respond = () => new Response("<html>Bad gateway</html>", { status: 502, statusText: "Bad Gateway" })
     await expect(postRuleAction("/admin/jurisdiction-rules", {})).rejects.toMatchObject({
       status: 502,
       type: null,
       message: "Bad Gateway",
+      jsonBody: false,
+    })
+    respond = () => new Response("<html>Forbidden</html>", { status: 403, statusText: "Forbidden", headers: { "content-type": "text/html" } })
+    await expect(postRuleAction("/admin/jurisdiction-rules/jrule_1/review", {})).rejects.toMatchObject({ status: 403, jsonBody: false })
+    respond = () => json(403, { type: "not_a_reviewer", message: "Your admin login is not on the reviewer list." })
+    await expect(postRuleAction("/admin/jurisdiction-rules/jrule_1/review", {})).rejects.toMatchObject({
+      status: 403,
+      type: "not_a_reviewer",
+      jsonBody: true,
     })
   })
 })

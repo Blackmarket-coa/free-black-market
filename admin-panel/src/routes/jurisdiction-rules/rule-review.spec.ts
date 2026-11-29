@@ -325,6 +325,50 @@ describe("an outcome the screen cannot know", () => {
     }
   })
 
+  /**
+   * Decided per status from what the backend and a proxy mean by it. A
+   * timeout (408) or a closed connection (499) can come after the server
+   * acted: unknown. A rate limit (429, the backend's own limiter answers
+   * before any handler runs) and "too early" (425) are sent instead of
+   * processing the request: nothing was recorded, try again.
+   */
+  it("408 and 499 are unknown; 425 and 429 say nothing was recorded and to try again", () => {
+    for (const status of [408, 499]) {
+      const outcome = refusalOutcome("review", { status, message: "Request Timeout", jsonBody: false })
+      expect(outcome).toMatchObject({ unknown: true, title: `Outcome unknown: the request timed out or its connection was closed (HTTP ${status})` })
+      expect(outcome.title).not.toMatch(/Not signed off/)
+    }
+    expect(refusalOutcome("review", { status: 429, type: "rate_limit_exceeded", message: "Too many requests, please try again later" })).toMatchObject({
+      unknown: false,
+      title: "Not signed off: too many requests (HTTP 429); nothing was recorded",
+      message: "Too many requests, please try again later",
+      advice: "Wait a moment, then try again.",
+    })
+    expect(refusalOutcome("review", { status: 425, message: "Too Early", jsonBody: false })).toMatchObject({
+      unknown: false,
+      title: "Not signed off: the server would not process the request yet (HTTP 425); nothing was recorded",
+      advice: "Try again.",
+    })
+  })
+
+  it("only the backend's own refusal is read as one: a proxy's 403 page is not 'not a reviewer'", () => {
+    const proxy = refusalOutcome("review", { status: 403, type: null, message: "Forbidden", jsonBody: false })
+    expect(proxy.title).toBe("Not signed off: refused by something in front of the server (HTTP 403)")
+    expect(proxy.title).not.toMatch(/reviewer/)
+    // A 409 page from a proxy is not the backend saying the rule moved on.
+    expect(refusalOutcome("review", { status: 409, message: "Conflict", jsonBody: false })).toMatchObject({
+      stale: false,
+      title: "Not signed off: refused by something in front of the server (HTTP 409)",
+    })
+    // The backend's 403s: the reviewer refusal, and the API-key refusal, which is not about reviewers.
+    expect(refusalOutcome("review", { status: 403, type: "not_a_reviewer", message: "x", jsonBody: true }).title).toBe(
+      "Not signed off: your login is not accepted as a reviewer"
+    )
+    expect(refusalOutcome("withdraw", { status: 403, type: "forbidden", message: "x", jsonBody: true }).title).toBe(
+      "Not withdrawn: the server refused this login"
+    )
+  })
+
   it("a 2xx the screen cannot describe is not reported as success", async () => {
     const send = vi.fn().mockResolvedValue(null)
     const outcome = await submitRuleAction(

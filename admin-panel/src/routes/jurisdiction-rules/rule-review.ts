@@ -431,7 +431,7 @@ export function refusalDetails(errors: unknown): string[] {
  * page what to do next. Nothing here reads a refusal as success.
  */
 export function refusalOutcome(action: RuleAction, error: unknown): RuleActionOutcome {
-  const e = (error ?? {}) as { status?: unknown; type?: unknown; message?: unknown; errors?: unknown }
+  const e = (error ?? {}) as { status?: unknown; type?: unknown; message?: unknown; errors?: unknown; jsonBody?: unknown }
   const status = typeof e.status === "number" ? e.status : null
   const type = typeof e.type === "string" ? e.type : null
   const message =
@@ -445,11 +445,30 @@ export function refusalOutcome(action: RuleAction, error: unknown): RuleActionOu
   if (status === null) return unknownOutcome(action, "no answer came back from the server", message, null, type)
   if (type === UNREADABLE_RESPONSE) return unknownOutcome(action, "the server's answer could not be read", message, status, type)
   if (status >= 500) return unknownOutcome(action, `the server failed (HTTP ${status})`, message, status, type)
+  // A timeout (408) or a closed connection (499, nginx's own code), from the
+  // server or from something in front of it, says nothing certain about
+  // whether the write was made before it was sent.
+  if (status === 408 || status === 499) {
+    return unknownOutcome(action, `the request timed out or its connection was closed (HTTP ${status})`, message, status, type)
+  }
 
-  const stale = status === 409 && (type === "stale_review" || type === "conflict")
+  // Every refusal these routes send is JSON. Anything else (a proxy's or a
+  // firewall's page) is not the backend's answer and is not read as one.
+  const fromBackend = e.jsonBody !== false
+  const stale = fromBackend && status === 409 && (type === "stale_review" || type === "conflict")
   let reason: string | null = null
   let advice: string | null = null
-  if (stale) {
+  if (status === 429) {
+    // A rate limit refuses before anything is processed, wherever it sits.
+    reason = "too many requests (HTTP 429); nothing was recorded"
+    advice = "Wait a moment, then try again."
+  } else if (status === 425) {
+    // "Too Early": the server would not risk processing a request that could be replayed.
+    reason = "the server would not process the request yet (HTTP 425); nothing was recorded"
+    advice = "Try again."
+  } else if (!fromBackend) {
+    reason = `refused by something in front of the server (HTTP ${status})`
+  } else if (stale) {
     reason = "the rule changed after this page loaded it"
     advice =
       action === "review"
@@ -458,7 +477,8 @@ export function refusalOutcome(action: RuleAction, error: unknown): RuleActionOu
   } else if (status === 409 && type === "content_hash_mismatch") {
     reason = "the stored text no longer matches its hash"
   } else if (status === 403) {
-    reason = action === "review" ? "your login is not accepted as a reviewer" : "your login was refused"
+    // Only the backend's own reviewer refusal says this.
+    reason = action === "review" && type === "not_a_reviewer" ? "your login is not accepted as a reviewer" : "the server refused this login"
   } else if (status === 404) {
     reason = "this rule version was not found"
   } else if (status === 400) {

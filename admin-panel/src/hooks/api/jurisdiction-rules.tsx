@@ -57,6 +57,12 @@ export class RuleRequestError extends Error {
   readonly status: number
   readonly type: string | null
   readonly errors: string[] | FlattenedFieldErrors | null
+  /**
+   * Whether the refusal came with a JSON body, as every refusal from these
+   * routes does. A proxy's or a firewall's page (HTML, or nothing) does not,
+   * and is not read as the backend's answer.
+   */
+  readonly jsonBody: boolean
 
   constructor(status: number, body: AdminJurisdictionRuleErrorBody | null, statusText = "") {
     const message = typeof body?.message === "string" && body.message.trim() ? body.message : statusText
@@ -65,6 +71,7 @@ export class RuleRequestError extends Error {
     this.status = status
     this.type = typeof body?.type === "string" ? body.type : null
     this.errors = body?.errors ?? null
+    this.jsonBody = body !== null
   }
 }
 
