@@ -651,16 +651,31 @@ describe("purity", () => {
   it("lib/portal reads nothing from outside its arguments: no fetch, cookies, clock, environment or data layer", () => {
     const dir = path.join(__dirname, "..")
     const files = readdirSync(dir).filter((file) => file.endsWith(".ts"))
-    expect(files.sort()).toEqual(["capabilities.ts", "survey-vocabulary.ts", "types.ts"])
+    // The resolver and the contract's shapes (S3), and the pages' pure
+    // modules (S4): their words and links, the survey's state and steps, the
+    // stall forms' outcomes, and the registration route's one sentence.
+    expect(files.sort()).toEqual([
+      "capabilities.ts",
+      "presentation.ts",
+      "registration-text.ts",
+      "stall-outcome.ts",
+      "survey-vocabulary.ts",
+      "survey.ts",
+      "types.ts",
+    ])
     for (const file of files) {
       // Comments say what the code does not do; only the code is checked.
       const code = readFileSync(path.join(dir, file), "utf8")
         .replace(/\/\*[\s\S]*?\*\//g, "")
         .replace(/^\s*\/\/.*$/gm, "")
-      expect({ file, hit: code.match(/\bfetch\s*\(|Date\.now|new Date|process\.env|next\/|server-only|"use server"|cookies|Math\.random/)?.[0] ?? null }).toEqual({ file, hit: null })
-      const imports = [...code.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1])
-      for (const source of imports) {
-        expect(["./survey-vocabulary", "./types", "../helpers/seller-token"]).toContain(source)
+      expect({ file, hit: code.match(/\bfetch\s*\(|Date\.now|new Date|process\.env|next\/|server-only|"use server"|cookies|Math\.random|getRandomValues|randomUUID/)?.[0] ?? null }).toEqual({ file, hit: null })
+      const imports = [...code.matchAll(/(import\s+type\s+[^;]*?|import\s+[^;]*?|export\s+[^;]*?)from\s+"([^"]+)"/g)].map((m) => ({
+        typeOnly: /^import\s+type\s/.test(m[1]),
+        source: m[2],
+      }))
+      for (const { typeOnly, source } of imports) {
+        if (typeOnly && source === "../data/portal") continue // the data layer's result types: erased, nothing runs
+        expect(["./survey-vocabulary", "./types", "../helpers/seller-token", "./capabilities", "./presentation"]).toContain(source)
       }
     }
   })
