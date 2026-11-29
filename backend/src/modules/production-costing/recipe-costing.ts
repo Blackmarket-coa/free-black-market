@@ -246,7 +246,7 @@ function roundingText(fees: PricingFeeContext | null): string {
  */
 export function pricingAssumptions(
   fees: PricingFeeContext | null,
-  inputs: { spoilage_percent: number; units_per_order: number }
+  inputs: { spoilage_percent: number; units_per_order: number; fulfilment_cents_per_unit?: number }
 ): CostingAssumption[] {
   const out: CostingAssumption[] = [
     {
@@ -261,7 +261,7 @@ export function pricingAssumptions(
     {
       key: "spoilage",
       text:
-        `Spoilage is the share of the units you make that you never sell (spoiled, sampled, given away), ${inputs.spoilage_percent}% here. Their cost is carried by the units you do sell: cost per sold unit = total cost / (yield x (1 - spoilage)).`,
+        `Spoilage is the share of the units you make that you never sell (spoiled, sampled, given away), ${inputs.spoilage_percent}% here. Their cost is carried by the units you do sell: cost per sold unit = total cost / (yield x (1 - spoilage)), rounded up, plus fulfilment per unit (${inputs.fulfilment_cents_per_unit ?? 0} cents here).`,
     },
     {
       key: "labour_at_your_rate",
@@ -301,9 +301,14 @@ export function pricingAssumptions(
           "The processing figure is the estimate FBM deducts when an order is placed, not the card network's actual fee for that payment.",
       },
       {
-        key: "processing_on_shipping_and_tax_not_modelled",
+        // Measured on Postgres (PL-5 review): a $3.50 order with $5.00 of
+        // shipping paid 55 cents of processing and 24 of platform fee, not
+        // 40 and 9. The settlement takes processing on the order's total
+        // and the platform fee on its subtotal, and Medusa's subtotal
+        // includes shipping.
+        key: "fees_on_shipping_and_tax_not_modelled",
         text:
-          "Card processing is charged on the whole payment, including any shipping, tax or tip. The processing on those amounts also comes out of your payout and is not counted here.",
+          "Card processing is charged on the whole payment, including any shipping, tax or tip, and FBM's platform fee is charged on what is left of the order's subtotal, which includes shipping. What both fees take on those amounts also comes out of your payout and is not counted here.",
       }
     )
     if (fees.processing_config_fallback) {
@@ -314,17 +319,26 @@ export function pricingAssumptions(
       })
     }
   } else {
-    out.push({
-      key: "fee_model_absorbed",
-      text:
-        `FBM absorbs card processing on your sales, so your payout is the order less FBM's ${fees.commission_percent}% platform fee.`,
-    })
+    out.push(
+      {
+        key: "fee_model_absorbed",
+        text:
+          `FBM absorbs card processing on your sales, so your payout is the order less FBM's ${fees.commission_percent}% platform fee.`,
+      },
+      {
+        // Measured on Postgres (PL-5 review): with $5.00 of shipping on a
+        // $3.50 order the platform fee was 25.5 cents, not 10.5.
+        key: "fees_on_shipping_and_tax_not_modelled",
+        text:
+          "FBM's platform fee is charged on the order's subtotal, which includes any shipping. The fee on shipping also comes out of your payout and is not counted here.",
+      }
+    )
   }
 
   out.push({
     key: "not_modelled",
     text:
-      "Not counted: discounts and promotions, refunds, any creator or affiliate commission on an order, any community contribution you have opted into, and taxes.",
+      "Not counted: discounts and promotions, refunds, any creator or affiliate commission on an order, the consignor's share of a consignment sale, any community contribution you have opted into, and taxes.",
   })
   return out
 }

@@ -130,12 +130,17 @@ cent; it is a display figure. The after-fees floor is never built on it.
 
 ### What is not in the numbers
 
-Returned with every recipe costing as `assumptions[]`: processing on shipping,
-tax and tips (charged on the whole card payment, and also out of the seller's
-payout); the processing figure being FBM's estimate and not the card network's
-fee; discounts, refunds, creator commission, an opted-in community
-contribution, taxes; labour only at the rate entered. Recipes are USD only: the
-fixed processing fee is an amount in US cents.
+Returned with every recipe costing as `assumptions[]`: the fees on shipping,
+tax and tips (`fees_on_shipping_and_tax_not_modelled`, in both fee models:
+settlement takes processing on the order's total and the platform fee on its
+subtotal, and Medusa's subtotal includes shipping; measured on Postgres, a
+$3.50 order with $5.00 of shipping paid 55 cents of processing and 24 of
+platform fee instead of 40 and 9 with fee-first, and 25.5 cents of platform
+fee instead of 10.5 absorbed); the processing figure being FBM's estimate and
+not the card network's fee; discounts, refunds, creator commission, a
+consignor's share, an opted-in community contribution, taxes; labour only at
+the rate entered. Recipes are USD only: the fixed processing fee is an amount
+in US cents.
 
 In `absorbed` mode the ledger's seller leg is posted with an unrounded platform
 fee (`subtotal x rate`, a known defect kept as it is while the flag is off;

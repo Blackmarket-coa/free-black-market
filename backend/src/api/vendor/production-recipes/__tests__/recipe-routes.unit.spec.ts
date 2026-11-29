@@ -4,6 +4,7 @@ import { PAYOUT_BREAKDOWN_MODULE } from "../../../../modules/payout-breakdown"
 import { makeBreakdownService } from "../../../../modules/payout-breakdown/__tests__/fee-first-harness"
 import { computeFeeFirstSplit } from "../../../../modules/payout-breakdown/fee-first"
 import { PRODUCTION_COSTING_MODULE } from "../../../../modules/production-costing"
+import { pricingAssumptions } from "../../../../modules/production-costing/recipe-costing"
 import ProductionCostingModuleService from "../../../../modules/production-costing/service"
 import { TENANCY_MODULE } from "../../../../modules/tenancy"
 import { VENDOR_PLAN_MODULE } from "../../../../modules/vendor-plan"
@@ -1140,13 +1141,19 @@ describe("the costing", () => {
       "fee_model_fee_first",
       "fixed_fee_spread_over_order",
       "processing_is_an_estimate",
-      "processing_on_shipping_and_tax_not_modelled",
+      "fees_on_shipping_and_tax_not_modelled",
       "not_modelled",
     ])
-    const text = (key: string) => feeFirst.body.costing.assumptions.find((a: { key: string }) => a.key === key).text
+    const textOf = (res: { body: Record<string, any> }, key: string) =>
+      res.body.costing.assumptions.find((a: { key: string }) => a.key === key).text as string
+    const text = (key: string) => textOf(feeFirst, key)
     expect(text("fixed_fee_spread_over_order")).toContain("over 6 unit(s) per order")
     expect(text("fee_model_fee_first")).toContain("2.9% + 30 cents per order")
     expect(text("floor_from_your_costs")).toContain("not market prices")
+    // Both fees are taken on shipping (measured on Postgres, PL-5 review).
+    expect(text("fees_on_shipping_and_tax_not_modelled")).toMatch(/Card processing is charged on the whole payment.*platform fee is charged on .*subtotal, which includes shipping/)
+    expect(text("rounding")).toContain("exactly as FBM pays it out")
+    expect(text("spoilage")).toContain("plus fulfilment per unit (0 cents here)")
 
     const absorbed = await withFeeFirst(false, () => call(readCosting, "mem_owner", { params: { id } }))
     expect(keysOf(absorbed)).toEqual([
@@ -1156,7 +1163,14 @@ describe("the costing", () => {
       "labour_at_your_rate",
       "in_kind_inputs_count",
       "fee_model_absorbed",
+      "fees_on_shipping_and_tax_not_modelled",
       "not_modelled",
     ])
+    expect(textOf(absorbed, "fees_on_shipping_and_tax_not_modelled")).toMatch(/platform fee is charged on the order's subtotal, which includes any shipping/)
+    expect(textOf(absorbed, "rounding")).toContain("platform fee is rounded up")
+    // No fees, no price: the rounding sentence speaks only of costs.
+    const none = pricingAssumptions(null, { spoilage_percent: 0, units_per_order: 1 })
+    expect(none.find((a) => a.key === "rounding")?.text).toBe("Costs are rounded up to the next cent.")
+    expect(none.map((a) => a.key)).not.toContain("fees_on_shipping_and_tax_not_modelled")
   })
 })
