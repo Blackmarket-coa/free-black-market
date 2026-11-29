@@ -95,12 +95,17 @@ describe("ledger account numbers", () => {
       expect(tail).toMatch(/^[0-9A-Z]{4}$/)
       tails.add(tail)
     }
-    // About one repeat is expected in 2,000 draws from 1,679,616 tails; fifty
-    // would mean the space is far smaller than it should be.
-    expect(tails.size).toBeGreaterThan(DRAWS - 50)
-    // Both ends of the alphabet appear as a first character, so the draw is
-    // not confined to digits or to a short range.
+    // About 1.2 repeats are expected in 2,000 draws from 1,679,616 tails, and
+    // twelve or more about five times in a billion runs. A space 36 times
+    // smaller repeats about 43 times (the review's mutant passed a looser
+    // bound of fifty in two runs of three).
+    expect(tails.size).toBeGreaterThan(DRAWS - 12)
+    // Every position draws from the whole alphabet: the first and the last
+    // character each take more than thirty of the 36 values, so the draw is
+    // not confined to digits, to a short range, or to multiples of 36.
     const firsts = new Set([...tails].map((t) => t[0]))
+    const lasts = new Set([...tails].map((t) => t[3]))
     expect(firsts.size).toBeGreaterThan(30)
+    expect(lasts.size).toBeGreaterThan(30)
   })
 })
