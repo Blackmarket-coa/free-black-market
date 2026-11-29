@@ -184,6 +184,12 @@ key:
 - **Numbers are numbers.** Recipes and lines are answered through
   `toRecipeDTO` / `toRecipeLineDTO` (`service.ts`): named fields only, every
   numeric one through `Number()`, a null left null.
+- **Two saves at once leave one list.** Replacing lines is "delete what is
+  there, insert the new list" in one transaction, and the transaction first
+  locks the recipe's row (`lockOwnedRecipe_`, `SELECT ... FOR UPDATE` by id
+  and store). Without the lock two replacements in flight each inserted their
+  list and the recipe kept both, with twice the cost (measured on Postgres in
+  the module integration spec). Deleting a recipe takes the same lock.
 
 - **Keyed by the store.** `seller_id` on a row is the store's id, read with
   `getSellerId` (`api/vendor/quests/_helpers.ts`, SD-145), so every member of

@@ -95,6 +95,11 @@ export function toCostEntryDTO<T extends CostEntryNumerics>(
   }
 }
 
+/** The transaction's SQL manager, as far as the recipe row lock uses it. */
+type SqlManager = {
+  execute(sql: string, params: unknown[], method: "all"): Promise<Record<string, unknown>[]>
+}
+
 /** What a seller may say about a recipe. `seller_id` is never among it. */
 export interface RecipeInput {
   name: string
@@ -354,11 +359,13 @@ class ProductionCostingModuleService extends MedusaService({
   /* ------------------------------ recipes (PL-5) ----------------------------- */
 
   /**
-   * The one place a recipe is looked up for a seller: by id AND store, in a
-   * single query. Null when there is no such recipe or it is another store's;
+   * Where a recipe is looked up for a seller: by id AND store, in a single
+   * query. Null when there is no such recipe or it is another store's;
    * callers answer both 404, so nothing confirms that another store's recipe
-   * exists. Every recipe method below goes through it, and none takes a
-   * store id from anywhere but its `sellerId` argument.
+   * exists. Every recipe method below goes through it or, inside a
+   * transaction that writes, through `lockOwnedRecipe_`, which asks the same
+   * question and locks the row. None takes a store id from anywhere but its
+   * `sellerId` argument.
    */
   protected async ownedRecipeRow_(
     sellerId: string,
@@ -379,6 +386,38 @@ class ProductionCostingModuleService extends MedusaService({
     // ignored cannot hand back another store's recipe.
     if (!row || row.id !== recipeId || row.seller_id !== sellerId) return null
     return row
+  }
+
+  /**
+   * The store's recipe row, locked until the transaction ends: true when the
+   * recipe is the store's, false when there is no such recipe or it is
+   * another store's. One statement both checks the store and takes the lock.
+   *
+   * Replacing a recipe's lines is "delete what is there, insert the new
+   * list". Two of those at once (a form that saves as you type has two saves
+   * in flight) each delete the lines they found and each insert their own,
+   * and the recipe ends up with both lists and twice the cost: measured on
+   * Postgres before this lock, 8 rounds, both lists on the first. With the
+   * row locked the second waits for the first to commit and then deletes the
+   * first's lines. A delete of the recipe takes the same lock, so a replace
+   * cannot leave lines behind for a recipe that has just gone.
+   */
+  protected async lockOwnedRecipe_(
+    sellerId: string,
+    recipeId: string,
+    sharedContext: Context
+  ): Promise<boolean> {
+    if (typeof sellerId !== "string" || !sellerId) return false
+    if (typeof recipeId !== "string" || !recipeId) return false
+    const manager = sharedContext.transactionManager as unknown as SqlManager
+    const rows = await manager.execute(
+      `SELECT "id", "seller_id" FROM "production_recipe"
+        WHERE "id" = ? AND "seller_id" = ? AND "deleted_at" IS NULL
+          FOR UPDATE`,
+      [recipeId, sellerId],
+      "all"
+    )
+    return rows.length === 1 && rows[0].id === recipeId && rows[0].seller_id === sellerId
   }
 
   protected async recipeLineRows_(
@@ -484,8 +523,7 @@ class ProductionCostingModuleService extends MedusaService({
     recipeId: string,
     @MedusaContext() sharedContext: Context = {}
   ): Promise<boolean> {
-    const row = await this.ownedRecipeRow_(sellerId, recipeId, sharedContext)
-    if (!row) return false
+    if (!(await this.lockOwnedRecipe_(sellerId, recipeId, sharedContext))) return false
     const lines = await this.recipeLineRows_(sellerId, recipeId, sharedContext)
     if (lines.length > 0) {
       await this.deleteProductionRecipeLines(
@@ -499,8 +537,9 @@ class ProductionCostingModuleService extends MedusaService({
 
   /**
    * Replace every line of one of the store's recipes, in one transaction: a
-   * failure part-way leaves the lines as they were. Null when the recipe is
-   * not the store's.
+   * failure part-way leaves the lines as they were, and two replacements at
+   * once leave one list, never both (`lockOwnedRecipe_`). Null when the
+   * recipe is not the store's.
    *
    * A line's cost is `amount_cents` when given; otherwise quantity x unit
    * price, rounded up (`recipeLineAmountCents`); otherwise null. Null is "no
@@ -523,8 +562,7 @@ class ProductionCostingModuleService extends MedusaService({
     lines: readonly RecipeLineInput[],
     @MedusaContext() sharedContext: Context = {}
   ): Promise<boolean> {
-    const row = await this.ownedRecipeRow_(sellerId, recipeId, sharedContext)
-    if (!row) return false
+    if (!(await this.lockOwnedRecipe_(sellerId, recipeId, sharedContext))) return false
 
     const existing = await this.recipeLineRows_(sellerId, recipeId, sharedContext)
     if (existing.length > 0) {

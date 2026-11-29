@@ -246,6 +246,39 @@ moduleIntegrationTestRunner<ProductionCostingModuleService>({
         expect(after!.lines.map((l) => l.label)).toEqual(["Flour", "Vanilla"])
       })
 
+      it("two replacements at once leave one of the two lists, never both", async () => {
+        // A form that saves as you type can have two saves in flight. Each
+        // replace deletes what it found and inserts its own list; unless the
+        // second waits for the first, both lists stay and every cost doubles.
+        const sellerId = seller()
+        const made = await service.createRecipe(sellerId, { name: "Saved twice" })
+        const first = ["A1", "A2", "A3"].map((label) => ({ category: CostCategory.MATERIAL, label, amount_cents: 100 }))
+        const second = ["B1", "B2"].map((label) => ({ category: CostCategory.MATERIAL, label, amount_cents: 250 }))
+        await service.replaceRecipeLinesForSeller(sellerId, made.id, LINES.slice(0, 2))
+
+        for (let round = 0; round < 8; round++) {
+          const results = await Promise.all([
+            service.replaceRecipeLinesForSeller(sellerId, made.id, first),
+            service.replaceRecipeLinesForSeller(sellerId, made.id, second),
+          ])
+          expect(results.every((r) => r !== null)).toBe(true)
+          const labels = (await service.retrieveRecipeForSeller(sellerId, made.id))!.lines.map((l) => l.label)
+          expect([JSON.stringify(["A1", "A2", "A3"]), JSON.stringify(["B1", "B2"])]).toContain(JSON.stringify(labels))
+        }
+
+        // A delete racing a replace leaves no lines behind for a recipe that is gone.
+        for (let round = 0; round < 4; round++) {
+          const doomed = await service.createRecipe(sellerId, { name: `Doomed ${round}` })
+          await service.replaceRecipeLinesForSeller(sellerId, doomed.id, second)
+          await Promise.all([
+            service.deleteRecipeForSeller(sellerId, doomed.id),
+            service.replaceRecipeLinesForSeller(sellerId, doomed.id, first),
+          ])
+          expect(await service.retrieveRecipeForSeller(sellerId, doomed.id)).toBeNull()
+          expect(await service.listProductionRecipeLines({ recipe_id: doomed.id })).toEqual([])
+        }
+      })
+
       it("another store reads, changes and removes nothing of a store's recipe", async () => {
         const a = seller()
         const b = seller()

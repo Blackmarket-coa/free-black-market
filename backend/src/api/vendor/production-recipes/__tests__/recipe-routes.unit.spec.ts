@@ -67,11 +67,23 @@ function makeWorld(opts: Parameters<typeof makeBreakdownService>[0] & { planCode
   const recipes: Row[] = []
   const lines: Row[] = []
   let n = 0
-  const calls = { recipeFilters: [] as Record<string, unknown>[] }
+  const calls = { recipeFilters: [] as Record<string, unknown>[], locks: [] as { sql: string; params: unknown[] }[] }
 
   const costing = Object.create(ProductionCostingModuleService.prototype) as Record<string, unknown>
-  // The transaction decorator asks the service's repository for one.
-  costing.baseRepository_ = { transaction: async (run: (manager: unknown) => unknown) => run({}) }
+  // The transaction decorator asks the service's repository for one. Its
+  // manager answers the one statement the service sends it directly, the
+  // recipe row lock, from the same rows, by the parameters it is given.
+  const manager = {
+    execute: async (sql: string, params: unknown[]) => {
+      calls.locks.push({ sql, params })
+      if (!/FROM "production_recipe"\s+WHERE "id" = \? AND "seller_id" = \? AND "deleted_at" IS NULL\s+FOR UPDATE/.test(sql)) {
+        throw new Error(`unexpected statement: ${sql}`)
+      }
+      const [id, sellerId] = params
+      return recipes.filter((r) => r.id === id && r.seller_id === sellerId).map((r) => ({ id: r.id, seller_id: r.seller_id }))
+    },
+  }
+  costing.baseRepository_ = { transaction: async (run: (m: unknown) => unknown) => run(manager) }
   costing.listProductionRecipes = async (filter: Record<string, unknown> = {}) => {
     calls.recipeFilters.push(filter)
     return recipes.filter((r) => matches(r, filter)).map((r) => asRead(r, NUMERIC_RECIPE))
@@ -169,7 +181,7 @@ function makeWorld(opts: Parameters<typeof makeBreakdownService>[0] & { planCode
     return { status: res.statusCode, body: res.body }
   }
 
-  return { call, recipes, lines, calls, service: costing as unknown as ProductionCostingModuleService }
+  return { call, recipes, lines, calls, manager, service: costing as unknown as ProductionCostingModuleService }
 }
 
 const COOKIE_LINES = [
@@ -419,16 +431,33 @@ describe("another store's recipe is 404 on every verb, and stays as it was", () 
   })
 
   it("every lookup of a recipe by id names the store as well", async () => {
-    const { call, id, calls } = await bakery()
+    const { call, id, calls, service } = await bakery()
     calls.recipeFilters.length = 0
+    calls.locks.length = 0
     await call(readRecipe, "mem_rival", { params: { id } })
     await call(updateRecipe, "mem_rival", { params: { id }, body: { name: "x" } })
     await call(deleteRecipe, "mem_rival", { params: { id } })
     await call(replaceLines, "mem_rival", { params: { id }, body: { lines: [] } })
     await call(readCosting, "mem_rival", { params: { id } })
-    expect(calls.recipeFilters.length).toBeGreaterThanOrEqual(5)
+    // Read, update, lines and costing look the recipe up with a query; the
+    // delete goes straight to the row lock. Each names the store.
+    expect(calls.recipeFilters).toHaveLength(4)
     for (const filter of calls.recipeFilters) {
       expect(filter).toEqual({ id, seller_id: STORE_B })
+    }
+    expect(calls.locks.map((l) => l.params)).toEqual([[id, STORE_B]])
+    // The lines handler stops at its own lookup, so the two writes that lock
+    // the row are called here directly: the lock names the store too.
+    calls.locks.length = 0
+    await service.deleteRecipeForSeller(STORE_B, id)
+    await service.replaceRecipeLinesForSeller(STORE_B, id, [])
+    expect(calls.locks.map((l) => l.params)).toEqual([
+      [id, STORE_B],
+      [id, STORE_B],
+    ])
+    for (const lock of calls.locks) {
+      expect(lock.sql).toContain('WHERE "id" = ? AND "seller_id" = ? AND "deleted_at" IS NULL')
+      expect(lock.sql).toContain("FOR UPDATE")
     }
   })
 
@@ -497,6 +526,24 @@ describe("the service refuses another store by itself, whatever a route did firs
     expect(await service.retrieveRecipeForSeller(STORE_B, id)).toBeNull()
     expect(await service.deleteRecipeForSeller(STORE_B, id)).toBe(false)
     expect(await service.retrieveRecipeForSeller(STORE_A, id)).not.toBeNull()
+  })
+
+  it("a lock that came back with another store's row is refused too", async () => {
+    // The two writes that lock the recipe row check the row they are handed,
+    // as the lookups do.
+    const { service, id, manager, recipes, lines } = await bakery()
+    const before = JSON.stringify({ recipes, lines })
+    manager.execute = async () => [{ id, seller_id: STORE_A }]
+    expect(await service.deleteRecipeForSeller(STORE_B, id)).toBe(false)
+    expect(await service.replaceRecipeLinesForSeller(STORE_B, id, [])).toBeNull()
+    expect(JSON.stringify({ recipes, lines })).toBe(before)
+    // And two rows for one id are nobody's.
+    manager.execute = async () => [
+      { id, seller_id: STORE_A },
+      { id, seller_id: STORE_A },
+    ]
+    expect(await service.deleteRecipeForSeller(STORE_A, id)).toBe(false)
+    expect(JSON.stringify({ recipes, lines })).toBe(before)
   })
 
   it("a recipe is created under the store given, whatever the input carries", async () => {
