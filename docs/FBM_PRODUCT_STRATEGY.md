@@ -250,3 +250,11 @@ The [shared ten-gap register](BMC_ECOSYSTEM_GAPS_AND_APP_OWNERSHIP.md) records s
 Existing Posture A and money-movement gates remain authoritative. Payment/payroll/country-pack targets require their own supported-scope review and verification; this map does not change settlement rules.
 
 Retain one-time enhancement ownership, the established applicable 3% coalition sale-fee direction after processing fees, and the intended self-hosted architecture. Keep existing hosted-storage exceptions and transaction-kind policies explicit; this planning update introduces no new fee or subscription. Close a gap only with an end-to-end workflow and recorded country/device/provider/configuration evidence, not a module name or successful connector request.
+
+## Problem registry and measurable pilots — November 29, 2026
+
+The [192-topic registry](FBM_PROBLEM_REGISTRY_AND_LONG_TERM_GOALS.md) expands chronic problems across food, housing, education, resources, logistics, shared spaces, inequality, institutions, infrastructure, technology/AI, privacy, economic/political systems, climate and ecosystems. Retain near, medium and long horizons even when no solution is known. Highlights identify current strategic alignment, not delivered services.
+
+Use [Blackout Coliseum](https://github.com/Blackmarket-coa/blackout/blob/develop/docs/coliseum/STRATEGY_AND_TOPIC_CATALOG.md) for the cumulative topic, debate, source, experiment and conclusion record. FBM contributes supported exchange, local producer/food access, pooled buying, resource reuse and measurable commerce pilots; link outcomes back with methods and limitations. A disputed government role is a claim to examine, not an automatically assigned cause.
+
+[Creator-income research](https://github.com/Blackmarket-coa/blackout/blob/develop/docs/research/LIVESTREAM_CREATOR_INCOME_AND_RECORDED_VIDEO.md) identifies live and recorded sales, services, workshops and contributor work to test through [the commerce map](BLACKOUT_LIVE_COMMERCE_MAP.md). Preserve processing-fees-first and the applicable flat 3% coalition fee, fixed independently of KARMA. Separate sales, tips, beneficiary fundraising and rewards; this plan creates no new payment permission or fee.

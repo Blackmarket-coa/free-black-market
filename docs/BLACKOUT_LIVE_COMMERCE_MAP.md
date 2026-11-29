@@ -43,3 +43,17 @@ First reconcile current source/configuration with the [integration contract](con
 Before release, verify identity/recipient mapping, checkout cancellation and capture failure, duplicate and out-of-order callbacks, concurrent contributions, reconnect/retry, target departure, room closure, expiry, denied action, refunds/chargebacks, collaborator splits where supported, payout reconciliation and actual buyer delivery. Test mobile/browser return to the intended Blackout room. Do not deploy, change production flags or migrate historical billing through this documentation work.
 
 Advanced technical connector configuration lives in Forge. Blackout, FBM and Blackmask handoffs carry only authorized references with a scoped authenticated handoff; never put payment credentials, private room content or Vault secrets into project files or public URLs.
+
+## Research, recorded offers and problem pilots — November 29, 2026
+
+[Global creator-income research](https://github.com/Blackmarket-coa/blackout/blob/develop/docs/research/LIVESTREAM_CREATOR_INCOME_AND_RECORDED_VIDEO.md) and the [Coliseum strategy](https://github.com/Blackmarket-coa/blackout/blob/develop/docs/coliseum/STRATEGY_AND_TOPIC_CATALOG.md) supply the live/recorded product hypotheses. Link pilots to stable IDs in the [FBM registry](FBM_PROBLEM_REGISTRY_AND_LONG_TERM_GOALS.md) rather than treating each headline or stream as a new problem.
+
+| Use | FBM requirement | Blackout / other owner |
+| --- | --- | --- |
+| Producer tour, demonstration or replay | Current inventory, price, availability and fulfillment; expired auctions remain closed | Blackout labels original recording date and any genuinely live discussion |
+| Recorded workshop or resource pack | Actual artifact/access delivery, accessible buyer receipt and disclosed finite terms | Creator publishes and answers within the stated service window; Forge handles technical packaging |
+| Advice/repair booking or creative commission | Defined deliverable, price, scope, response window and resolution/refund terms | Blackout displays the offer without implying that a tip buys a personal response |
+| Research/translation/caption/moderation work | Named payer, agreed work/acceptance and supported payment contract before promising income | Blackout records actual contribution; points do not automatically become money |
+| Mutual aid or project funding | Named beneficiary/purpose and transaction policy; separate restricted funds and creator receipts | Coalition coordinates activity; topic receives consented progress/results |
+
+Reconcile all deductions, currency conversions, collaborator shares, refunds and cashout states before reporting creator net income. Evaluate median net income per total work hour and delivery/payout success, including recorded engagement. Competitor recurring memberships do not change BMC's one-time enhancement policy. Do not promise automatic global payment coverage or treat publication of an offer as a completed sale.
