@@ -1,53 +1,20 @@
 import { MedusaRequest, MedusaResponse } from "@medusajs/framework";
-import { ContainerRegistrationKeys } from "@medusajs/framework/utils";
-import zod from "zod";
-import { createDeliveryWorkflow } from "../../../workflows/delivery/workflows/create-delivery";
-import { handleDeliveryWorkflow } from "../../../workflows/delivery/workflows/handle-delivery";
-import { actorIsAnyOf, forbidden } from "../../../shared/community-read-access";
-
-const schema = zod.object({
-  cart_id: zod.string(),
-  restaurant_id: zod.string(),
-});
+import { STORE_DELIVERIES_REFUSAL } from "../../../shared/store-deliveries";
 
 /**
  * POST /store/deliveries
  *
- * Start a restaurant delivery for a cart. The cart must be the caller's own:
- * `handleDeliveryWorkflow` turns the cart into an order (customer, items,
- * shipping and billing addresses), so before this any signed-in account could
- * place a delivery order from someone else's cart. A cart that does not exist,
- * or has no customer, is refused the same way as someone else's.
+ * Refused with 403 for every caller (SD-148). This route started
+ * `handle-delivery-workflow` for the caller's own cart, and that workflow
+ * turns the cart into an order with no payment, none of the cart-completion
+ * guards and no seller, and leaves the cart open to be checked out and paid
+ * again. Nothing calls it. It stays off until the flow is rebuilt on a cart
+ * completion that takes payment; what was measured, and what else could start
+ * the workflow, is in shared/store-deliveries.ts.
+ *
+ * Signed-out callers still get 401 from the community write gate in
+ * middlewares.ts before this runs. GET /store/deliveries/:id is not affected.
  */
-export async function POST(req: MedusaRequest, res: MedusaResponse) {
-  const validatedBody = schema.parse(req.body);
-
-  const query = req.scope.resolve(ContainerRegistrationKeys.QUERY);
-  const {
-    data: [cart],
-  } = await query.graph({
-    entity: "cart",
-    fields: ["id", "customer_id"],
-    filters: { id: validatedBody.cart_id },
-  });
-  if (!cart || !actorIsAnyOf(req, cart.customer_id)) {
-    return forbidden(res);
-  }
-
-  const { result: delivery } = await createDeliveryWorkflow(req.scope).run({
-    input: {
-      cart_id: validatedBody.cart_id,
-      restaurant_id: validatedBody.restaurant_id,
-    },
-  });
-
-  const { transaction } = await handleDeliveryWorkflow(req.scope).run({
-    input: {
-      delivery_id: delivery.id,
-    },
-  });
-
-  return res
-    .status(200)
-    .json({ message: "Delivery created", delivery, transaction });
+export async function POST(_req: MedusaRequest, res: MedusaResponse) {
+  return res.status(403).json(STORE_DELIVERIES_REFUSAL);
 }

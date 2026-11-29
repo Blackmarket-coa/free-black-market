@@ -43,6 +43,7 @@ import { paymentWebhookMiddlewareRoutes } from "./middlewares/payment-webhook-fi
 import { manualPaymentSessionMiddlewareRoutes } from "./middlewares/manual-payment-session-guard";
 import { exceptCommunityReads } from "./middlewares/community-write-gate";
 import { refuseCoreStoreReturnCreate } from "./middlewares/refuse-core-store-return";
+import { refuseDeliveryWorkflowRun } from "./middlewares/refuse-delivery-workflow-run";
 import { refuseTakenEmailRegistration } from "./middlewares/refuse-taken-email-registration";
 import {
   refuseSharedPaymentOrderCancel,
@@ -1748,6 +1749,14 @@ export default defineMiddlewares({
       matcher: "/admin/workflows-executions/:workflow_id/run",
       method: "POST",
       middlewares: [refuseSharedPaymentWorkflowRun],
+    },
+    // SD-148: the runner is the one way left to start handle-delivery-workflow,
+    // which turns a cart into an order with no payment, now that
+    // POST /store/deliveries is refused. 403 for that id; every other id passes.
+    {
+      matcher: "/admin/workflows-executions/:workflow_id/run",
+      method: "POST",
+      middlewares: [refuseDeliveryWorkflowRun],
     },
     // Ticket booking routes - admin venues
     {
