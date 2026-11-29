@@ -1,17 +1,27 @@
 # production-costing module
 
 Opt-in COGS for production batches — "what did this batch cost to make, and what
-must a unit sell for to be sustainable."
+must a unit sell for to be sustainable." Since PL-5 (Plates Phase 5) it also
+costs **recipes**: what a seller plans to make, and the least each unit can sell
+for after FBM's fees, spoilage and fulfilment.
 
 This is the money the [`production-ledger`](../production-ledger/README.md)
 module deliberately refuses to carry ("no money is tracked here"). The ledger
 answers *what was made*; this module answers *what it cost*. They stay separate
 modules so either can be adopted alone.
 
-## Table
+## Tables
 
 - `production_cost_entry` — one costed line against a `production_batch`, in
   integer cents.
+- `production_recipe` — a recipe: its store, its yield, spoilage, fulfilment
+  cost per unit, units per order and target margin (PL-5).
+- `production_recipe_line` — one input of a recipe, with its quantity, unit and
+  cost in integer cents (PL-5).
+
+A recipe is a plan and a batch is what was made. They are separate tables on
+purpose: a recipe kept as a batch would count towards production totals and
+mix planned costs with recorded ones.
 
 ## Design rules
 
@@ -32,6 +42,15 @@ modules so either can be adopted alone.
 - **Unknown yield returns null, never a guess.** A batch that has not reported
   yield has no unit cost; callers get `null` rather than `Infinity` or a zero
   that reads as "free".
+- **A line with no price is not free.** A recipe line may be saved before its
+  price is known (`amount_cents` null). A recipe holding one has no total, no
+  unit cost and no suggested price until it is priced.
+- **The fee arithmetic is the settlement's.** What a sale pays out is worked
+  out with `percentOfCents`, `processingEstimateCents` and
+  `legacyPlatformFeeCents` from `payout-breakdown/fee-first.ts`, the functions
+  the order.placed settlement calls. Nothing here re-derives a fee.
+  `__tests__/pricing.unit.spec.ts` compares the result with
+  `computeFeeFirstSplit` over 20,000 random orders.
 
 ## Margin convention
 
@@ -39,10 +58,81 @@ Gross margin is measured against revenue, the way a P&L reads it:
 `price = cost / (1 - margin/100)`. A 50% margin on a $4.00 unit cost is $8.00,
 not $6.00. Margins outside `[0, 100)` return null.
 
-The suggested prices are that formula and nothing else: no card-processing
-fee, no platform commission, no spoilage and no outbound fulfilment is in them
-(found in SD-152; Plates Phase 5 in `docs/PLATES_SC_PILOT_PLAN.md` is where
-they are added).
+`priceAtMarginCents` is that formula and nothing else: no card-processing fee,
+no platform commission, no spoilage and no outbound fulfilment is in it (found
+in SD-152). It is what the batch rollup's `suggested_prices_before_fees`
+holds. The prices a seller should read are the ones below.
+
+## Prices after fees (PL-5)
+
+`minimumPriceForMarginCents` answers "the least I can charge for one unit and
+keep margin *m* after FBM's fees". With *C* the cost per sold unit, *u* the
+units in a typical order and `net(S)` what the settlement pays the seller on an
+order of *S* cents, it is the smallest whole-cent price *P* (from 1 cent) with
+
+    100 x ( net(u x P) - u x C ) >= m x u x P
+
+- **Cost per sold unit** is `ceil( total / (yield x (1 - spoilage)) ) +
+  fulfilment`. Spoilage is the share of units made that are never sold; their
+  cost is carried by the units that are, so it divides the cost and never
+  touches the price. Fulfilment is paid per sold unit and is added after.
+- **`net(S)`** (`orderNetCents`) follows the fee model in force
+  (`shared/platform-fee.ts` `resolveSellerFeeContext`):
+  - `fee_first` (`FF_FEE_FIRST_SPLIT_V1` on): processing =
+    `min(processingEstimateCents(S, p, F), S)`, commission =
+    `percentOfCents(S - processing, c)`, net = `S - processing - commission`.
+    The `min` is the settlement's clamp (`computeFeeFirstSplit`): an order
+    smaller than the fixed fee nets 0, not a negative.
+  - `absorbed` (the flag off): commission = `legacyPlatformFeeCents(S, c)`,
+    net = `S - commission`; no processing is charged to the seller.
+- **The fixed fee is per order**, so it is spread over the *u* units of one
+  order; a larger typical order lowers the floor per unit.
+- **The search scans, it does not bisect.** Fees round to whole cents, so a
+  price a cent higher can leave the net where it was while the target moves:
+  the test can pass at 150 and fail at 151. The scan starts at a proven lower
+  bound and returns the first price that passes; the bounds are in the
+  function's comment. The spec checks it against a scan from 1 cent over 5,000
+  random recipes and a grid of every cost from 0 to 150 cents.
+- **When no price meets the margin** the answer is `price_cents: null` with a
+  reason, never a number: `margin_out_of_range`, `margin_above_fee_ceiling`
+  (proven: the percentage fees alone take more than is left),
+  `price_above_maximum` (an order would pass $10,000,000) or
+  `not_found_within_search_limit` (a target within about 0.004 of a
+  percentage point of the fee ceiling; 50,000 prices were tried).
+
+### Which way each figure rounds
+
+Every figure is whole cents. Where a fraction of a cent can arise, a cost
+rounds up and what the seller keeps rounds down.
+
+| Where the fraction arises | Rounds | Why |
+|---|---|---|
+| quantity x unit price (`recipeLineAmountCents`) | up | a cost is never understated |
+| total / yield (`unitCostUpCents`) | up | units x unit cost always covers the batch |
+| / (1 - spoilage) (`resolveCostPerSoldUnit`) | up, once | over the exact fraction, not on a figure already rounded |
+| processing and commission percentages | as the settlement rounds them | half up; the legacy commission as `Math.round` |
+| the price that meets a margin | up | it is the smallest whole-cent price that does |
+| per-unit share of an order's fees | up | a fee is never shown smaller than it is |
+| per-unit share of an order's net and profit | down | income is never shown larger than it is |
+| margin at a price, for display | down, to two decimals | towards the less flattering figure |
+
+The batch rollup's own `unit_cost_cents` is older and rounds to the nearest
+cent; it is a display figure. The after-fees floor is never built on it.
+
+### What is not in the numbers
+
+Returned with every recipe costing as `assumptions[]`: processing on shipping,
+tax and tips (charged on the whole card payment, and also out of the seller's
+payout); the processing figure being FBM's estimate and not the card network's
+fee; discounts, refunds, creator commission, an opted-in community
+contribution, taxes; labour only at the rate entered. Recipes are USD only: the
+fixed processing fee is an amount in US cents.
+
+In `absorbed` mode the ledger's seller leg is posted with an unrounded platform
+fee (`subtotal x rate`, a known defect kept as it is while the flag is off;
+`subscribers/hawala-order-payment.ts`), while the stored breakdown and this
+module round it to a cent (`legacyPlatformFeeCents`). The two can differ by
+less than half a cent an order, in either direction.
 
 ## Routes
 
@@ -54,6 +144,46 @@ All under `/vendor/production-costs`, for a signed-in vendor:
 | `POST /` | Record a cost line against one of the store's batches. |
 | `DELETE /:id` | Remove one of the store's cost entries. |
 | `GET /rollup?production_batch_id=…[&price_cents=…]` | Totals by category, the cash and in-kind split, unit cost, suggested prices, and the margin a given price would realize. |
+
+**The rollup's `suggested_prices` changed meaning in PL-5.** It is now the
+least each unit can sell for and keep the margin *after* fees (one unit to an
+order, the batch's total over its yield rounded up), each entry
+`{ margin_percent, price_cents, unreachable_reason }`. The numbers it held
+before (`cost / (1 - margin)`, no fee in them) are
+`suggested_prices_before_fees`. `fee_context` says which fees were used; when
+they cannot be read it is null, `suggested_prices` is empty and
+`suggested_prices_unavailable_reason` is `fee_context_unavailable`.
+`margin_percent_at_price` is unchanged (before fees);
+`margin_percent_at_price_after_fees` is new. `getBatchCosting` takes the fee
+context as a required fourth argument for the same reason: a caller with no
+fees to give passes null and gets no after-fees price.
+
+And under `/vendor/production-recipes` (PL-5), behind the same flag and plan
+key:
+
+| Route | Does |
+|---|---|
+| `GET /` | The store's recipes, newest first, without lines. |
+| `POST /` | Start a recipe. |
+| `GET /:id` | One recipe with its lines. |
+| `POST /:id` | Change the fields sent (POST, not PATCH: the panel's client sends GET, POST and DELETE). |
+| `DELETE /:id` | Remove the recipe and its lines. |
+| `POST /:id/lines` | Replace every line with the list sent, in one transaction. |
+| `GET /:id/costing[?target_margin_percent=&spoilage_percent=&fulfilment_cents_per_unit=&units_per_order=&price_cents=]` | Costs, break-even prices, the price at the target margin and at 20/30/40/50%, what each pays per order and per unit, `amount_major` for creating a product, `fee_context` and `assumptions[]`. The query tries other inputs for one answer and saves nothing. |
+
+- **Private to the store.** A recipe holds a seller's costs. One that is not
+  the caller's store's is 404 on every verb, the same as one that does not
+  exist, and no route answers one store's recipe or anything worked out from
+  it to another.
+- **The store comes from the caller**, never from the body or the query. The
+  bodies and the costing query are strict: an unknown field, `seller_id`
+  included, is refused (400), so a misspelt `spoilage_precent` is not silently
+  ignored into a floor that is too low.
+- **A product is linked only if the store owns it** (`sellerOwnsProduct`);
+  another store's product and one that does not exist are both 403.
+- **Numbers are numbers.** Recipes and lines are answered through
+  `toRecipeDTO` / `toRecipeLineDTO` (`service.ts`): named fields only, every
+  numeric one through `Number()`, a null left null.
 
 - **Keyed by the store.** `seller_id` on a row is the store's id, read with
   `getSellerId` (`api/vendor/quests/_helpers.ts`, SD-145), so every member of
@@ -71,8 +201,8 @@ All under `/vendor/production-costs`, for a signed-in vendor:
 ## Access
 
 In every vendor plan, the free plan included (PL-1; owner decision of
-2026-11-17). Two gates stay registered on `/vendor/production-costs*`, in this
-order (`api/middlewares.ts`):
+2026-11-17). Two gates stay registered on `/vendor/production-costs*` and on
+`/vendor/production-recipes*`, in this order (`api/middlewares.ts`):
 
 1. **`FF_PRODUCTION_COSTING_V1`, the kill switch.** Off, which is the default,
    every route answers 404 `feature_disabled`. Only the literal `true` turns
@@ -92,4 +222,5 @@ until PL-1 and is now nursery management only. A seller who bought it before
 keeps the rows it wrote until they expire, and keeps costing after that
 through their plan (`shared/__tests__/grower-pack-holder.unit.spec.ts`).
 
-Proof on Postgres: `integration-tests/http/production-costing-every-plan.spec.ts`.
+Proof on Postgres: `integration-tests/http/production-costing-every-plan.spec.ts`
+and, for recipes, `integration-tests/http/production-recipes-costing.spec.ts`.
