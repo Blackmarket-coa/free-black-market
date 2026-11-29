@@ -264,6 +264,15 @@ const HASH_MISMATCH =
   "Not marked reviewed: this version's stored text no longer matches its stored hash, so it is not the text that was written. Withdraw it and propose the wording again."
 
 type Forced = { status: number; body: Record<string, unknown> }
+type Gate = { promise: Promise<void>; release: () => void }
+
+/** A promise the test resolves when it is ready: holds an answer without a clock. */
+function gate(): Gate {
+  let release: () => void = () => {}
+  const promise = new Promise<void>((resolve) => (release = resolve))
+
+  return { promise, release }
+}
 type Sent = { method: string; path: string; body: unknown; authorization: string | null; cookie: string | null; contentType: string | null }
 
 /**
@@ -280,10 +289,34 @@ async function mockBackend(page: Page) {
     unexpected,
     /** Answer the next sign-offs with this instead of the store's own rule. */
     forceReview: null as null | ((rule: Rule | undefined, body: Record<string, unknown>) => Forced | null),
+    /** Answer the next withdrawals with this instead of the store's own rule. */
+    forceWithdraw: null as null | (() => Forced | null),
     /** Serve a version's detail through this (a row altered in the database). */
     detailAs: null as null | ((rule: Rule) => Rule),
-    /** Hold each write's answer this long, to click again while it is in flight. */
-    writeDelayMs: 0,
+    /** Every read of these versions fails: "abort" drops the connection, a number answers with that status. */
+    failDetail: new Map<string, "abort" | number>(),
+    writeGate: null as Gate | null,
+    detailGates: new Map<string, Gate>(),
+    /** Hold every write's answer until the returned function is called. */
+    holdWrites: () => {
+      const g = gate()
+      api.writeGate = g
+
+      return () => {
+        api.writeGate = null
+        g.release()
+      }
+    },
+    /** Hold the next reads of one version until the returned function is called. */
+    holdDetail: (id: string) => {
+      const g = gate()
+      api.detailGates.set(id, g)
+
+      return () => {
+        api.detailGates.delete(id)
+        g.release()
+      }
+    },
     posts: () => sent.filter((s) => s.method === "POST"),
     detailReads: (id: string) => sent.filter((s) => s.method === "GET" && s.path === `/admin/jurisdiction-rules/${id}`).length,
     listReads: () => sent.filter((s) => s.method === "GET" && s.path.startsWith("/admin/jurisdiction-rules") && !/rules\//.test(s.path)).length,
@@ -327,18 +360,19 @@ async function mockBackend(page: Page) {
       const url = new URL(req.url())
       const path = url.pathname
       const method = req.method()
-      const headers = await req.allHeaders()
       let body: Record<string, unknown> = {}
       try {
         body = (req.postDataJSON() ?? {}) as Record<string, unknown>
       } catch {
         body = {}
       }
-      if (/^\/admin\/jurisdiction-/.test(path)) {
-        sent.push({ method, path, body, authorization: headers["authorization"] ?? null, cookie: headers["cookie"] ?? null, contentType: headers["content-type"] ?? null })
-      }
+      // Recorded before anything is awaited, so the list keeps the order the page sent the requests in.
+      const record: Sent = { method, path, body, authorization: null, cookie: null, contentType: null }
+      if (/^\/admin\/jurisdiction-/.test(path)) sent.push(record)
+      const headers = await req.allHeaders()
+      Object.assign(record, { authorization: headers["authorization"] ?? null, cookie: headers["cookie"] ?? null, contentType: headers["content-type"] ?? null })
       const json = async (payload: unknown, status = 200) => {
-        if (method === "POST" && api.writeDelayMs) await new Promise((r) => setTimeout(r, api.writeDelayMs))
+        if (method === "POST" && api.writeGate) await api.writeGate.promise
 
         return route.fulfill({ status, json: payload })
       }
@@ -368,6 +402,11 @@ async function mockBackend(page: Page) {
         const id = decodeURIComponent(one[1])
         const rule = rules.get(id)
         if (!one[2] && method === "GET") {
+          const failure = api.failDetail.get(id)
+          if (failure === "abort") return route.abort("connectionreset")
+          if (typeof failure === "number") return route.fulfill({ status: failure, json: { type: "unknown_error", message: "An unknown error occurred." } })
+          const held = api.detailGates.get(id)
+          if (held) await held.promise
           if (!rule) return json({ type: "not_found", message: "No such rule version." }, 404)
           const shown = api.detailAs ? api.detailAs(rule) : rule
 
@@ -413,6 +452,8 @@ async function mockBackend(page: Page) {
           return json({ rule: row(rule), superseded_rule_id: superseded, coverage: coverageRecord() })
         }
         if (one[2] === "withdraw" && method === "POST") {
+          const forced = api.forceWithdraw?.()
+          if (forced) return json(forced.body, forced.status)
           if (typeof body.reason !== "string" || !body.reason.trim()) {
             return json({ type: "invalid_request", message: "Invalid request", errors: { formErrors: [], fieldErrors: { reason: ["say why this version is being withdrawn"] } } }, 400)
           }
@@ -486,10 +527,23 @@ async function mockBackend(page: Page) {
   return api
 }
 
-/** Fail the test on anything the page throws. */
+/**
+ * Fail the test on anything the page throws, and on anything it logs as an
+ * error: React reports a duplicate key, which duplicates or drops children,
+ * only as a console error. Two kinds of line are not faults: the browser's
+ * own line for a request the test drops on purpose ("Failed to load
+ * resource", net::ERR_*), and the panel's development-only log of every
+ * failed query or mutation (`lib/query-client.ts`: "Query error", "Mutation
+ * error"), which a refusal is meant to produce.
+ */
 function watchErrors(page: Page) {
   const errors: string[] = []
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`))
+  page.on("console", (m) => {
+    if (m.type() === "error" && !/Failed to load resource|net::ERR_|^(Query|Mutation) error/.test(m.text())) {
+      errors.push(`console.error: ${m.text().slice(0, 300)}`)
+    }
+  })
 
   return errors
 }
@@ -604,8 +658,12 @@ test.describe("admin Jurisdiction rules screens", () => {
     await expect(markReviewed(page)).toBeEnabled()
     await page.locator(`#confirm-${FAQ_ID}`).press("Enter")
     await page.locator("#review-note").press("Enter")
-    await page.waitForTimeout(1500)
+    // A request the page makes only after all that typing (opening the correction form reads the sources):
+    // anything the typing had sent would be recorded before it.
+    await page.getByRole("button", { name: "Propose correction" }).click()
+    await expect.poll(() => api.sent.some((s) => s.path === "/admin/jurisdiction-sources")).toBe(true)
     expect(api.posts()).toEqual([])
+    await page.getByRole("button", { name: "Propose correction" }).click()
 
     const readsBefore = api.detailReads("jrule_permit_v1")
     await markReviewed(page).click()
@@ -646,16 +704,19 @@ test.describe("admin Jurisdiction rules screens", () => {
   test("a double click sends one sign-off, and the page claims nothing until the server answers", async ({ page }) => {
     const errors = watchErrors(page)
     const api = await mockBackend(page)
-    api.writeDelayMs = 1200
+    // Every answer to a write waits until the test has made its checks.
+    const release = api.holdWrites()
     await openDetail(page, "jrule_permit_v1")
     await nameBoth(page)
 
     await doubleClick(page, "mark-reviewed")
+    await expect.poll(() => api.posts().length).toBe(1)
     await expect(markReviewed(page)).toBeDisabled()
     // In flight: no success, nothing optimistic.
     await expect(header(page)).toContainText("Draft, awaiting review")
     await expect(success(page)).toHaveCount(0)
     await markReviewed(page).click({ force: true })
+    release()
 
     await expect(success(page, "Signed off")).toBeVisible()
     expect(api.posts()).toHaveLength(1)
@@ -806,8 +867,8 @@ test.describe("admin Jurisdiction rules screens", () => {
     await expect(page.locator("#withdraw-reason")).toHaveCount(0)
     await expect(markReviewed(page)).toBeDisabled()
 
-    await page.waitForTimeout(500)
-    // One POST: the refused sign-off on the permit draft. Nothing else was sent.
+    // One POST: the refused sign-off on the permit draft. Nothing else was sent; every read since the
+    // forced click came after it.
     expect(api.posts().map((p) => p.path)).toEqual(["/admin/jurisdiction-rules/jrule_permit_v1/review"])
     expect(errors).toEqual([])
     expect(api.unexpected).toEqual([])
@@ -818,38 +879,81 @@ test.describe("admin Jurisdiction rules screens", () => {
    * in the database. The page must not let a confirmation typed against one
    * text sign another.
    */
-  test("the same version coming back with other text clears the confirmation and says so", async ({ page }) => {
+  test("the same version coming back with other text clears the confirmation and any open form, and says so in view", async ({ page }) => {
     const errors = watchErrors(page)
     const api = await mockBackend(page)
-    await openDetail(page, "jrule_health_v1")
-    await page.locator(`#confirm-${FS_ID}`).fill("CPD Form #2210")
+    // Two cited documents: the tallest sign-off panel, where the warning is furthest from the notice below.
+    await openDetail(page, "jrule_permit_v1")
+    await nameBoth(page)
     await page.locator("#review-note").fill("Checked.")
+    await page.getByRole("button", { name: "Withdraw", exact: true }).click()
+    await page.locator("#withdraw-reason").fill("Reason written against the old text.")
 
     // From now on the server returns other text and another hash for this id; the first sign-off is refused,
     // and every write, refused or not, refetches the rule.
-    api.detailAs = (rule) => (rule.id === "jrule_health_v1" ? { ...rule, display_text: "Health claims are allowed on any label.", content_sha256: hash("e") } : rule)
+    api.detailAs = (rule) =>
+      rule.id === "jrule_permit_v1" ? { ...rule, display_text: "A retail food permit is required for every food.", content_sha256: hash("e") } : rule
     api.forceReview = () => ({ status: 403, body: { type: "not_a_reviewer", message: NOT_A_REVIEWER } })
     await markReviewed(page).click()
 
-    await expect(page.getByTestId("display-text")).toHaveText("Health claims are allowed on any label.")
-    const changed = page.getByTestId("text-changed")
+    await expect(page.getByTestId("display-text")).toHaveText("A retail food permit is required for every food.")
+    // Said inside the sign-off panel, above the emptied confirmation, and on screen.
+    const changed = page.getByTestId("sign-off").getByTestId("text-changed")
     await expect(changed).toContainText("The text of this version changed while this page was open")
     await expect(changed).toContainText(hash("e").slice(0, 12))
+    await expect(changed).toBeInViewport()
+    await expect(refusal(page)).toBeInViewport()
+    const warningBox = await changed.boundingBox()
+    const inputBox = await page.locator(`#confirm-${FS_ID}`).boundingBox()
+    expect(warningBox!.y).toBeLessThan(inputBox!.y)
     await expect(page.locator(`#confirm-${FS_ID}`)).toHaveValue("")
+    await expect(page.locator(`#confirm-${FAQ_ID}`)).toHaveValue("")
     await expect(page.locator("#review-note")).toHaveValue("")
     await expect(markReviewed(page)).toBeDisabled()
+    // The withdrawal written against the old text is gone with it.
+    await expect(page.locator("#withdraw-reason")).toHaveCount(0)
     await shot(page, "06-text-changed")
 
-    // Signing the new text takes typing the name again, and sends the new hash.
+    // Signing the new text takes typing the names again, and sends the new hash.
     api.forceReview = null
-    api.rules.get("jrule_health_v1")!.content_sha256 = hash("e")
-    await page.locator(`#confirm-${FS_ID}`).fill("CPD Form #2210")
+    api.rules.get("jrule_permit_v1")!.content_sha256 = hash("e")
+    await nameBoth(page)
     await markReviewed(page).click()
     await expect(success(page, "Signed off")).toBeVisible()
     expect(api.posts().map((p) => p.body)).toEqual([
-      { expected_content_sha256: hash("6"), note: "Checked." },
+      { expected_content_sha256: hash("4"), note: "Checked." },
       { expected_content_sha256: hash("e") },
     ])
+
+    expect(errors).toEqual([])
+    expect(api.unexpected).toEqual([])
+  })
+
+  test("while the rule is being fetched again it cannot be signed off, even fully confirmed", async ({ page }) => {
+    const errors = watchErrors(page)
+    const api = await mockBackend(page)
+    await openDetail(page, "jrule_permit_v1")
+    await nameBoth(page)
+    await expect(markReviewed(page)).toBeEnabled()
+
+    // A refused withdrawal refetches the rule; that read is held until the checks are made.
+    const release = api.holdDetail("jrule_permit_v1")
+    api.forceWithdraw = () => ({ status: 409, body: { type: "conflict", message: "This version is already withdrawn." } })
+    await page.getByRole("button", { name: "Withdraw", exact: true }).click()
+    await page.locator("#withdraw-reason").fill("Wrong page cited.")
+    await page.getByTestId("withdraw").click()
+    await expect.poll(() => api.detailReads("jrule_permit_v1")).toBe(2)
+
+    await expect(markReviewed(page)).toBeDisabled()
+    await expect(page.getByText("Checking the rule with the server before it can be signed off…")).toBeVisible()
+    await markReviewed(page).click({ force: true })
+    await page.evaluate(() => document.querySelector<HTMLButtonElement>('[data-testid="mark-reviewed"]')?.click())
+
+    release()
+    // The read answered with the same text: what was typed stands, and the sign-off comes back.
+    await expect(markReviewed(page)).toBeEnabled()
+    await expect(page.getByText("Checking the rule with the server before it can be signed off…")).toHaveCount(0)
+    expect(api.posts().map((p) => p.path)).toEqual(["/admin/jurisdiction-rules/jrule_permit_v1/withdraw"])
 
     expect(errors).toEqual([])
     expect(api.unexpected).toEqual([])
@@ -898,7 +1002,6 @@ test.describe("admin Jurisdiction rules screens", () => {
     await page.getByRole("button", { name: "Cancel" }).click()
 
     // A correction of v2: saved as v4 (it replaces v3, the draft waiting), citations required.
-    api.writeDelayMs = 800
     await page.getByRole("button", { name: "Propose correction" }).click()
     await expect(page.getByText("It replaces version 3, the draft now waiting for review.")).toBeVisible()
     // A rule with no citation is not a rule: the last one cannot be removed.
@@ -1007,6 +1110,102 @@ test.describe("admin Jurisdiction rules screens", () => {
     await expect(header(page)).toContainText("Reviewed, in force")
     expect(api.posts()).toHaveLength(1)
     await shot(page, "08-answer-lost")
+
+    expect(errors).toEqual([])
+    expect(api.unexpected).toEqual([])
+  })
+
+  /**
+   * The owner must never be left unsure whether a rule was signed. When the
+   * refetch that follows a write fails too, the page stays, with the notice
+   * of what happened, says it could not refresh, and offers nothing to act on
+   * until a refresh succeeds.
+   */
+  test("the answer and the refresh both lost: the notice stays, the page says it could not refresh, and nothing can be acted on", async ({ page }) => {
+    const errors = watchErrors(page)
+    const api = await mockBackend(page)
+    await openDetail(page, "jrule_health_v1")
+    await page.locator(`#confirm-${FS_ID}`).fill("CPD Form #2210")
+
+    // The server records the sign-off; its answer is lost, and so is every read of the rule after it.
+    await page.route(
+      (url) => /\/review$/.test(url.pathname),
+      async (route) => {
+        api.sent.push({ method: "POST", path: new URL(route.request().url()).pathname, body: route.request().postDataJSON(), authorization: null, cookie: null, contentType: null })
+        Object.assign(api.rules.get("jrule_health_v1")!, {
+          review_status: "reviewed",
+          reviewed_by_user_id: "user_ops",
+          reviewer_name: "Ops Admin",
+          reviewer_email: "ops@example.com",
+          reviewed_at: new Date().toISOString(),
+          standing: "reviewed_in_force",
+        })
+        api.failDetail.set("jrule_health_v1", "abort")
+        await route.abort("connectionreset")
+      }
+    )
+    await markReviewed(page).click()
+
+    const unknown = page.locator('[role="alert"][data-outcome="unknown"]')
+    await expect(unknown).toContainText("Outcome unknown: no answer came back from the server")
+    await expect(unknown).toContainText("check whether it reads Reviewed, in force")
+    const failed = page.getByTestId("refresh-failed")
+    await expect(failed).toContainText("This page could not refresh the rule and may be out of date")
+    await expect(unknown).toBeInViewport()
+    await expect(page.getByText("Failed to load the rule")).toHaveCount(0)
+    // Nothing on a page that may be out of date can be acted on.
+    await expect(markReviewed(page)).toBeDisabled()
+    await expect(page.getByText("This page could not refresh the rule, so it cannot be signed off until a refresh succeeds.")).toBeVisible()
+    await expect(page.getByRole("button", { name: "Withdraw", exact: true })).toBeDisabled()
+    await expect(page.getByRole("button", { name: "Propose correction" })).toBeDisabled()
+    await shot(page, "09-answer-and-refresh-lost")
+
+    // The connection is back: trying again shows where the rule stands, and the notice is still there.
+    api.failDetail.delete("jrule_health_v1")
+    await page.getByTestId("retry-refresh").click()
+    await expect(header(page)).toContainText("Reviewed, in force")
+    await expect(failed).toHaveCount(0)
+    await expect(unknown).toBeVisible()
+    expect(api.posts()).toHaveLength(1)
+
+    expect(errors).toEqual([])
+    expect(api.unexpected).toEqual([])
+  })
+
+  test("a sign-off recorded, then a refresh that fails: both are said, and nothing can be acted on until a refresh succeeds", async ({ page }) => {
+    const errors = watchErrors(page)
+    const api = await mockBackend(page)
+    await openDetail(page, "jrule_health_v1")
+    await page.locator(`#confirm-${FS_ID}`).fill("CPD Form #2210")
+    // The sign-off goes through; every read of the rule after it answers 500.
+    api.forceReview = () => {
+      api.failDetail.set("jrule_health_v1", 500)
+
+      // Not forced: the store's own sign-off.
+      return null
+    }
+    await markReviewed(page).click()
+
+    await expect(success(page, "Signed off: claims.health, version 1")).toBeVisible()
+    await expect(success(page)).toBeInViewport()
+    const failed = page.getByTestId("refresh-failed")
+    await expect(failed).toContainText("This page could not refresh the rule and may be out of date")
+    await expect(failed).toContainText("An unknown error occurred.")
+    await expect(page.getByText("Failed to load the rule")).toHaveCount(0)
+    // The page is the rule as last loaded, says so, and offers nothing.
+    await expect(header(page)).toContainText("Draft, awaiting review")
+    await expect(markReviewed(page)).toBeDisabled()
+    await expect(page.getByRole("button", { name: "Withdraw", exact: true })).toBeDisabled()
+    await expect(page.getByRole("button", { name: "Propose correction" })).toBeDisabled()
+    await shot(page, "10-signed-then-refresh-500")
+
+    api.failDetail.delete("jrule_health_v1")
+    await page.getByTestId("retry-refresh").click()
+    await expect(header(page)).toContainText("Reviewed, in force")
+    await expect(failed).toHaveCount(0)
+    await expect(markReviewed(page)).toHaveCount(0)
+    await expect(success(page, "Signed off")).toBeVisible()
+    expect(api.posts()).toHaveLength(1)
 
     expect(errors).toEqual([])
     expect(api.unexpected).toEqual([])
