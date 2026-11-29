@@ -106,6 +106,9 @@ type Obj = Record<string, unknown>
 const asObj = (value: unknown): Obj => (value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : {})
 const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
 const filled = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
+/** Whether `key` is one of `table`'s own keys: never an inherited name such as "toString" or "constructor". */
+const ownKey = (table: object, key: unknown): key is string =>
+  typeof key === "string" && Object.prototype.hasOwnProperty.call(table, key)
 
 /** The rule a seller is shown for `key`: reviewed, or a draft (marked). Null when the view has none. */
 export function ruleFor(view: CottageFoodRuleView | undefined, key: string): CottageFoodRule | null {
@@ -143,7 +146,7 @@ export function statementTextOf(rule: CottageFoodRule | null): string | null {
 /** The label line a producer-identity rule offers in place of the name and address, or null when it offers none. */
 export function idLineLabelOf(rule: CottageFoodRule | null): string | null {
   for (const option of asArray(asObj(rule?.value).one_of)) {
-    if (typeof option === "string" && option in ID_LINE_LABELS) return ID_LINE_LABELS[option]
+    if (ownKey(ID_LINE_LABELS, option)) return ID_LINE_LABELS[option]
   }
   return null
 }
@@ -173,6 +176,25 @@ export type LabelRuleSnapshot = {
 export type LabelProfileFields = {
   label_identity?: string | null
   registration_id?: string | null
+  label_disclosure_text?: string | null
+  label_business_name?: string | null
+  label_address?: string | null
+  permit_number?: string | null
+}
+
+/**
+ * The profile lines a label copies when it is made and again on a refresh,
+ * as the label's columns. The one place they are mapped: the service writes
+ * these (`labelSnapshotFields`), and `labelDrift` composes what a refresh
+ * would print from them.
+ */
+export function labelProfileLines(profile: LabelProfileFields | null | undefined) {
+  return {
+    disclosure_text_snapshot: profile?.label_disclosure_text ?? null,
+    business_name_snapshot: profile?.label_business_name ?? null,
+    address_snapshot: profile?.label_address ?? null,
+    permit_number_snapshot: profile?.permit_number ?? null,
+  }
 }
 
 /**
@@ -229,7 +251,7 @@ export function ingredientNames(label: LabelFields): string[] {
 }
 
 export function allergenKeys(label: LabelFields): MajorAllergen[] {
-  return asArray(label.allergens).filter((a): a is MajorAllergen => typeof a === "string" && a in ALLERGEN_LABELS)
+  return asArray(label.allergens).filter((a): a is MajorAllergen => ownKey(ALLERGEN_LABELS, a))
 }
 
 /** The seller's own detail for each allergen (`{ tree_nuts: ["pecans"] }`), cleaned: known keys, text only. */
@@ -243,11 +265,52 @@ export function allergenDetailsOf(label: LabelFields): Partial<Record<MajorAller
   return out
 }
 
-/** A stored snapshot, or null for a label made before rules were read (or with the flag off). */
+const COVERAGES: readonly string[] = ["not_covered", "draft", "covered", "withdrawn", "unavailable"]
+const REVIEW_STATUSES: readonly string[] = ["draft", "reviewed"]
+const textOrNull = (value: unknown) => value === null || typeof value === "string"
+const isVersion = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value > 0
+
+/** Every part of a stored snapshot composition and drift read, in the shape `takeLabelRuleSnapshot` writes. */
+function wellFormedSnapshot(value: unknown): value is LabelRuleSnapshot {
+  const snap = asObj(value)
+  const jurisdiction = asObj(snap.jurisdiction)
+  const identity = asObj(snap.identity)
+  const statement = snap.statement
+  return (
+    typeof snap.taken_at === "string" &&
+    Array.isArray(snap.rules) &&
+    snap.rules.every((rule) => {
+      const r = asObj(rule)
+      return (
+        typeof r.rule_key === "string" &&
+        typeof r.rule_id === "string" &&
+        isVersion(r.version) &&
+        REVIEW_STATUSES.includes(r.review_status as string) &&
+        typeof r.content_sha256 === "string"
+      )
+    }) &&
+    textOrNull(jurisdiction.code) &&
+    textOrNull(jurisdiction.name) &&
+    COVERAGES.includes(jurisdiction.coverage as string) &&
+    (statement === null ||
+      (typeof asObj(statement).text === "string" &&
+        typeof asObj(statement).rule_id === "string" &&
+        isVersion(asObj(statement).version))) &&
+    typeof snap.permit_line === "boolean" &&
+    (LABEL_IDENTITIES as readonly string[]).includes(identity.printed as string) &&
+    textOrNull(identity.id_line_label)
+  )
+}
+
+/**
+ * A stored snapshot, or null: for a label made before rules were read (or
+ * with the flag off), and for one whose stored snapshot is not the shape
+ * `takeLabelRuleSnapshot` writes (written around the routes, or by some later
+ * version). A malformed snapshot is read as none, never a 500: the label then
+ * composes from its own columns, as one made before Phase 6 does.
+ */
 export function ruleSnapshotOf(label: LabelFields): LabelRuleSnapshot | null {
-  const snap = asObj(label.rule_snapshot)
-  if (!Array.isArray(snap.rules) || typeof snap.taken_at !== "string") return null
-  return snap as unknown as LabelRuleSnapshot
+  return wellFormedSnapshot(label.rule_snapshot) ? label.rule_snapshot : null
 }
 
 const sameWords = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim()
@@ -417,13 +480,26 @@ export function labelDrift(label: LabelFields, snapshot: LabelRuleSnapshot | nul
   for (const rule of view.rules) {
     if (!before.has(rule.rule_key)) changes.push({ rule_key: rule.rule_key, made_under: null, now: refOf(rule), change: "added" })
   }
+  // What a refresh would print: the profile lines it would copy
+  // (`labelProfileLines`, the ID), with the snapshot it would take.
   const asPrinted = composeLabelLines(label, snapshot).join("\n")
-  const refreshed = composeLabelLines(label, takeLabelRuleSnapshot(view, profile, now)).join("\n")
+  const refreshedLabel: LabelFields = {
+    ...label,
+    ...labelProfileLines(profile),
+    registration_id_snapshot: profile?.registration_id ?? null,
+  }
+  const refreshed = composeLabelLines(refreshedLabel, takeLabelRuleSnapshot(view, profile, now)).join("\n")
   return {
     made_under: snapshot ? { taken_at: snapshot.taken_at, coverage: snapshot.jurisdiction.coverage } : null,
+    /** Whether a rule has moved since the label was made. A profile edit is not a rule change: see the next key. */
     changed: changes.length > 0,
     changes,
-    /** Whether refreshing the label's snapshot now would change what it prints. */
+    /**
+     * Whether refreshing the label now would change what it prints: a rule's
+     * new version or withdrawal, or a profile edit a refresh would copy (the
+     * name, the address, the ID or the choice to print it, the seller's own
+     * wording, the permit number).
+     */
     printed_text_would_change: asPrinted !== refreshed,
   }
 }

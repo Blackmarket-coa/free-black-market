@@ -39,6 +39,7 @@ import {
   composeLabelLines,
   ingredientNames,
   labelDrift,
+  labelProfileLines,
   missingFromLabel,
   ruleAdvisories,
   ruleNote,
@@ -94,10 +95,26 @@ export interface ExpiryView {
   days_until: number | null
   /**
    * The calendar date the expiry stands for (`YYYY-MM-DD`). Only when the
-   * caller passed a rule view (FF_PLATES_V1 on), where `days_until` counts
-   * calendar days from today in the seller's timezone to this date.
+   * caller asked for `expiryAsDate` (FF_PLATES_V1 on), where `days_until`
+   * counts calendar days from today in the seller's timezone to this date.
    */
   expires_on?: string | null
+}
+
+/**
+ * How a caller wants the snapshot read, apart from the rules.
+ *
+ * `expiryAsDate` (Plates pilot, Phase 6): read the permit and food-handler
+ * expiry as dates, counted in calendar days in the seller's timezone. Every
+ * caller passes FF_PLATES_V1 here (the vendor compliance route, the botanical
+ * compliance overview and the vendor-quest substrate), so with the flag on
+ * they all count one way and with it off they all answer what they did
+ * before Phase 6. It is separate from the rule view because the count has
+ * nothing to do with a state's rules: a caller that reads no rules still has
+ * to agree with the dashboard.
+ */
+export interface ComplianceReadOptions {
+  expiryAsDate?: boolean
 }
 
 export interface MeterView {
@@ -445,19 +462,24 @@ class CottageFoodModuleService extends MedusaService({
    *
    * `ruleView` is the seller's view of their state's rules (Plates pilot,
    * Phase 6), passed by a caller that has built one (the vendor compliance
-   * route, with FF_PLATES_V1 on). Without it the snapshot is what it was
-   * before Phase 6, field for field. With it:
-   *  - expiry dates are read as dates: `days_until` is calendar days from
-   *    today in the seller's timezone to the date the seller entered, and the
-   *    permit is expired the day after that date, not on its eve;
-   *  - `advisories` add what the rules say about the seller's declarations;
-   *  - `jurisdiction` and `rule_notes` are added.
-   * Nothing a rule says changes a meter or refuses anything.
+   * route, with FF_PLATES_V1 on). With it `advisories` add what the rules
+   * say about the seller's declarations, and `jurisdiction` and `rule_notes`
+   * are added.
+   *
+   * `options.expiryAsDate` (FF_PLATES_V1, passed by every caller) reads the
+   * expiry dates as dates: `days_until` is calendar days from today in the
+   * seller's timezone to the date the seller entered, the permit is expired
+   * the day after that date rather than on its eve, and `expires_on` is
+   * added.
+   *
+   * With neither, the snapshot is what it was before Phase 6, field for
+   * field. Nothing a rule says changes a meter or refuses anything.
    */
   async getComplianceSnapshot(
     sellerId: string,
     now: Date = new Date(),
-    ruleView?: CottageFoodRuleView
+    ruleView?: CottageFoodRuleView,
+    options: ComplianceReadOptions = {}
   ): Promise<ComplianceSnapshot> {
     const profile = await this.getProfileForSeller(sellerId)
 
@@ -478,9 +500,11 @@ class CottageFoodModuleService extends MedusaService({
         food_handler: { status: "unset", expires_at: null, days_until: null },
         advisories: [],
       }
-      if (ruleView) {
+      if (options.expiryAsDate) {
         empty.permit.expires_on = null
         empty.food_handler.expires_on = null
+      }
+      if (ruleView) {
         empty.jurisdiction = { ...ruleView.jurisdiction }
         empty.rule_notes = { annual_cap: ruleNote(ruleView, RULE_KEYS.annualCap), food_handler: ruleNote(ruleView, RULE_KEYS.foodHandler) }
       }
@@ -543,10 +567,10 @@ class CottageFoodModuleService extends MedusaService({
       }
     }
 
-    const permit = ruleView
+    const permit = options.expiryAsDate
       ? expiryOnDate(profile.permit_expires_at, now, tz)
       : expiryView(profile.permit_expires_at, now)
-    const foodHandler = ruleView
+    const foodHandler = options.expiryAsDate
       ? expiryOnDate(profile.food_handler_expires_at, now, tz)
       : expiryView(profile.food_handler_expires_at, now)
     const tracksMeals =
@@ -631,12 +655,7 @@ class CottageFoodModuleService extends MedusaService({
     now: Date = new Date()
   ): Promise<Record<string, unknown>> {
     const profile = await this.getProfileForSeller(sellerId)
-    const fields: Record<string, unknown> = {
-      disclosure_text_snapshot: profile?.label_disclosure_text ?? null,
-      business_name_snapshot: profile?.label_business_name ?? null,
-      address_snapshot: profile?.label_address ?? null,
-      permit_number_snapshot: profile?.permit_number ?? null,
-    }
+    const fields: Record<string, unknown> = { ...labelProfileLines(profile) }
     if (ruleView) {
       fields.registration_id_snapshot = profile?.registration_id ?? null
       fields.jurisdiction_code_snapshot = profile?.jurisdiction_code ?? null
@@ -725,8 +744,8 @@ function expiryView(
 }
 
 /**
- * Expiry read as a date (Plates pilot, Phase 6), for callers that pass a rule
- * view. The stored value is the date the seller entered (a date-only value is
+ * Expiry read as a date (Plates pilot, Phase 6), for callers that pass
+ * `expiryAsDate` (FF_PLATES_V1 on). The stored value is the date the seller entered (a date-only value is
  * stored at UTC midnight, `expiryDateOf`); today is the date it is now in the
  * seller's timezone. A permit that expires on December 1 has 0 days left all
  * of December 1, wherever the seller is, and is expired from December 2. A

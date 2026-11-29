@@ -42,6 +42,7 @@ export default Module(COTTAGE_FOOD_MODULE, {
 
 export * from "./models"
 export type {
+  ComplianceReadOptions,
   ComplianceSnapshot,
   ExpiryView,
   MeterView,

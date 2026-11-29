@@ -390,3 +390,98 @@ describe("what a buyer is shown reads reviewed rules only, whatever view it is h
     expect(reviewedNoPermit(scView(["label.statement"], "seller"))).toBe(false)
   })
 })
+
+describe("after review: the ID line, drift from a profile edit, a stored snapshot that is not well formed", () => {
+  it("a draft identity rule never offers the ID line: the label prints the address, as declared", async () => {
+    const profile = scProfile({ registration_id: "HBF-SECRET", label_identity: "registration_id" })
+    for (const view of [scView("none"), scView(["label.statement", "permit.retail_food_permit"])]) {
+      const { svc, labels } = service([profile])
+      const label = (await svc.createLabelForSeller("sel_sc", { ...PRALINES }, view, NOW)) as Row
+      const rendered: Row = await svc.renderLabel(label.id, view, NOW)
+      expect(rendered.text).not.toContain("HBF-SECRET")
+      expect(rendered.text).not.toMatch(/ID number/)
+      expect(rendered.text).toContain("12 King St, Charleston SC")
+      expect(labels[0].rule_snapshot.identity).toEqual({ printed: "name_address", id_line_label: null })
+      // The ID is still copied onto the label, for a refresh once the rule is reviewed.
+      expect(labels[0].registration_id_snapshot).toBe("HBF-SECRET")
+    }
+  })
+
+  it("drift says a refresh would change the text when the profile lines it copies have changed, and the refresh prints them", async () => {
+    const profiles = [scProfile()]
+    const { svc } = service(profiles)
+    const label = (await svc.createLabelForSeller("sel_sc", { ...PRALINES }, scView("all"), NOW)) as Row
+    const unchanged: Row = await svc.renderLabel(label.id, scView("all"), NOW)
+    expect(unchanged.drift).toEqual(expect.objectContaining({ changed: false, printed_text_would_change: false }))
+
+    const edits: Row[] = [
+      { label_business_name: "New Pantry" },
+      { label_address: "99 Meeting St" },
+      { registration_id: "HBF-NEW", label_identity: "registration_id" },
+      { label_disclosure_text: "New own words." },
+    ]
+    for (const edit of edits) {
+      Object.assign(profiles[0], scProfile(), edit)
+      const rendered: Row = await svc.renderLabel(label.id, scView("all"), NOW)
+      // No rule moved; the profile did, and a refresh would print it.
+      expect(rendered.drift.changed).toBe(false)
+      expect(rendered.drift.printed_text_would_change).toBe(true)
+      // The label itself still reads as printed.
+      expect(rendered.text).toBe(unchanged.text)
+    }
+
+    // All at once: the refresh prints exactly what drift said it would differ by.
+    Object.assign(profiles[0], ...edits)
+    const fields = await svc.labelSnapshotFields("sel_sc", scView("all"), NOW)
+    const refreshed = composeLabelLines({ ...label, ...fields } as LabelFields, fields.rule_snapshot as never)
+    expect(refreshed.slice(4)).toEqual(["New Pantry", "SCDA Home-based Food ID number: HBF-NEW", "New own words.", STATEMENT])
+    // A permit number is not printed for South Carolina, so changing it changes nothing a refresh would print.
+    Object.assign(profiles[0], scProfile(), { permit_number: "CHANGED" })
+    expect(((await svc.renderLabel(label.id, scView("all"), NOW)) as Row).drift.printed_text_would_change).toBe(false)
+  })
+
+  it("a stored snapshot that is not the shape the service writes is read as none: no throw, flag on or off", async () => {
+    const good = (await service([scProfile()]).svc.labelSnapshotFields("sel_sc", scView("all"), NOW)).rule_snapshot as Row
+    const broken: unknown[] = [
+      { ...good, identity: undefined },
+      { ...good, identity: { printed: "permit" } },
+      { ...good, identity: "name_address" },
+      { ...good, statement: { text: 5 } },
+      { ...good, statement: "PROCESSED" },
+      { ...good, permit_line: "no" },
+      { ...good, jurisdiction: null },
+      { ...good, jurisdiction: { code: "US-SC", coverage: "maybe" } },
+      { ...good, rules: [{ rule_key: "label.statement" }] },
+      { ...good, rules: "all" },
+      { ...good, taken_at: 7 },
+      [],
+      "snapshot",
+      42,
+    ]
+    for (const rule_snapshot of broken) {
+      const { svc } = service([scProfile({ permit_number: "9" })], [
+        { id: "odd", seller_id: "sel_sc", product_name: "Odd Jam", business_name_snapshot: "Lowcountry Pantry", permit_number_snapshot: "9", rule_snapshot },
+      ])
+      for (const view of [undefined, scView("all")]) {
+        const rendered: Row = await svc.renderLabel("odd", view, NOW)
+        expect(rendered.text).toBe("Odd Jam\nLowcountry Pantry\nPermit #9")
+        if (view) expect(rendered.drift.made_under).toBeNull()
+      }
+    }
+    // The well-formed one still reads.
+    const { svc } = service([scProfile()], [{ id: "ok", seller_id: "sel_sc", product_name: "Ok Jam", rule_snapshot: good }])
+    expect(((await svc.renderLabel("ok", undefined, NOW)) as Row).text).toBe(`Ok Jam\n${STATEMENT}`)
+  })
+
+  it("an inherited name is never an allergen or an ID token: own keys only", () => {
+    const label: LabelFields = { product_name: "Odd", allergens: ["toString", "constructor", "__proto__", "milk"] }
+    expect(composeLabelLines(label, null)).toEqual(["Odd", "CONTAINS: Milk."])
+    const view = scView("all")
+    const identity = view.rules.find((rule) => rule.rule_key === "label.producer_identity")!
+    identity.value = { one_of: ["toString", "hasOwnProperty", "constructor"] }
+    const { svc } = service([scProfile({ registration_id: "HBF-1", label_identity: "registration_id" })])
+    return svc.labelSnapshotFields("sel_sc", view, NOW).then((fields) => {
+      expect((fields.rule_snapshot as Row).identity).toEqual({ printed: "name_address", id_line_label: null })
+    })
+  })
+})

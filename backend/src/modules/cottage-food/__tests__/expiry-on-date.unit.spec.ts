@@ -4,10 +4,10 @@ import { notCovered } from "./sc-rule-view"
 
 /**
  * Expiry read as a date, in the seller's timezone (Plates pilot, Phase 6;
- * docs/PLATES_SC_PILOT_PLAN.md §1.10). Applies when the compliance route
- * passes a rule view, which is with FF_PLATES_V1 on (any state, covered or
- * not). Without a view the old arithmetic stands, pinned in
- * `no-rule-view-unchanged.unit.spec.ts`.
+ * docs/PLATES_SC_PILOT_PLAN.md §1.10). Applies when a caller asks for
+ * `expiryAsDate`, which every caller does with FF_PLATES_V1 on (any state,
+ * covered or not): `expiry-every-caller.unit.spec.ts` pins the three. Without
+ * it the old arithmetic stands, pinned in `no-rule-view-unchanged.unit.spec.ts`.
  *
  * The bug it fixes: a date-only "2026-12-01" is stored at UTC midnight, and
  * the old reading floored the milliseconds between that instant and now, so
@@ -23,7 +23,7 @@ function snapshotAt(profile: Row, iso: string) {
     listCottageFoodSalesEntries: async () => [],
     listCottageFoodLabels: async () => [],
   })
-  return svc.getComplianceSnapshot("sel_1", new Date(iso), notCovered())
+  return svc.getComplianceSnapshot("sel_1", new Date(iso), notCovered(), { expiryAsDate: true })
 }
 
 const profile = (timezone: string, permit: string, overrides: Row = {}): Row => ({
