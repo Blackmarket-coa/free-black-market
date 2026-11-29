@@ -368,3 +368,31 @@ html[data-blackout-night] body {
     0 0 0 1px rgba(var(--border-primary)),
     0 4px 16px rgba(22, 68, 41, 0.12);
 }
+
+/*
+ * Inside the card, the other classes of @medusajs/ui's that do not exist
+ * here: the icon beside the text rather than above it, in its variant's
+ * colour rather than black, and a title that reads as one over a smaller
+ * description (measured in a browser in review, 288 x 69 at 360 px wide).
+ */
+[data-sonner-toast] > .bg-ui-bg-component .grid-cols-\[20px_1fr\] {
+  grid-template-columns: 20px 1fr;
+  column-gap: 0.5rem;
+}
+[data-sonner-toast] > .bg-ui-bg-component .txt-compact-small-plus {
+  font-weight: 600;
+}
+[data-sonner-toast] > .bg-ui-bg-component .txt-small {
+  font-size: 0.875rem;
+  color: rgba(var(--content-secondary));
+}
+[data-sonner-toast] > .bg-ui-bg-component .text-ui-tag-red-icon {
+  color: rgba(var(--content-negative-primary));
+}
+[data-sonner-toast] > .bg-ui-bg-component .text-ui-tag-green-icon {
+  color: rgba(var(--content-positive-primary));
+}
+/* The helper's `info`. */
+[data-sonner-toast] > .bg-ui-bg-component .text-ui-tag-blue-icon {
+  color: rgba(var(--blue-600));
+}
