@@ -56,6 +56,8 @@ describe("the profile's jurisdiction_code decides nothing", () => {
       "modules/jurisdiction-rules/seeds/us-sc-home-based-food.ts",
       // The operator's script: prints the plan.
       "scripts/backfill-cottage-food-jurisdiction.ts",
+      // FF_PLATES_V1's note: the flag decides whether the vendor answers carry it. A comment.
+      "shared/feature-flags.ts",
     ])
   })
 
