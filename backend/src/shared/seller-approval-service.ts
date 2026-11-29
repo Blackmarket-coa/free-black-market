@@ -246,14 +246,22 @@ export function playbookAssignmentFor(data: SellerRequestData): {
 /**
  * Sanitizes input to prevent XSS and injection attacks
  * Removes HTML tags and trims whitespace
+ *
+ * The tag removal repeats until it changes nothing, and every angle bracket
+ * left is then removed, so the result holds neither `<` nor `>`. One pass
+ * already left nothing a second could match (after it, no `<` has a `>`
+ * anywhere to its right), so the output is what it was; the loop makes that
+ * hold by construction, not by argument (`sanitize-input.unit.spec.ts`).
  */
 export function sanitizeInput(input: string | undefined | null): string {
   if (!input) return ""
-  // Remove HTML tags and trim
-  return input
-    .replace(/<[^>]*>/g, "")
-    .replace(/[<>]/g, "")
-    .trim()
+  let stripped = input
+  let before: string
+  do {
+    before = stripped
+    stripped = stripped.replace(/<[^>]*>/g, "")
+  } while (stripped !== before)
+  return stripped.replace(/[<>]/g, "").trim()
 }
 
 /**

@@ -188,7 +188,7 @@ export const DashboardOnboarding = ({
                 description={step.description}
                 state={completionMap[step.key] || false}
                 link={step.to}
-                buttonLabel={step.title.replace("Set up", "Set Up").replace("Add", "Add")}
+                buttonLabel={step.title.replace("Set up", "Set Up")}
                 stepNumber={index + 1}
                 icon={IconComponent}
               />

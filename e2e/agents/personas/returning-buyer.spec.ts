@@ -30,6 +30,7 @@
  * sets it. Without the switch this journey stops at payment.
  */
 
+import { randomBytes, randomInt } from "crypto"
 import { existsSync } from "fs"
 import {
   test,
@@ -67,8 +68,8 @@ function makeThrowawayPassword(): string {
   const lower = "abcdefghijkmnpqrstuvwxyz"
   const digit = "23456789"
   const special = "!@#$%^&*" // exactly the set RegisterForm's zod regex accepts
-  const pick = (set: string) => set.charAt(Math.floor(Math.random() * set.length))
-  const seed = Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+  const pick = (set: string) => set.charAt(randomInt(set.length))
+  const seed = Date.now().toString(36) + randomBytes(3).toString("hex")
   // One of every required class up front, then fold in the time+random entropy.
   return pick(upper) + pick(lower) + pick(digit) + pick(special) + seed + pick(special) + pick(upper)
 }
