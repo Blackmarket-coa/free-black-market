@@ -69,9 +69,11 @@ decision 1: it is a reading of what the seller declared, not a rule.
   write, in the generated `createCottageFoodProfiles` and
   `updateCottageFoodProfiles` themselves (`jurisdiction.ts`), so a route, a
   script or a spec that writes a profile cannot skip it. A write that names
-  `state_code` carries the code with it; clearing the
-  state clears the code; a write that does not name the state leaves both. A
-  value a caller passes for it is dropped, and the vendor routes' allowlist
+  `state_code` carries the code with it; setting the state to null clears the
+  code; a write that does not name the state leaves both. (The vendor routes
+  turn a blank state into null before the service sees it; the service itself
+  stores a blank as typed, with a null code.) A value a caller passes for the
+  code is dropped, and the vendor routes' allowlist
   (`api/vendor/cottage-food/_helpers.ts`) never lets one through.
 - **Two saves at once.** The ORM writes only the columns that differ from the
   row it read, so two saves of one profile in flight together could leave one
@@ -89,10 +91,40 @@ decision 1: it is a reading of what the seller declared, not a rule.
 - **Shown behind `FF_PLATES_V1`.** With the flag off the profile, onboarding
   and compliance answers leave the key out, so they are what they were before
   the column existed. The code is stored either way.
-- **Older rows.** The migration adds the column and writes no row. Profiles
-  saved before it read null until an operator runs
+- **Older rows.** The migration adds the column and writes no row. A profile
+  saved before it reads null until its seller next saves it with a state named
+  (the panel names the state on every save), or until an operator runs
   `src/scripts/backfill-cottage-food-jurisdiction.ts` (a dry run unless given
-  `apply`), which sets `jurisdiction_code` and nothing else.
+  `apply`), which sets `jurisdiction_code` and nothing else. The dry run lists
+  each seller's text beside the code it would get; read it before `apply`.
+- **What it reads as a state.** One of the fifty states or DC, by ISO code,
+  postal code or name, and nothing looser: no county, address or misspelling.
+  Readings a person could dispute are pinned in
+  `__tests__/jurisdiction.unit.spec.ts` so that changing one is deliberate:
+  any two letters that are a postal code read as that state in any case (so
+  the words "ok", "in", "me", "hi", "la", "or" do, and so do the codes that are
+  also a country's, such as `CA`, `DE`, `IN`); "Georgia" is the state;
+  "Washington" is the state, never DC. The field is labelled "State". Later
+  phases should show the state's name beside its rules, so a seller sees what
+  their text was read as.
+- **Events.** A profile update emits
+  `cottageFoodModuleService.cottage-food-profile.updated` after its commit,
+  once per row, as the generated update did before the override; the override
+  carries the generated method's own decorators for that (`@InjectManager`,
+  `@EmitEvents`). Pinned on Postgres beside the generated method itself, shape
+  by shape. Nothing subscribes yet.
+- **The one way this can block a profile save.** The new code against a table
+  the migration never reached (measured): reads still answer 200, but a first
+  save, and any later save that names `state_code`, is answered 400 for the
+  missing column and writes nothing, and the panel names `state_code` on every
+  save, so every panel save fails.
+  `scripts/railway-start.js` starts the server even when `db:migrate` fails, so
+  after a deploy confirm the column is there
+  (`SELECT 1 FROM information_schema.columns WHERE table_name = 'cottage_food_profile' AND column_name = 'jurisdiction_code';`).
+  The migration itself holds ACCESS EXCLUSIVE on this table from its
+  `ADD COLUMN` through its index build, so reads wait as well as writes for
+  that long (measured by the review on 200,000 rows: 0.7 ms for the column,
+  53 ms for the index).
 
 ### Why manual sales entry matters
 

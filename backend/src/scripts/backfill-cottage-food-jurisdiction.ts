@@ -17,14 +17,27 @@ import { APPLY_OR_DRY_RUN, parseScriptArgs } from "../shared/exec-args"
  * the word `apply`; `dry-run` says the default out loud; anything else is
  * refused before anything is read (`shared/exec-args.ts`).
  *
+ * READ THE DRY RUN BEFORE `apply`. Each line shows the seller's own text
+ * beside the code it would get (`state_code "ok": null -> US-OK`), and the
+ * reading is literal: any two letters that are a postal code read as that
+ * state, in any case, so a seller who typed "ok", "in", "me" or "la" into the
+ * State field reads as Oklahoma, Indiana, Maine or Louisiana; "Georgia" is
+ * the state, and "Washington" is the state, never DC
+ * (`modules/cottage-food/__tests__/jurisdiction.unit.spec.ts` holds the
+ * list). A line that looks wrong is the seller's text to look at, not a
+ * reason to edit the code by hand: the next save of that profile derives it
+ * again from whatever the state then says.
+ *
  * It sets `jurisdiction_code` and nothing else: `state_code` stays exactly as
  * the seller typed it. A state that does not read as one of the fifty states
  * or DC (a county, a territory, another country, a misspelling) keeps a null
  * code and is listed, so someone can look at it; that is not a failure. A
  * second run writes nothing. Run it after the migration that adds the column
  * (`Migration20261129AddCottageFoodProfileJurisdictionCode`); the migration
- * writes no row itself. Until it runs, older profiles read null, which stops
- * nothing: no sale, listing or profile save depends on this column.
+ * writes no row itself. Until it runs, an older profile reads null until its
+ * seller next saves it with a state named, which derives the code on the
+ * spot. Null stops nothing: no sale, listing or profile save depends on what
+ * this column holds.
  */
 const shown = (state: string | null): string => (state === null ? "null" : JSON.stringify(state.slice(0, 80)))
 
