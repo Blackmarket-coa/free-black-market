@@ -57,6 +57,43 @@ mentioning cottage food.
 | `CottageFoodSalesEntry` | Append-only ledger. Refunds append a compensating negative entry rather than mutating history. Unique on `(source, source_id)` for platform orders. |
 | `CottageFoodLabel` | Per-product label. Producer/disclosure lines are **snapshotted** at creation so an already-printed label keeps reading as printed. |
 
+### `jurisdiction_code`: the seller's state, as a code
+
+`state_code` is the seller's own text ("SC", "South Carolina", "s.c."), kept
+as typed. `jurisdiction_code` is the same state as an ISO 3166-2 code
+(`US-SC`), so a later Plates phase can look a state's rules up without reading
+free text again (`docs/PLATES_SC_PILOT_PLAN.md`, Phase 4). It does not change
+decision 1: it is a reading of what the seller declared, not a rule.
+
+- **Derived, never declared.** The module service derives it on every profile
+  write, in the generated `createCottageFoodProfiles` and
+  `updateCottageFoodProfiles` themselves (`jurisdiction.ts`), so a route, a
+  script or a spec that writes a profile cannot skip it. A write that names
+  `state_code` carries the code with it; clearing the
+  state clears the code; a write that does not name the state leaves both. A
+  value a caller passes for it is dropped, and the vendor routes' allowlist
+  (`api/vendor/cottage-food/_helpers.ts`) never lets one through.
+- **Two saves at once.** The ORM writes only the columns that differ from the
+  row it read, so two saves of one profile in flight together could leave one
+  save's state beside the other's code. An id-keyed update that names a state
+  therefore takes the row's lock before the ORM reads it (measured on Postgres
+  with the lock removed: `("South Carolina", US-NC)`). The `{ selector, data }`
+  form of the generated update derives the code but is not serialised this
+  way; nothing calls it for profiles.
+- **Null is normal.** Text that does not read as one of the fifty states or DC
+  (a county, a territory, another country, a misspelling, nothing) saves with a
+  null code. Nothing fails, and the seller's text is kept.
+- **Information only.** Nothing reads the column to allow or refuse anything,
+  and in Phase 4 nothing reads it at all
+  (`__tests__/jurisdiction-information-only.unit.spec.ts` holds the list).
+- **Shown behind `FF_PLATES_V1`.** With the flag off the profile, onboarding
+  and compliance answers leave the key out, so they are what they were before
+  the column existed. The code is stored either way.
+- **Older rows.** The migration adds the column and writes no row. Profiles
+  saved before it read null until an operator runs
+  `src/scripts/backfill-cottage-food-jurisdiction.ts` (a dry run unless given
+  `apply`), which sets `jurisdiction_code` and nothing else.
+
 ### Why manual sales entry matters
 
 A cottage food seller's farmers-market and cash sales count toward the same cap

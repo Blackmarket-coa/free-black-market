@@ -254,6 +254,12 @@ The FAQ page 2 exemption list is recorded in the FAQ's source note as a differen
 - `backend/src/api/vendor/cottage-food/_helpers.ts`: on write, derive the code from `state_code` with `normalizeUsJurisdiction`, and keep `state_code` as the seller typed it.
 - An operator-run backfill script, `src/scripts/backfill-cottage-food-jurisdiction.ts`.
 
+**As built (2026-11-29), where it differs from the list above**
+- The derivation is in the module service, not in `_helpers.ts`: `cottage-food/service.ts` overrides the generated `createCottageFoodProfiles` and `updateCottageFoodProfiles` (rule in `cottage-food/jurisdiction.ts`). A route helper covers only the routes that call it; other writers call the generated methods directly (`vendor-store-keying.spec.ts` does). `_helpers.ts` keeps the code off the body allowlist, and the service drops a passed-in value as well.
+- An id-keyed update that names a state locks the row before the ORM reads it. The ORM writes only the columns that differ from what it read, so without the lock two saves of one profile at once left one save's state beside the other's code (measured on Postgres).
+- The backfill is a service method, `backfillJurisdictionCodes`, which the script calls: the service is then the only writer of the column.
+- The vendor profile, onboarding and compliance responses carry `jurisdiction_code` only with `FF_PLATES_V1` on (section 2: with the flag off those responses are what they were). The code is derived and stored whatever the flag says.
+
 **Tests**
 - A unit test of the derivation.
 - An HTTP backfill spec: idempotent, an unparseable state stays null, `state_code` is untouched.
