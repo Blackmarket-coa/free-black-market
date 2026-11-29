@@ -16,6 +16,13 @@ import { toast as uiToast } from "@medusajs/ui"
 
 type ToastInput = { description?: string; title: string }
 
+/**
+ * How long an error stays, in milliseconds. Sonner's default, 4000, gave a
+ * title and a sentence about 4.5 seconds (measured in review), short for
+ * reading why something failed. The others keep the default.
+ */
+export const ERROR_TOAST_DURATION = 8000
+
 export const toast = {
   info: ({ description, title }: ToastInput) => {
     uiToast.info(title, { description })
@@ -24,6 +31,6 @@ export const toast = {
     uiToast.success(title, { description })
   },
   error: ({ description, title }: ToastInput) => {
-    uiToast.error(title, { description })
+    uiToast.error(title, { description, duration: ERROR_TOAST_DURATION })
   },
 }
