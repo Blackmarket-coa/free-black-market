@@ -1,12 +1,31 @@
 import { sanitizeInput } from "../seller-approval-service"
 
-/** The function as it was before the tag removal was made to repeat. */
+/**
+ * What the function answered before its tag removal repeated: one pass, left
+ * to right, that drops each "<" through the next ">", then any angle bracket
+ * left, then trims. Written as a scan, so the single-pass replacement is not
+ * kept in the source as a pattern to copy.
+ */
 function onePass(input: string | undefined | null): string {
   if (!input) return ""
-  return input
-    .replace(/<[^>]*>/g, "")
-    .replace(/[<>]/g, "")
-    .trim()
+  let withoutTags = ""
+  let i = 0
+  while (i < input.length) {
+    if (input[i] === "<") {
+      const close = input.indexOf(">", i + 1)
+      if (close !== -1) {
+        i = close + 1
+        continue
+      }
+    }
+    withoutTags += input[i]
+    i += 1
+  }
+  let withoutBrackets = ""
+  for (const ch of withoutTags) {
+    if (ch !== "<" && ch !== ">") withoutBrackets += ch
+  }
+  return withoutBrackets.trim()
 }
 
 describe("sanitizeInput", () => {

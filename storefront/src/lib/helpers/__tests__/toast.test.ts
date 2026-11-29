@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -82,9 +82,11 @@ describe("toast", () => {
 
     const mounts: string[] = []
     const walk = (dir: string) => {
-      for (const name of readdirSync(dir)) {
+      // The entry says what it is, so no path is checked and then read.
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const name = entry.name
         const file = path.join(dir, name)
-        if (statSync(file).isDirectory()) {
+        if (entry.isDirectory()) {
           if (name !== "__tests__") walk(file)
         } else if (/\.tsx$/.test(name) && !/\.(test|spec|stories)\.tsx$/.test(name)) {
           const count = readFileSync(file, "utf8").match(/<Toaster\b/g)?.length ?? 0
