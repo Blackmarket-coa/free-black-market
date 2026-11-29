@@ -109,15 +109,33 @@ const innerOf = (html: string, testId: string) => {
   return html.slice(start, html.indexOf(`</${name}>`, start))
 }
 
+/**
+ * The markup taken out, by one left-to-right scan: everything from a `<` to
+ * the next `>` is dropped. (React's server output escapes `<` in text, so
+ * every `<` left in the string opens a tag.)
+ */
+const withoutTags = (html: string) => {
+  let out = ""
+  let inTag = false
+  for (const ch of html) {
+    if (inTag) {
+      if (ch === ">") inTag = false
+    } else if (ch === "<") {
+      inTag = true
+    } else {
+      out += ch
+    }
+  }
+
+  return out
+}
+
+/** The five entities React's server output writes, decoded in a single pass. */
+const ENTITIES: Record<string, string> = { "#x27": "'", quot: '"', amp: "&", lt: "<", gt: ">" }
+
 /** Text with the markup taken out and entities decoded, for reading sentences across tags. */
 const textOf = (html: string) =>
-  html
-    .replace(/<[^>]+>/g, "")
-    .replace(/&#x27;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
+  withoutTags(html).replace(/&(#x27|quot|amp|lt|gt);/g, (_entity, name: string) => ENTITIES[name])
 
 describe("the list", () => {
   it("groups by state and program and shows coverage", () => {
