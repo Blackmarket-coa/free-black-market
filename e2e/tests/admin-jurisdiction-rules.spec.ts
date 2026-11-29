@@ -879,55 +879,59 @@ test.describe("admin Jurisdiction rules screens", () => {
    * in the database. The page must not let a confirmation typed against one
    * text sign another.
    */
-  test("the same version coming back with other text clears the confirmation and any open form, and says so in view", async ({ page }) => {
-    const errors = watchErrors(page)
-    const api = await mockBackend(page)
-    // Two cited documents: the tallest sign-off panel, where the warning is furthest from the notice below.
-    await openDetail(page, "jrule_permit_v1")
-    await nameBoth(page)
-    await page.locator("#review-note").fill("Checked.")
-    await page.getByRole("button", { name: "Withdraw", exact: true }).click()
-    await page.locator("#withdraw-reason").fill("Reason written against the old text.")
+  // At the spec's 1280x900 and at a laptop's 1280x720, where a notice that centred itself pushed the warning off the top.
+  for (const height of [900, 720]) {
+    test(`the same version coming back with other text clears the confirmation and any open form, and says so in view (1280x${height})`, async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height })
+      const errors = watchErrors(page)
+      const api = await mockBackend(page)
+      // Two cited documents: the tallest sign-off panel, where the warning is furthest from the notice below.
+      await openDetail(page, "jrule_permit_v1")
+      await nameBoth(page)
+      await page.locator("#review-note").fill("Checked.")
+      await page.getByRole("button", { name: "Withdraw", exact: true }).click()
+      await page.locator("#withdraw-reason").fill("Reason written against the old text.")
 
-    // From now on the server returns other text and another hash for this id; the first sign-off is refused,
-    // and every write, refused or not, refetches the rule.
-    api.detailAs = (rule) =>
-      rule.id === "jrule_permit_v1" ? { ...rule, display_text: "A retail food permit is required for every food.", content_sha256: hash("e") } : rule
-    api.forceReview = () => ({ status: 403, body: { type: "not_a_reviewer", message: NOT_A_REVIEWER } })
-    await markReviewed(page).click()
+      // From now on the server returns other text and another hash for this id; the first sign-off is refused,
+      // and every write, refused or not, refetches the rule.
+      api.detailAs = (rule) =>
+        rule.id === "jrule_permit_v1" ? { ...rule, display_text: "A retail food permit is required for every food.", content_sha256: hash("e") } : rule
+      api.forceReview = () => ({ status: 403, body: { type: "not_a_reviewer", message: NOT_A_REVIEWER } })
+      await markReviewed(page).click()
 
-    await expect(page.getByTestId("display-text")).toHaveText("A retail food permit is required for every food.")
-    // Said inside the sign-off panel, above the emptied confirmation, and on screen.
-    const changed = page.getByTestId("sign-off").getByTestId("text-changed")
-    await expect(changed).toContainText("The text of this version changed while this page was open")
-    await expect(changed).toContainText(hash("e").slice(0, 12))
-    await expect(changed).toBeInViewport()
-    await expect(refusal(page)).toBeInViewport()
-    const warningBox = await changed.boundingBox()
-    const inputBox = await page.locator(`#confirm-${FS_ID}`).boundingBox()
-    expect(warningBox!.y).toBeLessThan(inputBox!.y)
-    await expect(page.locator(`#confirm-${FS_ID}`)).toHaveValue("")
-    await expect(page.locator(`#confirm-${FAQ_ID}`)).toHaveValue("")
-    await expect(page.locator("#review-note")).toHaveValue("")
-    await expect(markReviewed(page)).toBeDisabled()
-    // The withdrawal written against the old text is gone with it.
-    await expect(page.locator("#withdraw-reason")).toHaveCount(0)
-    await shot(page, "06-text-changed")
+      await expect(page.getByTestId("display-text")).toHaveText("A retail food permit is required for every food.")
+      // Said inside the sign-off panel, above the emptied confirmation, and on screen.
+      const changed = page.getByTestId("sign-off").getByTestId("text-changed")
+      await expect(changed).toContainText("The text of this version changed while this page was open")
+      await expect(changed).toContainText(hash("e").slice(0, 12))
+      await expect(changed).toBeInViewport()
+      await expect(refusal(page)).toBeInViewport()
+      const warningBox = await changed.boundingBox()
+      const inputBox = await page.locator(`#confirm-${FS_ID}`).boundingBox()
+      expect(warningBox!.y).toBeLessThan(inputBox!.y)
+      await expect(page.locator(`#confirm-${FS_ID}`)).toHaveValue("")
+      await expect(page.locator(`#confirm-${FAQ_ID}`)).toHaveValue("")
+      await expect(page.locator("#review-note")).toHaveValue("")
+      await expect(markReviewed(page)).toBeDisabled()
+      // The withdrawal written against the old text is gone with it.
+      await expect(page.locator("#withdraw-reason")).toHaveCount(0)
+      await shot(page, `06-text-changed-${height}`)
 
-    // Signing the new text takes typing the names again, and sends the new hash.
-    api.forceReview = null
-    api.rules.get("jrule_permit_v1")!.content_sha256 = hash("e")
-    await nameBoth(page)
-    await markReviewed(page).click()
-    await expect(success(page, "Signed off")).toBeVisible()
-    expect(api.posts().map((p) => p.body)).toEqual([
-      { expected_content_sha256: hash("4"), note: "Checked." },
-      { expected_content_sha256: hash("e") },
-    ])
+      // Signing the new text takes typing the names again, and sends the new hash.
+      api.forceReview = null
+      api.rules.get("jrule_permit_v1")!.content_sha256 = hash("e")
+      await nameBoth(page)
+      await markReviewed(page).click()
+      await expect(success(page, "Signed off")).toBeVisible()
+      expect(api.posts().map((p) => p.body)).toEqual([
+        { expected_content_sha256: hash("4"), note: "Checked." },
+        { expected_content_sha256: hash("e") },
+      ])
 
-    expect(errors).toEqual([])
-    expect(api.unexpected).toEqual([])
-  })
+      expect(errors).toEqual([])
+      expect(api.unexpected).toEqual([])
+    })
+  }
 
   test("while the rule is being fetched again it cannot be signed off, even fully confirmed", async ({ page }) => {
     const errors = watchErrors(page)
