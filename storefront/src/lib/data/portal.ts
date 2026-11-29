@@ -10,6 +10,7 @@ import {
   type ResolvedPortal,
   type SellerSessionState,
 } from "../portal/capabilities"
+import { STORE_NAME_NEEDS_LATIN } from "../portal/registration-text"
 import type { UnavailableReason } from "../portal/survey-vocabulary"
 import {
   pickPortalAnswers,
@@ -201,7 +202,7 @@ export type ApplyToSellResult =
         /**
          * 409 or 400 from the filing. For a 409 `message` is the registration
          * route's own sentence for the applicant (a taken stall name, a closed
-         * store); for a 400 it is this module's.
+         * store); for a 400 it is this module's (see `field`).
          */
         | "refused"
         /**
@@ -214,6 +215,14 @@ export type ApplyToSellResult =
         /** 403 from the filing: a case for support. */
         | "needs_support"
       message: string
+      /**
+       * The one field the member got wrong, when the backend said which:
+       * only for the registration route's own 400 about the stall name
+       * (`STORE_NAME_NEEDS_LATIN`, word for word). Absent for every other
+       * refusal, including every other 400, which may be the route's
+       * catch-all failing on its own side: a page marks no field then.
+       */
+      field?: "storeName"
     }
   | PortalFailure
 
@@ -249,8 +258,9 @@ const MESSAGES = {
   different_login: "That sign-in belongs to a different account, so it was not used.",
   not_a_seller: "This account does not have an approved stall yet.",
   other_seller_session: "Another vendor account is signed in on this device. Sign that account out first.",
-  refused:
+  refused_store_name:
     "Your application could not be accepted as it is. A stall name needs at least one letter (A to Z) or digit; check it and try again.",
+  not_filed: "We couldn't file your application just now. Try again in a moment.",
   build_outdated:
     "Your build names a kind of stall that is no longer offered. Open your build, accept it again, then apply.",
   needs_support: "We couldn't file your application for this account. Contact support and we'll sort it out.",
@@ -684,18 +694,41 @@ const oneLine = (value: unknown, max: number): string | null => {
  * link needs support. Those are passed on.
  *
  * Its 400s are NOT passed on, although the contract (§10) says to show the
- * backend's message for both. The same route's catch-all answers 400 with
- * whatever an internal error said: measured in review, a database host, a
- * database user and a mail account reached the member that way through a
- * filter of forbidden patterns. No list of patterns can tell those from a
- * sentence meant for the applicant, so a 400 gets this module's sentence,
- * which names the one thing an applicant can get wrong (a stall name with no
- * Latin letter or digit).
+ * backend's message for both (`filingRefusal`).
  */
 function applicantConflictMessage(body: unknown): string | null {
   if (!isRecord(body) || typeof body.message !== "string") return null
   const text = body.message.replace(/\s+/g, " ").trim()
   return text.length > 0 && text.length <= 400 ? text : null
+}
+
+/**
+ * What a refused filing tells the member.
+ *
+ * - A 409: the route's own sentence (`applicantConflictMessage`), or, when it
+ *   sent none a page can show, the neutral sentence.
+ * - A 400 whose message is the route's `STORE_NAME_NEEDS_LATIN`, word for
+ *   word: the stall name has no letter or digit. This module's sentence for
+ *   it, and `field: "storeName"` so the page marks that field.
+ * - Any other 400: the neutral "we couldn't file that just now". The same
+ *   route's catch-all answers 400 with whatever an internal error said
+ *   (measured in review: a database host, a database user and a mail account
+ *   reached the member that way through a filter of forbidden patterns), so
+ *   a 400 says nothing about what the member typed unless it is that one
+ *   sentence. Before, every 400 told the member the stall name was wrong,
+ *   database failures included (the foundation's re-review).
+ */
+function filingRefusal(
+  status: 400 | 409,
+  body: unknown
+): { ok: false; reason: "refused"; message: string; field?: "storeName" } {
+  if (status === 409) {
+    return { ok: false, reason: "refused", message: applicantConflictMessage(body) ?? MESSAGES.not_filed }
+  }
+  if (isRecord(body) && body.message === STORE_NAME_NEEDS_LATIN) {
+    return { ok: false, reason: "refused", message: MESSAGES.refused_store_name, field: "storeName" }
+  }
+  return { ok: false, reason: "refused", message: MESSAGES.not_filed }
 }
 
 /**
@@ -801,13 +834,8 @@ export async function applyToSell(input: {
     case 200:
       return { ok: true, created: false, message: MESSAGES.application_received }
     case 409:
-      return {
-        ok: false,
-        reason: "refused",
-        message: applicantConflictMessage(answer.body) ?? MESSAGES.refused,
-      }
     case 400:
-      return { ok: false, reason: "refused", message: MESSAGES.refused }
+      return filingRefusal(answer.status, answer.body)
     case 403:
       return { ok: false, reason: "needs_support", message: MESSAGES.needs_support }
     case 429:

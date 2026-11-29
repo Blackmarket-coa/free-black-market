@@ -52,6 +52,7 @@ import {
   contextBody,
   shopperContextBody,
 } from "@/lib/portal/__tests__/fixtures"
+import { STORE_NAME_NEEDS_LATIN } from "@/lib/portal/registration-text"
 import type { PortalAnswers } from "@/lib/portal/types"
 import {
   HOUR,
@@ -970,8 +971,15 @@ describe("applyToSell", () => {
   })
 
   describe("a refused filing: a 409 in the route's own words, a 400 in this storefront's", () => {
-    const OWN_SENTENCE =
+    /** For the route's one 400 about the applicant: the stall name has no letter or digit. */
+    const NAME_SENTENCE =
       "Your application could not be accepted as it is. A stall name needs at least one letter (A to Z) or digit; check it and try again."
+    /**
+     * For every other 400, and a 409 with nothing to show: the route's
+     * catch-all answers 400 for its own failures (a database, the mail), so
+     * nothing about the stall name may be said.
+     */
+    const NEUTRAL_SENTENCE = "We couldn't file your application just now. Try again in a moment."
 
     // The sentences the registration route writes for an applicant, read from its source.
     const backendSrc = path.join(__dirname, "..", "..", "..", "..", "..", "backend", "src")
@@ -1009,9 +1017,9 @@ describe("applyToSell", () => {
       ["a message over 400 characters", { message: "x".repeat(401) }],
       ["a message that is not text", { message: { nested: "object" } }],
       ["a body that is not an object", "conflict"],
-    ])("a 409 with %s gets this storefront's own sentence", async (_label, body) => {
+    ])("a 409 with %s gets the neutral sentence, and marks no field", async (_label, body) => {
       routes(shopper(), applied(), signInAnswering(unregistered()), filed(409, body))
-      await expect(applyToSell(form())).resolves.toEqual({ ok: false, reason: "refused", message: OWN_SENTENCE })
+      await expect(applyToSell(form())).resolves.toEqual({ ok: false, reason: "refused", message: NEUTRAL_SENTENCE })
     })
 
     it("a 409's sentence is shown as one line", async () => {
@@ -1059,32 +1067,56 @@ describe("applyToSell", () => {
 
         const result = await applyToSell(form())
 
-        expect(result).toEqual({ ok: false, reason: "refused", message: OWN_SENTENCE })
+        // Neither the message, nor a claim that the stall name was wrong.
+        expect(result).toEqual({ ok: false, reason: "refused", message: NEUTRAL_SENTENCE })
         if (JSON.stringify(result).includes(message)) shown.push(message)
       }
       expect(shown).toEqual([])
     })
 
+    it("the route's own 400 about the stall name, word for word: the name sentence, and the stall name is the field to mark", async () => {
+      const latin = constant("shared/store-handle.ts", "STORE_NAME_NEEDS_LATIN")
+      routes(shopper(), applied(), signInAnswering(unregistered()), filed(400, { type: "invalid_data", message: latin }))
+
+      const result = await applyToSell(form())
+
+      expect(result).toEqual({ ok: false, reason: "refused", message: NAME_SENTENCE, field: "storeName" })
+    })
+
+    it("the storefront holds the route's sentence about the stall name exactly as the route writes it", () => {
+      expect(STORE_NAME_NEEDS_LATIN).toBe(constant("shared/store-handle.ts", "STORE_NAME_NEEDS_LATIN"))
+      // And the route answers exactly that, as a 400, from its handler.
+      const route = readFileSync(path.join(backendSrc, "api/shared/seller-registration.ts"), "utf8").replace(/\s+/g, " ")
+      expect(route).toContain('return res.status(400).json({ type: "invalid_data", message: STORE_NAME_NEEDS_LATIN, })')
+    })
+
     it.each([
-      ["the route's own sentence about Latin letters", () => constant("shared/store-handle.ts", "STORE_NAME_NEEDS_LATIN")],
+      ["the name sentence with something added", () => `${constant("shared/store-handle.ts", "STORE_NAME_NEEDS_LATIN")} (2)`],
+      ["the name sentence in other words", () => "A store name needs at least one Latin letter or digit"],
       ["a validation message", () => "Seller name is required"],
       ["something token-shaped", () => `jwt malformed: ${unregistered()}`],
       ["markup", () => "<script>alert(1)</script>"],
       ["nothing", () => ""],
       ["not text", () => ({ nested: "object" })],
-    ])("a 400 carrying %s gets the same sentence: nothing a 400 says is shown", async (_label, message) => {
+    ])("a 400 carrying %s gets the neutral sentence, marks no field, and shows nothing it said", async (_label, message) => {
       routes(shopper(), applied(), signInAnswering(unregistered()), filed(400, { type: "invalid_data", message: message() }))
 
       const result = await applyToSell(form())
 
-      expect(result).toEqual({ ok: false, reason: "refused", message: OWN_SENTENCE })
+      expect(result).toEqual({ ok: false, reason: "refused", message: NEUTRAL_SENTENCE })
       expect(leaks(result, [issuedSeller as string])).toEqual([])
     })
 
-    it("this storefront's sentence names the one thing an applicant can get wrong in a 400, as the route does", () => {
-      // The route's 400 for the applicant is about the stall name's letters.
+    it("a 409 never marks a field: its sentence is the route's", async () => {
+      routes(shopper(), applied(), signInAnswering(unregistered()), filed(409, { type: "conflict", message: conflicts[3] }))
+      const result = await applyToSell(form())
+      expect(result).not.toHaveProperty("field")
+    })
+
+    it("the name sentence names the one thing an applicant can get wrong in that 400, as the route does", () => {
       expect(constant("shared/store-handle.ts", "STORE_NAME_NEEDS_LATIN")).toMatch(/Latin letter or digit/)
-      expect(OWN_SENTENCE).toMatch(/at least one letter \(A to Z\) or digit/)
+      expect(NAME_SENTENCE).toMatch(/at least one letter \(A to Z\) or digit/)
+      expect(NEUTRAL_SENTENCE).not.toMatch(/name|letter|digit/i)
     })
   })
 
