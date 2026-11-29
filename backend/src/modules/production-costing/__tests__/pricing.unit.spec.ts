@@ -543,6 +543,17 @@ describe("minimumPriceForMarginCents is the true minimum", () => {
       expect(search(0, 1, all)).toEqual({ price_cents: null, reason: "margin_above_fee_ceiling" })
     })
 
+    it("the ceiling it states is rounded down, so a target at the stated ceiling is never one the fees put out of reach", () => {
+      // 2.9% then 3.3333% leave 93.86336...% of a sale: stated 93.8633, not 93.8634.
+      const fees: PricingFees = { model: "fee_first", commission_percent: 3.3333, processing_percent: 2.9, processing_fixed_cents: 30 }
+      expect(feeCeilingMarginPercent(fees)).toBe(93.8633)
+      expect(feeCeilingMarginPercent({ ...fees, model: "absorbed" })).toBe(96.6667)
+      // Just under the true ceiling a price still exists (for a zero cost,
+      // only the fixed fee to recover); the stated ceiling is not above it.
+      const kept = (1 - 0.029) * (1 - 0.033333) * 100
+      expect(feeCeilingMarginPercent(fees)).toBeLessThanOrEqual(kept)
+    })
+
     it("just under the ceiling there is a price, and it is the scanned minimum", () => {
       // 94% against a 94.187% ceiling, at no cost: only the fixed fee to
       // recover, over a sliver of each cent.
