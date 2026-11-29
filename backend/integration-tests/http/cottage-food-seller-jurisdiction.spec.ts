@@ -3,7 +3,7 @@ import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import type { Configuration } from "@mikro-orm/core"
 import type { AbstractSqlDriver } from "@mikro-orm/knex"
 import { COTTAGE_FOOD_MODULE, type JurisdictionCodeChange } from "../../src/modules/cottage-food"
-import type CottageFoodModuleService from "../../src/modules/cottage-food/service"
+import CottageFoodModuleService from "../../src/modules/cottage-food/service"
 import { Migration20261129AddCottageFoodProfileJurisdictionCode } from "../../src/modules/cottage-food/migrations/Migration20261129AddCottageFoodProfileJurisdictionCode"
 import runBackfillScript from "../../src/scripts/backfill-cottage-food-jurisdiction"
 import { PHASE0_FEATURE_FLAGS } from "../../src/shared/feature-flags"
@@ -23,6 +23,9 @@ jest.setTimeout(300 * 1000)
  * - What Postgres holds after a seller saves: every assertion on a stored
  *   value reads the table with SQL, never the service that wrote it.
  * - The backfill's one UPDATE, with its conditions, on real rows.
+ * - The real ORM, commit and event bus: that the row lock and the ORM's write
+ *   are one transaction, and that a profile update still emits the event the
+ *   generated update emitted before this phase overrode it.
  *
  * Nothing here blocks anything: every answer below is 200 or 201, whatever
  * the seller typed.
@@ -88,6 +91,18 @@ medusaIntegrationTestRunner({
       commit: () => Promise<void>
       rollback: () => Promise<void>
     }
+    /** What the service holds that these cases reach around its public methods for. */
+    type ServiceInternals = {
+      eventBusModuleService_?: { emit: (messages: unknown, options?: unknown) => Promise<unknown> }
+      baseRepository_: {
+        transaction: <T>(task: (transactionManager: unknown) => Promise<T>) => Promise<T>
+        getFreshManager: () => unknown
+      }
+    }
+    /** The generated writers, as MedusaService put them on the class this service extends. */
+    type GeneratedWriters = {
+      updateCottageFoodProfiles: (data: unknown, sharedContext?: unknown) => Promise<unknown>
+    }
 
     const container = () => getContainer() as { resolve: <T = unknown>(key: string) => T }
     const service = () => container().resolve<CottageFoodModuleService>(COTTAGE_FOOD_MODULE)
@@ -134,8 +149,9 @@ medusaIntegrationTestRunner({
 
     /**
      * Resolves once some backend of this database is waiting on a lock in a
-     * statement that names the profile table: the statement it waits in, and
-     * the table-level locks it already holds on that table.
+     * statement that names the profile table: which backend, in which
+     * transaction, the statement it waits in, and the table-level locks it
+     * already holds on that table.
      */
     const waitForSaveToBlock = async () => {
       for (let attempt = 0; attempt < 100; attempt++) {
@@ -144,17 +160,25 @@ medusaIntegrationTestRunner({
             WHERE "datname" = current_database() AND "wait_event_type" = 'Lock' AND "query" ILIKE '%cottage_food_profile%'`
         )
         if (waiting.length > 0) {
+          const pid = waiting[0].pid
           const held = await rows(
             `SELECT "mode" FROM pg_locks
               WHERE "pid" = ? AND "locktype" = 'relation' AND "relation" = 'cottage_food_profile'::regclass AND "granted"`,
-            [waiting[0].pid]
+            [pid]
           )
-          return { query: String(waiting[0].query), tableLocks: held.map((lock) => String(lock.mode)) }
+          const transaction = await rows(`SELECT "virtualtransaction" FROM pg_locks WHERE "locktype" = 'virtualxid' AND "pid" = ?`, [pid])
+          return {
+            pid: Number(pid),
+            vxid: String(transaction[0]?.virtualtransaction),
+            query: String(waiting[0].query),
+            tableLocks: held.map((lock) => String(lock.mode)),
+          }
         }
         await new Promise((resolve) => setTimeout(resolve, 100))
       }
       throw new Error("the second save never waited on the first")
     }
+    const outsideTransaction = () => (pg() as unknown as { transaction: () => Promise<Trx> }).transaction()
 
     const asSeller = async () => {
       const seller = await createAuthenticatedSeller({ api, getContainer })
@@ -285,7 +309,7 @@ medusaIntegrationTestRunner({
         expect([row.state_code, row.jurisdiction_code]).toEqual(["SC", "US-SC"])
 
         // The first save, in flight: it holds the row and has not committed.
-        const first = await (pg() as unknown as { transaction: () => Promise<Trx> }).transaction()
+        const first = await outsideTransaction()
         let second: Promise<Answer>
         try {
           await first.raw(`SELECT "id" FROM "cottage_food_profile" WHERE "id" = ? FOR UPDATE`, [row.id])
@@ -299,7 +323,7 @@ medusaIntegrationTestRunner({
           // transaction that locks the table against writers and then updates
           // rows cannot get in between and deadlock with it.
           expect(blocked.tableLocks).toContain("RowExclusiveLock")
-          const tableLocker = await (pg() as unknown as { transaction: () => Promise<Trx> }).transaction()
+          const tableLocker = await outsideTransaction()
           try {
             await expect(
               tableLocker.raw(`LOCK TABLE "cottage_food_profile" IN SHARE ROW EXCLUSIVE MODE NOWAIT`)
@@ -321,6 +345,114 @@ medusaIntegrationTestRunner({
         // unchanged, wrote the state alone, and left ("South Carolina", US-NC).
         expect((await second).status).toBe(200)
         expect(await stateAndCode(seller.id)).toEqual(["South Carolina", "US-SC"])
+      })
+
+      it("the lock and the ORM's write are one transaction on one connection, in every id-keyed call shape and inside a caller's own", async () => {
+        const svc = service()
+        const internals = svc as unknown as ServiceInternals
+        const seller = await asSeller()
+        await seller.post(PROFILE, { state_code: "SC" })
+        const id = String((await stored(seller.id)).id)
+        await svc.createCottageFoodProfiles({ seller_id: "sel_one_transaction", state_code: "SC" })
+        const other = String((await stored("sel_one_transaction")).id)
+
+        // A probe for this test only: every UPDATE of a profile row records the
+        // backend that made it and the transaction it made it in.
+        await runSql([
+          `CREATE TABLE "pl4_write_probe" ("n" serial, "pid" int, "vxid" text, "new_state" text, "new_code" text)`,
+          `CREATE FUNCTION "pl4_write_probe_fn"() RETURNS trigger AS $fn$
+             BEGIN
+               INSERT INTO "pl4_write_probe" ("pid", "vxid", "new_state", "new_code")
+               VALUES (
+                 pg_backend_pid(),
+                 (SELECT "virtualtransaction" FROM pg_locks WHERE "locktype" = 'virtualxid' AND "pid" = pg_backend_pid() LIMIT 1),
+                 NEW."state_code",
+                 NEW."jurisdiction_code"
+               );
+               RETURN NEW;
+             END
+           $fn$ LANGUAGE plpgsql`,
+          `CREATE TRIGGER "pl4_write_probe_trg" BEFORE UPDATE ON "cottage_food_profile" FOR EACH ROW EXECUTE FUNCTION "pl4_write_probe_fn"()`,
+        ])
+
+        /** Hold `held` from outside, start `save`, see where it waits, let go, see who wrote. */
+        const measure = async (held: string, save: () => Promise<unknown>) => {
+          await pg().raw(`TRUNCATE "pl4_write_probe"`)
+          const outside = await outsideTransaction()
+          let saving: Promise<unknown>
+          let blocked: Awaited<ReturnType<typeof waitForSaveToBlock>>
+          try {
+            await outside.raw(`SELECT "id" FROM "cottage_food_profile" WHERE "id" = ? FOR UPDATE`, [held])
+            saving = save()
+            saving.catch(() => undefined)
+            blocked = await waitForSaveToBlock()
+            await outside.commit()
+          } catch (error) {
+            await outside.rollback().catch(() => undefined)
+            throw error
+          }
+          await saving
+          const writes = await rows(`SELECT "pid", "vxid", "new_state", "new_code" FROM "pl4_write_probe" ORDER BY "n"`)
+          return {
+            waitedIn: /FOR UPDATE/i.test(blocked.query) ? "the row lock" : blocked.query,
+            heldTheUpdatesTableLock: blocked.tableLocks.includes("RowExclusiveLock"),
+            // Each write: made by the backend that held the lock, in the transaction it held it in?
+            writesInTheLocksTransaction: writes.map((w) => Number(w.pid) === blocked.pid && String(w.vxid) === blocked.vxid),
+            wrote: writes.map((w) => [w.new_state, w.new_code]).sort(),
+          }
+        }
+        const oneWrite = (state: string, code: string) => ({
+          waitedIn: "the row lock",
+          heldTheUpdatesTableLock: true,
+          writesInTheLocksTransaction: [true],
+          wrote: [[state, code]],
+        })
+
+        try {
+          expect(await measure(id, () => svc.updateCottageFoodProfiles({ id, state_code: "North Carolina" }))).toEqual(
+            oneWrite("North Carolina", "US-NC")
+          )
+          // A list: both rows are written by the transaction that locked them.
+          expect(
+            await measure(id, () =>
+              svc.updateCottageFoodProfiles([
+                { id: other, state_code: "Ohio" },
+                { id, state_code: "Texas" },
+              ])
+            )
+          ).toEqual({
+            waitedIn: "the row lock",
+            heldTheUpdatesTableLock: true,
+            writesInTheLocksTransaction: [true, true],
+            wrote: [
+              ["Ohio", "US-OH"],
+              ["Texas", "US-TX"],
+            ],
+          })
+          expect(await measure(id, () => svc.upsertProfileForSeller(seller.id, { state_code: "Iowa" }))).toEqual(oneWrite("Iowa", "US-IA"))
+          expect(await measure(id, () => seller.patch(PROFILE, { state_code: "Georgia" }))).toEqual(oneWrite("Georgia", "US-GA"))
+          // A caller's own transaction: the lock joins it, and so does the write.
+          expect(
+            await measure(id, () =>
+              internals.baseRepository_.transaction((transactionManager) =>
+                svc.updateCottageFoodProfiles({ id, state_code: "Maine" }, { transactionManager })
+              )
+            )
+          ).toEqual(oneWrite("Maine", "US-ME"))
+          // A caller's manager with no transaction: the method opens its own.
+          expect(
+            await measure(id, () =>
+              svc.updateCottageFoodProfiles({ id, state_code: "Idaho" }, { manager: internals.baseRepository_.getFreshManager() })
+            )
+          ).toEqual(oneWrite("Idaho", "US-ID"))
+        } finally {
+          await runSql([
+            `DROP TRIGGER IF EXISTS "pl4_write_probe_trg" ON "cottage_food_profile"`,
+            `DROP FUNCTION IF EXISTS "pl4_write_probe_fn"()`,
+            `DROP TABLE IF EXISTS "pl4_write_probe"`,
+          ])
+        }
+        expect(await stateAndCode(seller.id)).toEqual(["Idaho", "US-ID"])
       })
 
       it("flag off, every answer is what it was before the column, key for key; flag on, the row is sent as stored", async () => {
@@ -425,6 +557,137 @@ medusaIntegrationTestRunner({
       expect(await stateAndCode("sel_direct_4")).toEqual(["Maine", "US-ME"])
       await svc.upsertProfileForSeller("sel_direct_4", { state_code: null })
       expect(await stateAndCode("sel_direct_4")).toEqual([null, null])
+    })
+
+    describe("the module's events", () => {
+      const UPDATED = "cottageFoodModuleService.cottage-food-profile.updated"
+      const CREATED = "cottageFoodModuleService.cottage-food-profile.created"
+      type Emitted = { name: string; id: string; internal: unknown; committed: boolean }
+
+      /**
+       * What the module asks the bus to emit while `run` runs. `committed`: at
+       * the moment the event left, could another connection already read the
+       * row with `permit` in it? An event that leaves before its write is
+       * committed tells a subscriber about a row it cannot see yet.
+       */
+      const emittedBy = async (permit: string | null, run: () => Promise<unknown>): Promise<Emitted[]> => {
+        const bus = (service() as unknown as ServiceInternals).eventBusModuleService_
+        // Guards the guard: with no bus every list below would be empty, and equal.
+        if (!bus) throw new Error("the cottage-food service holds no event bus")
+        const emitted: Emitted[] = []
+        const real = bus.emit.bind(bus)
+        const spy = jest.spyOn(bus, "emit").mockImplementation(async (messages: unknown, options?: unknown) => {
+          for (const message of (Array.isArray(messages) ? messages : [messages]) as Array<{ name: string; data?: { id?: string } }>) {
+            if (!String(message.name).startsWith("cottageFoodModuleService.")) continue
+            const id = String(message.data?.id)
+            const [row] = await rows(`SELECT "permit_number" FROM "cottage_food_profile" WHERE "id" = ?`, [id])
+            emitted.push({
+              name: message.name,
+              id,
+              internal: (options as { internal?: unknown } | undefined)?.internal,
+              committed: row !== undefined && row.permit_number === permit,
+            })
+          }
+          return real(messages, options)
+        })
+        try {
+          await run()
+        } finally {
+          spy.mockRestore()
+        }
+        return emitted.sort(byId)
+      }
+
+      it("an update emits what the generated update emitted before the override, once per row and after its commit, in every call shape; a create still does", async () => {
+        const svc = service()
+        const internals = svc as unknown as ServiceInternals
+        // The generated update itself, as MedusaService built it: what a profile
+        // update was before this phase put an override in front of it. Called
+        // with `permit_number` only, so nothing is written around the derivation.
+        const generated = Object.getPrototypeOf(CottageFoodModuleService.prototype) as GeneratedWriters
+        expect(generated.updateCottageFoodProfiles).not.toBe(CottageFoodModuleService.prototype.updateCottageFoodProfiles)
+        const generatedUpdate = (data: unknown, sharedContext?: unknown) => generated.updateCottageFoodProfiles.call(svc, data, sharedContext)
+
+        // ---- creates: through the route, a row, a list ----
+        const seller = await asSeller()
+        const viaRouteCreate = await emittedBy(null, () => seller.post(ONBOARDING, { state_code: "SC" }))
+        const id = String((await stored(seller.id)).id)
+        expect(viaRouteCreate).toEqual([{ name: CREATED, id, internal: true, committed: true }])
+
+        const viaCreate = await emittedBy("C-1", () => svc.createCottageFoodProfiles({ seller_id: "sel_events_a", state_code: "Ohio", permit_number: "C-1" }))
+        const other = String((await stored("sel_events_a")).id)
+        expect(viaCreate).toEqual([{ name: CREATED, id: other, internal: true, committed: true }])
+
+        const viaCreateList = await emittedBy("C-2", () =>
+          svc.createCottageFoodProfiles([
+            { seller_id: "sel_events_b", permit_number: "C-2" },
+            { seller_id: "sel_events_c", state_code: "Guam", permit_number: "C-2" },
+          ])
+        )
+        const listed = [String((await stored("sel_events_b")).id), String((await stored("sel_events_c")).id)].sort()
+        expect(viaCreateList).toEqual(listed.map((created) => ({ name: CREATED, id: created, internal: true, committed: true })))
+
+        // ---- updates: the override beside the generated method, shape by shape ----
+        const one = [{ name: UPDATED, id, internal: true, committed: true }]
+        const two = [id, other].sort().map((row) => ({ name: UPDATED, id: row, internal: true, committed: true }))
+
+        // Through the route.
+        expect(await emittedBy("U-1", () => seller.patch(PROFILE, { state_code: "NC", permit_number: "U-1" }))).toEqual(one)
+        expect(await stateAndCode(seller.id)).toEqual(["NC", "US-NC"])
+        // Through the module's upsert.
+        expect(await emittedBy("U-2", () => svc.upsertProfileForSeller(seller.id, { state_code: "Texas", permit_number: "U-2" }))).toEqual(one)
+
+        // An object: naming a state (the locked path) and not naming one.
+        expect(await emittedBy("U-3", () => svc.updateCottageFoodProfiles({ id, state_code: "Ohio", permit_number: "U-3" }))).toEqual(one)
+        expect(await emittedBy("U-4", () => svc.updateCottageFoodProfiles({ id, permit_number: "U-4" }))).toEqual(one)
+        expect(await emittedBy("G-1", () => generatedUpdate({ id, permit_number: "G-1" }))).toEqual(one)
+
+        // A list.
+        expect(
+          await emittedBy("U-5", () =>
+            svc.updateCottageFoodProfiles([
+              { id, state_code: "Utah", permit_number: "U-5" },
+              { id: other, permit_number: "U-5" },
+            ])
+          )
+        ).toEqual(two)
+        expect(
+          await emittedBy("G-2", () =>
+            generatedUpdate([
+              { id, permit_number: "G-2" },
+              { id: other, permit_number: "G-2" },
+            ])
+          )
+        ).toEqual(two)
+
+        // A selector.
+        expect(
+          await emittedBy("U-6", () => svc.updateCottageFoodProfiles({ selector: { seller_id: seller.id }, data: { state_code: "Iowa", permit_number: "U-6" } }))
+        ).toEqual(one)
+        expect(await emittedBy("G-3", () => generatedUpdate({ selector: { seller_id: seller.id }, data: { permit_number: "G-3" } }))).toEqual(one)
+        expect(await stateAndCode(seller.id)).toEqual(["Iowa", "US-IA"])
+
+        // A write that changes nothing emits nothing, with a state named and without.
+        expect(await emittedBy("G-3", () => svc.updateCottageFoodProfiles({ id, permit_number: "G-3" }))).toEqual([])
+        expect(await emittedBy("G-3", () => svc.updateCottageFoodProfiles({ id, state_code: "Iowa" }))).toEqual([])
+        expect(await emittedBy("G-3", () => generatedUpdate({ id, permit_number: "G-3" }))).toEqual([])
+
+        // Inside a caller's own transaction nothing is emitted by either: the
+        // write is not committed until the caller says so.
+        expect(
+          await emittedBy("U-7", () =>
+            internals.baseRepository_.transaction((transactionManager) =>
+              svc.updateCottageFoodProfiles({ id, state_code: "Maine", permit_number: "U-7" }, { transactionManager })
+            )
+          )
+        ).toEqual([])
+        expect(
+          await emittedBy("G-4", () =>
+            internals.baseRepository_.transaction((transactionManager) => generatedUpdate({ id, permit_number: "G-4" }, { transactionManager }))
+          )
+        ).toEqual([])
+        expect(await stateAndCode(seller.id)).toEqual(["Maine", "US-ME"])
+      })
     })
 
     describe("the operator's backfill", () => {
