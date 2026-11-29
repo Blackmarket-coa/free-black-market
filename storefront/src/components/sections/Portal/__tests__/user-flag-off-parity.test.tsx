@@ -100,6 +100,9 @@ vi.mock("@/lib/config", () => ({
 import UserLayout from "@/app/[locale]/(main)/user/layout"
 import UserPage from "@/app/[locale]/(main)/user/page"
 import { UserNavigation } from "@/components/molecules/UserNavigation/UserNavigation"
+import { PortalSessionKeeper } from "@/components/providers/PortalSessionKeeper"
+import { VendorSessionKeeper } from "@/components/providers/VendorSessionKeeper"
+import { elements } from "./support/html"
 
 const SNAPSHOTS = "./__snapshots__/user-flag-off"
 
@@ -138,6 +141,13 @@ describe("/user with the portal flag off is the 6d38592d page", () => {
   it("the layout wraps its children as before, and mounts no keeper", async () => {
     await expect(await renderLayout()).toMatchFileSnapshot(`${SNAPSHOTS}/layout.html`)
     expect(h.portalCalls).toEqual([])
+    // A keeper renders nothing, so the markup alone cannot show one: read the tree.
+    const tree = (await (UserLayout as (props: { children: ReactNode }) => ReactNode | Promise<ReactNode>)({
+      children: <p data-child="">child</p>,
+    })) as ReactNode
+    const types = elements(tree).map((element) => element.type)
+    expect(types).not.toContain(PortalSessionKeeper)
+    expect(types).not.toContain(VendorSessionKeeper)
   })
 
   it("signed out: the sign-in form", async () => {
