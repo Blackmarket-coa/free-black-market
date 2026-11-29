@@ -365,8 +365,20 @@ describe("an outcome the screen cannot know", () => {
       "Not signed off: your login is not accepted as a reviewer"
     )
     expect(refusalOutcome("withdraw", { status: 403, type: "forbidden", message: "x", jsonBody: true }).title).toBe(
-      "Not withdrawn: the server refused this login"
+      "Not withdrawn: the server refused the request (HTTP 403)"
     )
+    // The CSRF guard (backend/src/shared/csrf-guard.ts) answers a cookie-authenticated sign-off from a
+    // foreign origin with its own 403: not a statement about reviewers.
+    const csrf = refusalOutcome("review", {
+      status: 403,
+      type: "forbidden",
+      message: "Cross-site request blocked: missing or disallowed Origin.",
+      jsonBody: true,
+    })
+    expect(csrf).toMatchObject({
+      title: "Not signed off: the server refused the request (HTTP 403)",
+      message: "Cross-site request blocked: missing or disallowed Origin.",
+    })
   })
 
   it("a 2xx the screen cannot describe is not reported as success", async () => {

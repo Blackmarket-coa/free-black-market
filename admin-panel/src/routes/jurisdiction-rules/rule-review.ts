@@ -477,8 +477,10 @@ export function refusalOutcome(action: RuleAction, error: unknown): RuleActionOu
   } else if (status === 409 && type === "content_hash_mismatch") {
     reason = "the stored text no longer matches its hash"
   } else if (status === 403) {
-    // Only the backend's own reviewer refusal says this.
-    reason = action === "review" && type === "not_a_reviewer" ? "your login is not accepted as a reviewer" : "the server refused this login"
+    // Only the backend's own reviewer refusal says this. Its other 403s (an
+    // API key on a write, the CSRF guard's cross-site refusal) are not about
+    // reviewers, and their message says what they are.
+    reason = action === "review" && type === "not_a_reviewer" ? "your login is not accepted as a reviewer" : "the server refused the request (HTTP 403)"
   } else if (status === 404) {
     reason = "this rule version was not found"
   } else if (status === 400) {
