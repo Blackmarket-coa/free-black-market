@@ -1,6 +1,6 @@
 "use client"
 
-import { useReducer, useTransition } from "react"
+import { useEffect, useReducer, useRef, useTransition } from "react"
 import { Button } from "@/components/atoms"
 import LocalizedClientLink from "@/components/molecules/LocalizedLink/LocalizedLink"
 import { applyPortalBuild, savePortalDraft } from "@/lib/data/portal"
@@ -42,6 +42,7 @@ import type { PortalBuild } from "@/lib/portal/types"
 import { cn } from "@/lib/utils"
 import { BuildPreview } from "./BuildPreview"
 import { newIdempotencyKey } from "./idempotency-key"
+import { focusOn } from "./stall-form"
 import { PortalNotice } from "./PortalNotice"
 
 /**
@@ -56,11 +57,32 @@ import { PortalNotice } from "./PortalNotice"
  * applies exactly the preview shown, under one idempotency key per action,
  * kept for a retry of that action (lib/portal/survey.ts). What the member
  * chooses or types goes nowhere but those two calls.
+ *
+ * While a save or an Accept is out, every control of the step is disabled
+ * (one fieldset) and the step says it is saving: a choice made meanwhile
+ * would otherwise be overwritten by the answer silently, or ride on a key
+ * meant for the draft before it (both measured in review).
+ *
+ * Focus goes to the step's heading when the step changes, and to the
+ * notice when something failed.
  */
 export const PortalSurvey = ({ build }: { build: PortalBuild }) => {
   const [state, dispatch] = useReducer(surveyReducer, build, initialSurveyState)
   const [busy, startTransition] = useTransition()
   const deps: SurveyDeps = { savePortalDraft, applyPortalBuild, newKey: newIdempotencyKey }
+  const headingRef = useRef<HTMLHeadingElement>(null)
+  const noticeRef = useRef<HTMLDivElement>(null)
+  const shownStep = useRef(state.step)
+
+  useEffect(() => {
+    if (shownStep.current === state.step) return
+    shownStep.current = state.step
+    focusOn(headingRef.current)
+  }, [state.step])
+
+  useEffect(() => {
+    if (state.notice?.tone === "error") focusOn(noticeRef.current)
+  }, [state.notice])
 
   const run = (work: () => Promise<unknown>) => {
     startTransition(async () => {
@@ -85,6 +107,8 @@ export const PortalSurvey = ({ build }: { build: PortalBuild }) => {
         run(() => saveStep(chosen, null, deps, dispatch))
       }}
       onAccept={() => run(() => acceptBuild(state, deps, dispatch))}
+      headingRef={headingRef}
+      noticeRef={noticeRef}
     />
   )
 }
@@ -97,6 +121,10 @@ export type SurveyViewProps = {
   onBack: () => void
   onChoosePlaybook: (playbook: PlaybookId | null) => void
   onAccept: () => void
+  /** The step's heading, which takes focus when the step changes. */
+  headingRef?: React.Ref<HTMLHeadingElement>
+  /** The notice, which takes focus when something failed. */
+  noticeRef?: React.Ref<HTMLDivElement>
 }
 
 const optionClass = (selected: boolean) =>
@@ -105,12 +133,12 @@ const optionClass = (selected: boolean) =>
     selected && "border-primary bg-component-secondary"
   )
 
+/** One choice. Disabled with its step's fieldset while a request is out, never on its own. */
 const Option = ({
   type,
   name,
   checked,
   onChange,
-  disabled,
   children,
   testId,
 }: {
@@ -118,19 +146,11 @@ const Option = ({
   name: string
   checked: boolean
   onChange: () => void
-  disabled?: boolean
   children: React.ReactNode
   testId?: string
 }) => (
   <label className={optionClass(checked)} data-testid={testId}>
-    <input
-      type={type}
-      name={name}
-      checked={checked}
-      onChange={onChange}
-      disabled={disabled}
-      className="h-4 w-4 shrink-0"
-    />
+    <input type={type} name={name} checked={checked} onChange={onChange} className="h-4 w-4 shrink-0" />
     <span className="break-words">{children}</span>
   </label>
 )
@@ -145,7 +165,17 @@ const Legend = ({ children, hint }: { children: React.ReactNode; hint?: string }
 const grid = "grid grid-cols-1 sm:grid-cols-2 gap-2"
 
 /** One step of the survey, from its state alone: what the member sees, and the controls that change it. */
-export function SurveyView({ state, busy, dispatch, onNext, onBack, onChoosePlaybook, onAccept }: SurveyViewProps) {
+export function SurveyView({
+  state,
+  busy,
+  dispatch,
+  onNext,
+  onBack,
+  onChoosePlaybook,
+  onAccept,
+  headingRef,
+  noticeRef,
+}: SurveyViewProps) {
   const { answers, step, build, notice } = state
   const index = SURVEY_STEPS.indexOf(step)
   const decision = build.preview.decision
@@ -156,10 +186,11 @@ export function SurveyView({ state, busy, dispatch, onNext, onBack, onChoosePlay
     return (
       <section className="flex flex-col gap-4" data-testid="survey-done">
         <h1 className="heading-lg uppercase">Your portal is built</h1>
+        {/* The same words for a replay: the member may never have seen the
+            first answer (it can be lost on the way back), so "nothing
+            changed" would be false to them. */}
         <PortalNotice tone="success">
-          {state.applied.replayed
-            ? `This build was already accepted (version ${state.applied.version}). Nothing changed.`
-            : `Version ${state.applied.version} of your build is saved. Your portal now puts what you chose first.`}
+          {`Version ${state.applied.version} of your build is saved. Your portal now puts what you chose first.`}
         </PortalNotice>
         {droppedApplied ? <PortalNotice tone="info">{droppedApplied}</PortalNotice> : null}
         <LocalizedClientLink href="/user" className="label-md underline w-fit">
@@ -325,7 +356,6 @@ export function SurveyView({ state, busy, dispatch, onNext, onBack, onChoosePlay
                     type="radio"
                     name="playbook"
                     checked={chosen === id}
-                    disabled={busy}
                     onChange={() => onChoosePlaybook(id === stall.recommended_playbook ? null : id)}
                     testId={`playbook-${id}`}
                   >
@@ -356,11 +386,14 @@ export function SurveyView({ state, busy, dispatch, onNext, onBack, onChoosePlay
               value={answers.display_name ?? ""}
               onChange={(event) => dispatch({ type: "display_name", value: event.target.value })}
               aria-invalid={tooLong || undefined}
+              aria-describedby={tooLong ? "display-name-error" : undefined}
               className={cn("border rounded-sm p-3 bg-primary", tooLong && "border-negative")}
               data-testid="display-name"
             />
             {tooLong ? (
-              <span className="label-sm text-negative">At most {DISPLAY_NAME_MAX} characters.</span>
+              <span id="display-name-error" className="label-sm text-negative" data-testid="display-name-error">
+                At most {DISPLAY_NAME_MAX} characters.
+              </span>
             ) : null}
           </label>
           <p className="label-md text-secondary">
@@ -377,7 +410,7 @@ export function SurveyView({ state, busy, dispatch, onNext, onBack, onChoosePlay
   const back = previousStep(step)
 
   return (
-    <section className="flex flex-col gap-5" data-testid="portal-survey" data-step={step}>
+    <section className="flex flex-col gap-5" data-testid="portal-survey" data-step={step} aria-busy={busy || undefined}>
       <header className="flex flex-col gap-1">
         <h1 className="heading-lg uppercase">{build.applied ? "Change your build" : "Build your portal"}</h1>
         <p className="label-md text-secondary" data-testid="survey-progress">
@@ -386,12 +419,17 @@ export function SurveyView({ state, busy, dispatch, onNext, onBack, onChoosePlay
       </header>
 
       {notice ? (
-        <PortalNotice tone={notice.tone} testId="survey-notice">
+        <PortalNotice tone={notice.tone} testId="survey-notice" focusRef={noticeRef}>
           <p>{notice.text}</p>
           {notice.signIn ? (
             <LocalizedClientLink href="/user" className="underline">
               Sign in again
             </LocalizedClientLink>
+          ) : null}
+          {notice.reload ? (
+            <a href="" className="underline" data-testid="survey-reload">
+              Load this page again
+            </a>
           ) : null}
         </PortalNotice>
       ) : null}
@@ -406,8 +444,22 @@ export function SurveyView({ state, busy, dispatch, onNext, onBack, onChoosePlay
       ) : null}
       {droppedApplied && step === "preview" ? <PortalNotice tone="info">{droppedApplied}</PortalNotice> : null}
 
-      <h2 className="heading-sm uppercase">{STEP_TITLES[step]}</h2>
-      {body}
+      <h2 ref={headingRef} tabIndex={-1} className="heading-sm uppercase focus:outline-none" data-testid="survey-step-heading">
+        {STEP_TITLES[step]}
+      </h2>
+      {/* Every control of the step, disabled together while a request is out. */}
+      <fieldset
+        disabled={busy}
+        className="flex flex-col gap-5 min-w-0 border-0 p-0 m-0 disabled:opacity-60"
+        data-testid="survey-step-fields"
+      >
+        {body}
+      </fieldset>
+      {busy ? (
+        <p role="status" className="label-md text-secondary" data-testid="survey-saving">
+          Saving…
+        </p>
+      ) : null}
 
       <div className="flex flex-wrap items-center gap-3 pt-2">
         {back ? (

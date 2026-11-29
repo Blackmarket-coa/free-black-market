@@ -222,13 +222,27 @@ describe("saving a step", () => {
     })
   })
 
-  it("a 409 whose re-read failed (the session is gone) keeps the answers and offers to sign in", async () => {
-    const deps = stand({ save: [{ ok: false, reason: "revision_conflict", message: "Changed.", currentRevision: null, build: null }] })
+  it("a 409 whose re-read found the session over keeps the answers and offers to sign in", async () => {
+    const deps = stand({
+      save: [{ ok: false, reason: "revision_conflict", message: "Changed.", currentRevision: null, build: null, rereadFailure: "signed_out" }],
+    })
     const r = recorder(surveyReducer(initialSurveyState(buildAt(2, growing)), { type: "resource", resource: "time" }))
     await saveStep(r.state, "participation", deps, r.dispatch)
     expect(r.state.answers.resources?.selected).toEqual(["land", "time"])
-    expect(r.state.notice).toEqual({ tone: "error", text: "Changed. Sign in again to see it.", signIn: true })
+    expect(r.state.notice).toEqual({ tone: "error", text: "Changed. Your session has ended; sign in again to see it.", signIn: true })
   })
+
+  it.each(["unavailable", "rate_limited", "invalid_request", undefined] as const)(
+    "a 409 whose re-read failed for another reason (%s) does not tell a signed-in member to sign in: it offers to load the page again",
+    async (rereadFailure) => {
+      const deps = stand({
+        save: [{ ok: false, reason: "revision_conflict", message: "Changed.", currentRevision: null, build: null, ...(rereadFailure ? { rereadFailure } : {}) }],
+      })
+      const r = recorder(surveyReducer(initialSurveyState(buildAt(2, growing)), { type: "resource", resource: "time" }))
+      await saveStep(r.state, "participation", deps, r.dispatch)
+      expect(r.state.notice).toEqual({ tone: "error", text: "Changed. It couldn't be loaded just now; load this page again to see it.", reload: true })
+    }
+  )
 
   it.each([
     [{ ok: false, reason: "rate_limited", message: "Too many requests just now. Wait a moment and try again.", retryAfterSeconds: 30 }, "Too many requests just now. Wait a moment and try again. You can try again in about 30 seconds.", undefined],
@@ -303,6 +317,38 @@ describe("accepting the build", () => {
     expect(r.state.applied).toEqual({ version: 1, replayed: false })
   })
 
+  it("an answer changed WHILE an Accept is out is a new action: that Accept's failure does not give its key back", async () => {
+    // Measured in review before the fix: a name typed during Accept, a 500,
+    // then Try again sent the first attempt's key with the newer draft.
+    const r = recorder(ready())
+    const deps = stand({
+      apply: [
+        (input) => {
+          r.dispatch({ type: "display_name", value: "Okra" })
+          return unavailable(input)
+        },
+        applied(),
+      ],
+      save: [{ ok: true, build: buildAt(4, { ...growing, display_name: "Okra" }) }],
+    })
+
+    await acceptBuild(r.state, deps, r.dispatch)
+    expect(r.state.applyKey).toBeNull()
+    expect(r.state.dirty).toBe(true)
+    expect(r.state.notice?.text).toBe("We couldn't load this part of your account just now.")
+
+    await acceptBuild(r.state, deps, r.dispatch)
+
+    const keys = made(deps)
+    expect(keys).toHaveLength(2)
+    expect(keys[0]).not.toBe(keys[1])
+    // The newer draft was saved first, and went with its own key.
+    expect(deps.applyPortalBuild.mock.calls.map(([input]) => [input.revision, input.idempotencyKey])).toEqual([
+      [3, keys[0]],
+      [4, keys[1]],
+    ])
+  })
+
   it("changing an answer after a failed Accept is a new action, with a new key", async () => {
     const deps = stand({
       apply: [unavailable, applied()],
@@ -355,6 +401,17 @@ describe("accepting the build", () => {
       expect(deps.newKey).toHaveBeenCalledTimes(2)
     }
   )
+
+  it.each([
+    ["signed_out", { tone: "error", text: "Moved on. Your session has ended; sign in again to see it.", signIn: true }],
+    ["unavailable", { tone: "error", text: "Moved on. It couldn't be loaded just now; load this page again to see it.", reload: true }],
+  ] as const)("a 409 at Accept whose re-read failed (%s): sign in only if the session is over", async (rereadFailure, notice) => {
+    const deps = stand({ apply: [{ ok: false, reason: "revision_conflict", message: "Moved on.", currentRevision: null, build: null, rereadFailure }] })
+    const r = recorder(ready())
+    await acceptBuild(r.state, deps, r.dispatch)
+    expect(r.state.notice).toEqual(notice)
+    expect(r.state.applyKey).toBeNull()
+  })
 
   it("422: sends the member to the step that is missing, with the list", async () => {
     const deps = stand({ apply: [{ ok: false, reason: "draft_incomplete", message: "Choose your main goal before you enter the market.", missing: ["goals.main"] }] })

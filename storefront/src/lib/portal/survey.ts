@@ -44,8 +44,10 @@ export const STEP_TITLES: Record<SurveyStep, string> = {
 export type SurveyNotice = {
   tone: "info" | "error" | "success"
   text: string
-  /** The customer session is over: offer to sign in again. */
+  /** The customer session is over (and only then): offer to sign in again. */
   signIn?: boolean
+  /** The build could not be read again for some other reason: offer to load the page again. */
+  reload?: boolean
 }
 
 export type SurveyState = {
@@ -58,10 +60,13 @@ export type SurveyState = {
   dirty: boolean
   notice: SurveyNotice | null
   /**
-   * The idempotency key of an Accept that failed in a way that may have
-   * reached the backend (no answer, a 5xx, a 429, a 401). Pressing Accept
-   * again is the SAME action and is sent with this key, so the backend
-   * answers it once. Any change to the answers is a new action, and clears it.
+   * The idempotency key of the Accept in flight, or of one that failed in a
+   * way that may have reached the backend (no answer, a 5xx, a 429, a 401).
+   * Pressing Accept again is the SAME action and is sent with this key, so
+   * the backend answers it once. Any change to the answers is a new action,
+   * and clears it, including a change made while that Accept was in flight:
+   * its failure does not put the key back (that once sent one key with two
+   * drafts, measured in review).
    */
   applyKey: string | null
   /** Paths apply said it still needs (422 `draft_incomplete`). */
@@ -224,7 +229,9 @@ export function surveyReducer(state: SurveyState, action: SurveyAction): SurveyS
         notice: null,
       }
     case "apply.retryable":
-      return { ...state, applyKey: action.key, notice: action.notice }
+      // The key stays only if nothing was changed since this attempt began:
+      // `apply.started` set it, and any edit since has cleared it.
+      return { ...state, applyKey: state.applyKey === action.key ? action.key : null, notice: action.notice }
     case "apply.refused":
       return {
         ...state,
@@ -259,6 +266,17 @@ type Dispatch = (action: SurveyAction) => void
 
 const NO_ANSWER =
   "We couldn't reach the server just now. Your answers are still here; try again in a moment."
+
+/**
+ * What to say when the backend refused (409) and the build could not be read
+ * again. Sign in again only if the session is what ended; otherwise the
+ * member is still signed in and the page just needs loading again.
+ */
+function unreadNotice(message: string, rereadFailure: PortalFailure["reason"] | undefined): SurveyNotice {
+  return rereadFailure === "signed_out"
+    ? { tone: "error", text: `${message} Your session has ended; sign in again to see it.`, signIn: true }
+    : { tone: "error", text: `${message} It couldn't be loaded just now; load this page again to see it.`, reload: true }
+}
 
 /** A failure every portal call can answer, as a notice. */
 export function failureNotice(failure: PortalFailure): SurveyNotice {
@@ -319,7 +337,7 @@ export async function saveStep(
       build: result.build,
       notice: result.build
         ? { tone: "info", text: `${result.message} Your changes on this step were not saved; make them again.` }
-        : { tone: "error", text: `${result.message} Sign in again to see it.`, signIn: true },
+        : unreadNotice(result.message, result.rereadFailure),
     })
     return null
   }
@@ -382,7 +400,7 @@ export async function acceptBuild(state: SurveyState, deps: SurveyDeps, dispatch
       dispatch({
         type: "apply.refused",
         build: result.build,
-        notice: { tone: "info", text: result.message, ...(result.build ? {} : { signIn: true }) },
+        notice: result.build ? { tone: "info", text: result.message } : unreadNotice(result.message, result.rereadFailure),
         step: "preview",
       })
       return

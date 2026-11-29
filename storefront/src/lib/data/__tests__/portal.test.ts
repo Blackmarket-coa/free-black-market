@@ -496,8 +496,16 @@ describe("savePortalDraft", () => {
         message: expect.any(String),
         currentRevision: 5,
         build: null,
+        // Why it failed, so a page offers sign-in only when the session is over.
+        rereadFailure: "unavailable",
       })
       expect(paths()).toEqual(["PUT /store/portal/build", "GET /store/portal/build"])
+    })
+
+    it("a second read refused as signed out says so: that is the one case for signing in again", async () => {
+      routes({ ...SAVE, answer: conflict }, { ...BUILD, answer: { status: 401, body: { message: "Unauthorized" } } })
+      const result = await savePortalDraft({ baseRevision: 3, answers: ANSWERS as PortalAnswers })
+      expect(result).toMatchObject({ ok: false, reason: "revision_conflict", build: null, rereadFailure: "signed_out" })
     })
   })
 
@@ -628,6 +636,7 @@ describe("applyPortalBuild", () => {
         message: expect.any(String),
         currentRevision: null,
         build: null,
+        rereadFailure: "unavailable",
       })
     })
 

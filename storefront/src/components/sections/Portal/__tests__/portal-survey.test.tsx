@@ -22,6 +22,8 @@ const h = await vi.hoisted(async () => {
     savePortalDraft: vi.fn(),
     applyPortalBuild: vi.fn(),
     hooks: "real" as "real" | "stood-in",
+    effects: [] as Array<{ run: () => void; deps: unknown }>,
+    refs: [] as Array<{ current: unknown }>,
   }
 })
 
@@ -37,6 +39,13 @@ vi.mock("react", async (importOriginal) => {
       h.hooks === "real"
         ? actual.useTransition()
         : [false, (callback: () => unknown) => h.transitions.push(Promise.resolve(callback()))],
+    useEffect: (run: () => void, deps: unknown) => (h.hooks === "real" ? actual.useEffect(run, deps as never) : h.effects.push({ run, deps })),
+    useRef: (initial: unknown) => {
+      if (h.hooks === "real") return actual.useRef(initial)
+      const ref = { current: initial }
+      h.refs.push(ref)
+      return ref
+    },
   }
 })
 vi.mock("next/navigation", () => ({ useParams: () => ({ locale: "us" }), useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }) }))
@@ -88,6 +97,8 @@ beforeEach(() => {
   h.state = null
   h.dispatched.length = 0
   h.transitions.length = 0
+  h.effects.length = 0
+  h.refs.length = 0
   vi.clearAllMocks()
 })
 
@@ -175,6 +186,35 @@ describe("each step, from its state", () => {
     expect(disabled(long, "survey-accept")).toBe(true)
   })
 
+  it("while a request is out every control of the step is disabled, together, and the step says it is saving", () => {
+    const steps = ["direction", "resources", "participation", "preview", "enter"] as const
+    const base = initialSurveyState(buildAt(3, { goals: { main: "grow_or_make" }, participation: { selling_with: "solo" } }))
+    for (const step of steps) {
+      const idle = view({ ...base, step })
+      const fields = elementWith(idle, "data-testid", "survey-step-fields") ?? ""
+      // Idle: the fieldset and every control in it can be used.
+      expect({ step, disabled: fields.slice(0, fields.indexOf(">")).includes('disabled=""') }).toEqual({ step, disabled: false })
+      expect({ step, controls: fields.includes("<input") }).toEqual({ step, controls: true })
+      expect({ step, disabledControl: fields.includes('disabled=""') }).toEqual({ step, disabledControl: false })
+      expect(idle).not.toContain("survey-saving")
+
+      const busy = view({ ...base, step }, { busy: true })
+      const busyFields = elementWith(busy, "data-testid", "survey-step-fields") ?? ""
+      // Busy: the one fieldset disables everything in it, the name input included.
+      expect({ step, disabled: busyFields.slice(0, busyFields.indexOf(">")).includes('disabled=""') }).toEqual({ step, disabled: true })
+      expect(textOf(elementWith(busy, "data-testid", "survey-saving") ?? "")).toBe("Saving…")
+      expect(busy).toContain('aria-busy="true"')
+    }
+  })
+
+  it("the name for the market, when too long, is described by its error", () => {
+    const entering = { ...initialSurveyState(buildAt(3, { goals: { main: "grow_or_make" } })), step: "enter" as const }
+    const html = view(apply(entering, { type: "display_name", value: "x".repeat(41) }))
+    const input = elementWith(html, "data-testid", "display-name") ?? ""
+    expect(attributeValues(input.slice(0, input.indexOf(">")), "aria-describedby")).toEqual(["display-name-error"])
+    expect(html).toContain(' id="display-name-error"')
+  })
+
   it("an Accept that may be retried says so, and is the same button", () => {
     const html = view({ ...initialSurveyState(buildAt(3, { goals: { main: "grow_or_make" } })), step: "enter", applyKey: newIdempotencyKey() })
     expect(textOf(elementWith(html, "data-testid", "survey-accept") ?? "")).toBe("Try again")
@@ -192,11 +232,24 @@ describe("each step, from its state", () => {
     expect(attributeValues(notice, "href")).toEqual(["/us/user"])
   })
 
-  it("once accepted: the version, and the way home; a replay says nothing changed", () => {
+  it("once accepted: the version, and the way home; a replay reads the same, never 'nothing changed'", () => {
+    // A replay is what a member sees when the first answer was lost on the
+    // way back: to them, this is the first word that the build was saved.
     const done = { ...initialSurveyState(buildAt(3, {})), applied: { version: 2, replayed: false } }
-    expect(textOf(view(done))).toContain("Version 2 of your build is saved.")
+    const sentence = "Version 2 of your build is saved. Your portal now puts what you chose first."
+    expect(textOf(elementWith(view(done), "data-testid", "survey-done") ?? "")).toContain(sentence)
     expect(attributeValues(view(done), "href")).toContain("/us/user")
-    expect(textOf(view({ ...done, applied: { version: 2, replayed: true } }))).toContain("This build was already accepted (version 2). Nothing changed.")
+    const replayed = textOf(view({ ...done, applied: { version: 2, replayed: true } }))
+    expect(replayed).toContain(sentence)
+    expect(replayed).not.toContain("Nothing changed")
+  })
+
+  it("a notice that the build couldn't be read again offers to load the page, not to sign in", () => {
+    const html = view({ ...initialSurveyState(buildAt(3, {})), notice: { tone: "error", text: "Changed. It couldn't be loaded just now.", reload: true } })
+    const notice = elementWith(html, "data-testid", "survey-notice") ?? ""
+    expect(textOf(notice)).toBe("Changed. It couldn't be loaded just now. Load this page again")
+    expect(notice).toContain('data-testid="survey-reload"')
+    expect(textOf(notice)).not.toContain("Sign in")
   })
 
   it("rebuilding says so, and an applied build that names something retired says what was left out", () => {
@@ -293,6 +346,60 @@ describe("what the survey does with the member's choices", () => {
     await settle()
 
     expect(h.applyPortalBuild.mock.calls[0][0]).toMatchObject({ idempotencyKey: kept })
+  })
+
+  describe("where focus goes", () => {
+    /**
+     * Mount with one state, then render again with another, running the
+     * effects as React would after each commit. The refs are those
+     * `PortalSurvey` makes, in order: heading, notice, last shown step.
+     */
+    const focusAcross = (first: SurveyState, then: SurveyState) => {
+      h.hooks = "stood-in"
+      h.state = first
+      typed(first)
+      const [heading, notice, shown] = h.refs as Array<{ current: unknown }>
+      heading.current = { focus: vi.fn() }
+      notice.current = { focus: vi.fn() }
+      for (const effect of h.effects) effect.run()
+      const atMount = { heading: (heading.current as { focus: ReturnType<typeof vi.fn> }).focus.mock.calls.length, notice: (notice.current as { focus: ReturnType<typeof vi.fn> }).focus.mock.calls.length }
+      // The second render keeps the same refs, as React does.
+      h.effects.length = 0
+      h.refs.length = 0
+      const kept = [heading, notice, shown]
+      h.state = then
+      typed(then)
+      h.refs.forEach((ref, index) => (ref.current = kept[index].current))
+      for (const effect of h.effects) effect.run()
+      return {
+        atMount,
+        heading: (heading.current as { focus: ReturnType<typeof vi.fn> }).focus.mock.calls.length,
+        notice: (notice.current as { focus: ReturnType<typeof vi.fn> }).focus.mock.calls.length,
+      }
+    }
+    const at = (step: SurveyState["step"], over: Partial<SurveyState> = {}) => ({
+      ...initialSurveyState(buildAt(3, { goals: { main: "grow_or_make" } })),
+      step,
+      ...over,
+    })
+
+    it("nowhere when the survey opens", () => {
+      expect(focusAcross(at("direction"), at("direction")).atMount).toEqual({ heading: 0, notice: 0 })
+    })
+
+    it("to the new step's heading when the step changes", () => {
+      expect(focusAcross(at("direction"), at("resources"))).toMatchObject({ heading: 1, notice: 0 })
+    })
+
+    it("to the notice when something failed", () => {
+      const failed = at("direction", { notice: { tone: "error", text: "We couldn't reach the server just now." } })
+      expect(focusAcross(at("direction"), failed)).toMatchObject({ heading: 0, notice: 1 })
+    })
+
+    it("not to a notice that only informs", () => {
+      const informed = at("direction", { notice: { tone: "info", text: "Your build changed." } })
+      expect(focusAcross(at("direction"), informed)).toMatchObject({ notice: 0 })
+    })
   })
 
   it("Back goes back without sending anything", () => {

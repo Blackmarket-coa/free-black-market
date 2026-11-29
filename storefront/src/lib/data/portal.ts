@@ -118,6 +118,12 @@ export type SavePortalDraftResult =
       currentRevision: number | null
       /** The draft as it is now, read again; null when that read failed too. */
       build: PortalBuild | null
+      /**
+       * Why the read again failed, when it did (`build` is null). Only
+       * `signed_out` means the member must sign in again; anything else is a
+       * read to try again, with the member still signed in.
+       */
+      rereadFailure?: PortalFailureReason
     }
   | PortalFailure
 
@@ -143,6 +149,8 @@ export type ApplyPortalBuildResult =
       message: string
       currentRevision: number | null
       build: PortalBuild | null
+      /** Why the read again failed, when it did (`build` is null): see `SavePortalDraftResult`. */
+      rereadFailure?: PortalFailureReason
     }
   | {
       ok: false
@@ -503,6 +511,7 @@ export async function savePortalDraft(input: {
       currentRevision:
         build?.draft.revision ?? (isRecord(answer.body) ? wholeOrNull(answer.body.current_revision) : null),
       build,
+      ...(current.ok ? {} : { rereadFailure: current.reason }),
     }
   }
 
@@ -585,6 +594,7 @@ export async function applyPortalBuild(input: {
       message: MESSAGES[reason],
       currentRevision: build?.draft.revision ?? wholeOrNull(body.current_revision),
       build,
+      ...(current.ok ? {} : { rereadFailure: current.reason }),
     }
   }
 
