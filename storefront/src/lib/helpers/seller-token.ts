@@ -1,8 +1,33 @@
 /**
- * Pure helpers for the in-app seller session.
+ * Pure helpers for the storefront's two sessions: the shopper's
+ * (`_medusa_jwt`) and the in-app seller's (`_fbm_seller_jwt`).
  *
- * Kept free of `next/headers` and fetch so they can be unit-tested — the
- * cookie and network sides live in `lib/data/vendor-auth.ts`.
+ * Kept free of `next/headers`, fetch and the clock (every function that needs
+ * the time is given it) so they can be unit-tested. The cookie and network
+ * sides live in `lib/data/{session,vendor-auth,customer}.ts`.
+ *
+ * WHAT IS TRUSTED FROM A TOKEN HERE, AND WHY THAT IS SAFE
+ *
+ * Nothing in this file verifies a signature: the storefront does not hold the
+ * backend's secret. Claims are read from an unverified decode for three
+ * purposes only:
+ *
+ *   1. to compare two tokens (`sameLogin`): is this seller token the same
+ *      login as this customer token;
+ *   2. to time a refresh (`decideRefresh`): `exp`, `iat`;
+ *   3. to decide whether a token the backend has just answered with may be
+ *      stored (`acceptRefreshedToken`).
+ *
+ * None of them grants anything. Every call that reads or writes data carries
+ * the token to the backend, which verifies the signature, the actor and (on
+ * the portal's routes) the live login. So the most a forged or edited cookie
+ * can change is what the storefront decides to SEND or to KEEP on this
+ * device, and a forged token it sends is refused there. A forged cookie that
+ * claims another login cannot reach that login's data: it would need that
+ * login's real token, which already opens the same data on its own.
+ *
+ * The comparisons fail closed: a token that does not decode, or names no
+ * login, is the same login as nothing.
  */
 
 export type SellerTokenClaims = {
@@ -82,4 +107,252 @@ export function shouldRefreshToken(
   if (claims.expires_at === null) return false
   if (now >= claims.expires_at) return false // already dead: re-login, not refresh
   return claims.expires_at - now <= SELLER_TOKEN_REFRESH_WINDOW_MS
+}
+
+/* ---------------------------------------------------------------------------
+ * Both sessions: who a token is, whether two tokens are one login, and the
+ * absolute lifetime of a session.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * What either session reads from a Medusa token (`generateJwtTokenForAuthIdentity`
+ * in `@medusajs/medusa`). Unverified: see the note at the top of this file.
+ */
+export type TokenClaims = {
+  /** The customer id, or the member or seller id; null when the login has none ("" in the token). */
+  actor_id: string | null
+  actor_type: string | null
+  /** The login. The same for a customer token and a seller token of one login. */
+  auth_identity_id: string | null
+  /** `iat` as epoch milliseconds. */
+  issued_at: number | null
+  /** `exp` as epoch milliseconds. */
+  expires_at: number | null
+}
+
+const nonEmptyString = (value: unknown): string | null =>
+  typeof value === "string" && value !== "" ? value : null
+
+const epochSeconds = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value * 1000 : null
+
+export function readTokenClaims(
+  token: string | null | undefined
+): TokenClaims | null {
+  const payload = decodeJwtPayload(token)
+  if (!payload) return null
+  return {
+    actor_id: nonEmptyString(payload.actor_id),
+    actor_type: nonEmptyString(payload.actor_type),
+    auth_identity_id: nonEmptyString(payload.auth_identity_id),
+    issued_at: epochSeconds(payload.iat),
+    expires_at: epochSeconds(payload.exp),
+  }
+}
+
+/**
+ * Whether two tokens belong to one login: both name an `auth_identity_id`
+ * and it is the same one. Never the actor: a customer id and a member id are
+ * different ids for the same person, and two logins can share neither.
+ */
+export function sameLogin(
+  a: TokenClaims | null | undefined,
+  b: TokenClaims | null | undefined
+): boolean {
+  const login = a?.auth_identity_id
+  return Boolean(login) && login === b?.auth_identity_id
+}
+
+/**
+ * The seller cookie, as the member portal sees it (contract §9):
+ *
+ * - `none`: no seller token, or one that is expired, unreadable or names no
+ *   seller;
+ * - `same_login`: a live seller token of the login the customer token names;
+ * - `other_login`: a live seller token of any other login, for example one
+ *   `/vendor` left on a shared device. The portal ignores it and offers to
+ *   sign it out. Also the answer when the customer token cannot be read: a
+ *   seller session is this member's only when both tokens say so.
+ */
+export type SellerSessionState = "none" | "same_login" | "other_login"
+
+export function sellerSessionState(
+  customerToken: string | null | undefined,
+  sellerToken: string | null | undefined,
+  now: number
+): SellerSessionState {
+  const seller = readTokenClaims(sellerToken)
+  if (!seller || seller.actor_type !== "seller" || !seller.actor_id) return "none"
+  if (seller.expires_at !== null && now >= seller.expires_at) return "none"
+  const customer = readTokenClaims(customerToken)
+  return customer?.actor_type === "customer" && sameLogin(customer, seller)
+    ? "same_login"
+    : "other_login"
+}
+
+/** Both keepers renew a token in the last six hours of its life. */
+export const TOKEN_REFRESH_WINDOW_MS = SELLER_TOKEN_REFRESH_WINDOW_MS
+
+/**
+ * The absolute lifetime of a session: seven days from the password sign-in
+ * that started it (owner's answer 5, docs/UNIFIED_MEMBER_PORTAL_R1_PLAN.md
+ * §10). No keeper stores a token that is still valid after that moment, so a
+ * session cannot be kept alive past it by refreshing. Until this cap a seller
+ * token could be refreshed forever.
+ */
+export const SESSION_ABSOLUTE_CAP_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * When a session started, as its since-cookie holds it:
+ * `<sign-in token's iat, in seconds>.<auth_identity_id>`.
+ *
+ * Written once, by the code that has just been handed a token for a password
+ * (`login`, `signup`, `sellerLogin`, `sellerStepUp`), from that token. A
+ * keeper only reads it. The login is in the value so that a since-cookie can
+ * never bound a session of another login.
+ */
+export type SessionSince = {
+  /** Epoch milliseconds. */
+  since: number
+  auth_identity_id: string
+}
+
+const SINCE_PATTERN = /^([1-9][0-9]{0,11})\.([A-Za-z0-9_-]{1,128})$/
+
+/** The since-cookie value for a token just issued for a password, or null when the token cannot give one. */
+export function formatSessionSince(
+  token: string | null | undefined
+): string | null {
+  const claims = readTokenClaims(token)
+  if (!claims || claims.issued_at === null || !claims.auth_identity_id) return null
+  const value = `${claims.issued_at / 1000}.${claims.auth_identity_id}`
+  return SINCE_PATTERN.test(value) ? value : null
+}
+
+/** Strict: anything but the exact shape `formatSessionSince` writes is null. */
+export function parseSessionSince(
+  value: string | null | undefined
+): SessionSince | null {
+  if (typeof value !== "string") return null
+  const match = SINCE_PATTERN.exec(value)
+  if (!match) return null
+  return { since: Number(match[1]) * 1000, auth_identity_id: match[2] }
+}
+
+export type SessionActorType = "customer" | "seller"
+
+/** Why a keeper does not ask for a new token. */
+export type RefreshRefusal =
+  /** No token, or one that does not decode. */
+  | "no_token"
+  /** Not this session's kind of token, or it names no actor, login, `iat` or `exp`. */
+  | "unusable_token"
+  /** Past its `exp`: that needs a sign-in, not a refresh. */
+  | "expired"
+  /** More than the refresh window left. */
+  | "not_due"
+  /** No since-cookie: when the session started is unknown, so it is not extended. */
+  | "no_since"
+  /** A since-cookie that is malformed, in the future, or later than the token it should bound. */
+  | "since_invalid"
+  /** A since-cookie written for another login. */
+  | "since_other_login"
+  /** A refreshed token would outlive the cap. */
+  | "capped"
+
+export type RefreshDecision =
+  | { refresh: true; /** Epoch milliseconds after which no token of this session may be valid. */ cap_at: number }
+  | { refresh: false; reason: RefreshRefusal }
+
+/**
+ * Whether a keeper may ask the backend for a new token, decided from the
+ * current token, the since-cookie and the time. Fails closed at every step:
+ * the answer is `refresh: true` only when the session's start is known, is
+ * this login's, is not later than the token or the clock, and a token minted
+ * now would still end by the cap.
+ */
+export function decideRefresh(input: {
+  token: string | null | undefined
+  /** The since-cookie's raw value. */
+  since: string | null | undefined
+  actorType: SessionActorType
+  now: number
+}): RefreshDecision {
+  const { now } = input
+  const refuse = (reason: RefreshRefusal): RefreshDecision => ({ refresh: false, reason })
+
+  const claims = readTokenClaims(input.token)
+  if (!claims) return refuse("no_token")
+  if (
+    claims.actor_type !== input.actorType ||
+    !claims.actor_id ||
+    !claims.auth_identity_id ||
+    claims.expires_at === null ||
+    claims.issued_at === null ||
+    claims.expires_at <= claims.issued_at
+  ) {
+    return refuse("unusable_token")
+  }
+  if (now >= claims.expires_at) return refuse("expired")
+  if (claims.expires_at - now > TOKEN_REFRESH_WINDOW_MS) return refuse("not_due")
+
+  if (input.since === null || input.since === undefined || input.since === "") {
+    return refuse("no_since")
+  }
+  const since = parseSessionSince(input.since)
+  if (!since) return refuse("since_invalid")
+  if (since.auth_identity_id !== claims.auth_identity_id) return refuse("since_other_login")
+  // A start in the future, or after the token it is meant to bound was
+  // issued, is not this session's start.
+  if (since.since > now || since.since > claims.issued_at) return refuse("since_invalid")
+
+  // Measured from the first sign-in, never from this token's own `iat`, which
+  // moves with every refresh. A token minted now lives as long as this one
+  // did; if that would end after the cap, the call is not made (it would
+  // also spend the sign-in limit every visitor shares, SD-58).
+  const capAt = since.since + SESSION_ABSOLUTE_CAP_MS
+  const lifetime = claims.expires_at - claims.issued_at
+  if (now + lifetime > capAt) return refuse("capped")
+
+  return { refresh: true, cap_at: capAt }
+}
+
+/** Why a token the backend answered a refresh with is thrown away. */
+export type RefreshedTokenRefusal =
+  | "unreadable"
+  | "wrong_actor_type"
+  /** It names another login than the token that asked. */
+  | "different_login"
+  /** It names no actor: the login no longer has this role (SD-126's rule). */
+  | "unregistered"
+  | "no_expiry"
+  | "already_expired"
+  /** It would still be valid after the session's cap. */
+  | "outlives_cap"
+
+/**
+ * Whether a token the backend answered `POST /auth/token/refresh` with may
+ * replace the current one. Decided from the new token before it is stored
+ * (SD-126): the same login, an actor, the same kind of session, and an `exp`
+ * at or before the cap. This last check is what makes the cap absolute: it
+ * reads the token actually issued, not an estimate.
+ */
+export function acceptRefreshedToken(input: {
+  current: string | null | undefined
+  refreshed: string | null | undefined
+  actorType: SessionActorType
+  /** `cap_at` from `decideRefresh`. */
+  capAt: number
+  now: number
+}): { accept: true } | { accept: false; reason: RefreshedTokenRefusal } {
+  const refuse = (reason: RefreshedTokenRefusal) => ({ accept: false as const, reason })
+  const refreshed = readTokenClaims(input.refreshed)
+  if (!refreshed) return refuse("unreadable")
+  if (refreshed.actor_type !== input.actorType) return refuse("wrong_actor_type")
+  if (!sameLogin(readTokenClaims(input.current), refreshed)) return refuse("different_login")
+  if (!refreshed.actor_id) return refuse("unregistered")
+  if (refreshed.expires_at === null) return refuse("no_expiry")
+  if (refreshed.expires_at <= input.now) return refuse("already_expired")
+  if (refreshed.expires_at > input.capAt) return refuse("outlives_cap")
+  return { accept: true }
 }

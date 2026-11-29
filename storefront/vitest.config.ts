@@ -30,6 +30,15 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),
+      // `server-only` is not an installed package: Next resolves it itself,
+      // to this empty module in a server bundle and to one that throws in a
+      // client bundle. Under vitest it would not resolve at all, so a spec
+      // could only load a server-only module by mocking it away. Tests run
+      // the server's side.
+      "server-only": path.resolve(
+        __dirname,
+        "node_modules/next/dist/compiled/server-only/empty.js"
+      ),
     },
   },
 })
