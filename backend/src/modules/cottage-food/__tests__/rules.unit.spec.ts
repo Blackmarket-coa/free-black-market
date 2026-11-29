@@ -1,5 +1,13 @@
 import CottageFoodModuleService from "../service"
-import { composeLabelLines, ruleAdvisories, type CottageFoodRuleView, type LabelFields } from "../rules"
+import {
+  composeLabelLines,
+  reviewedNoPermit,
+  ruleAdvisories,
+  salesAreaForBuyers,
+  statementForBuyers,
+  type CottageFoodRuleView,
+  type LabelFields,
+} from "../rules"
 import { STATEMENT, notCovered, scRule, scView } from "./sc-rule-view"
 
 /**
@@ -350,5 +358,35 @@ describe("compliance advisories from the rules", () => {
     expect(ga.rule_notes).toEqual({ annual_cap: null, food_handler: null })
     expect(ga.jurisdiction?.coverage).toBe("not_covered")
     expect(ga.advisories).toEqual([])
+  })
+})
+
+describe("what a buyer is shown reads reviewed rules only, whatever view it is handed", () => {
+  // The buyer view (`_rules.ts`) already holds no drafts; these are the
+  // second layer, so a seller's view passed by mistake still shows a buyer nothing a draft says.
+  it("a seller's view with every rule a draft gives no statement, no sales area and keeps the permit lines", () => {
+    const drafts = scView("none", "seller")
+    expect(drafts.rules).toHaveLength(16)
+    expect(statementForBuyers(drafts)).toBeNull()
+    expect(salesAreaForBuyers(drafts)).toBeNull()
+    expect(reviewedNoPermit(drafts)).toBe(false)
+  })
+
+  it("reviewed: the statement verbatim with the fact sheet as its source and the review date, no reviewer; the sales area within US-SC", () => {
+    const view = scView("all", "buyer")
+    expect(statementForBuyers(view)).toEqual({
+      text: STATEMENT,
+      source: {
+        title: "Home-Based Food Production (Cottage Law)",
+        document_id: "CPD Form #2210",
+        document_date: "2026-05-01",
+        url: "https://agriculture.sc.gov/retail-food-safety",
+      },
+      reviewed_at: "2026-11-28T12:00:00.000Z",
+    })
+    expect(salesAreaForBuyers(view)).toEqual(expect.objectContaining({ within: "US-SC", reviewed_at: "2026-11-28T12:00:00.000Z" }))
+    expect(reviewedNoPermit(view)).toBe(true)
+    // Only the statement reviewed: the permit lines stay.
+    expect(reviewedNoPermit(scView(["label.statement"], "seller"))).toBe(false)
   })
 })
