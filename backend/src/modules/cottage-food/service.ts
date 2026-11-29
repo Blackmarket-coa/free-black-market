@@ -1,5 +1,11 @@
 import type { Context } from "@medusajs/framework/types"
-import { InjectTransactionManager, MedusaContext, MedusaService } from "@medusajs/framework/utils"
+import {
+  EmitEvents,
+  InjectManager,
+  InjectTransactionManager,
+  MedusaContext,
+  MedusaService,
+} from "@medusajs/framework/utils"
 import {
   CottageFoodProfile,
   CottageFoodSalesEntry,
@@ -170,10 +176,23 @@ class CottageFoodModuleService extends MedusaService({
    * Generated update. A row that names `state_code` carries the code it reads
    * as (null clears both); a row that does not leaves the code alone. A
    * passed-in code is dropped.
+   *
+   * It carries the decorators the generated method carries, because it has
+   * taken over that method's place as the outermost call. The generated update
+   * checks for events to emit when its own call returns, and the ORM only
+   * raises them when it flushes. Under the transaction below the flush comes
+   * later, at this method's commit, so without `@EmitEvents` here every
+   * profile update stopped emitting `cottage-food-profile.updated` (measured
+   * by the phase's review; nothing subscribes yet, and a module that goes
+   * quiet is a trap for whoever subscribes next). With it the event leaves
+   * after the commit, as it did before the override, and nothing is emitted
+   * inside a caller's own transaction, as before.
    */
+  @InjectManager()
+  @EmitEvents()
   // @ts-expect-error - override parent method (declared as a property on the generated base; same as hawala-ledger/service.ts)
-  async updateCottageFoodProfiles(data: any, ...rest: any[]): Promise<any> {
-    return this.updateProfilesInTransaction_(profileUpdateInput(data), rest[0])
+  async updateCottageFoodProfiles(data: any, @MedusaContext() sharedContext: Context = {}): Promise<any> {
+    return this.updateProfilesInTransaction_(profileUpdateInput(data), sharedContext)
   }
 
   /**

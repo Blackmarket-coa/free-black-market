@@ -9,11 +9,21 @@ import type { JurisdictionCodeChange, ProfileJurisdictionRow } from "../jurisdic
  *
  * The service is built off the real prototype, and the ONLY things doubled
  * are `persistProfiles_`, the private path from the two overridden generated
- * methods to the generated persistence, and the repository's `transaction`,
- * which hands the update a manager that records the SQL it is given. So
- * `createCottageFoodProfiles`, `updateCottageFoodProfiles` and
- * `upsertProfileForSeller` below are the real ones, and what the doubles
- * record is what would have reached the database, in order.
+ * methods to the generated persistence; the repository, whose `transaction`
+ * hands the update a manager that records the SQL it is given; and the event
+ * bus. So `createCottageFoodProfiles`, `updateCottageFoodProfiles` and
+ * `upsertProfileForSeller` below are the real ones, decorators included, and
+ * what the doubles record is what would have reached the database and the
+ * bus, in order.
+ *
+ * The persistence double stands in for the ORM in one more way: the ORM
+ * raises an entity's `updated` event when it flushes, which under a
+ * transaction is at the commit, and saves it to the `messageAggregator` of
+ * the context the generated update was handed. So the double saves its
+ * message when the transaction double "commits", into the context it was
+ * given, and nowhere if that context has no aggregator. The real ORM, the
+ * real bus and the real commit are in
+ * `integration-tests/http/cottage-food-seller-jurisdiction.spec.ts`.
  *
  * `cottage-food-service.unit.spec.ts` shadows `createCottageFoodProfiles` and
  * `updateCottageFoodProfiles` themselves, which is right for its arithmetic
@@ -21,11 +31,19 @@ import type { JurisdictionCodeChange, ProfileJurisdictionRow } from "../jurisdic
  * passes whatever that method does.
  */
 type Persisted = { op: "create" | "update"; data: unknown; rest: unknown[] }
-type Step = ["sql", string, unknown[]] | ["persist", "create" | "update", unknown]
+type Step =
+  | ["sql", string, unknown[]]
+  | ["persist", "create" | "update", unknown]
+  | ["commit"]
+  | ["emit", Array<[string, unknown]>]
+type Aggregator = { saveRawMessageData: (message: Record<string, unknown>) => void }
+
+const UPDATED = "cottageFoodModuleService.cottage-food-profile.updated"
 
 function makeService(existing: Record<string, unknown>[] = []) {
   const persisted: Persisted[] = []
   const steps: Step[] = []
+  const atCommit: Array<() => void> = []
   const manager = {
     execute: async (sql: string, params: unknown[]) => {
       steps.push(["sql", sql.replace(/\s+/g, " ").trim(), params])
@@ -36,15 +54,50 @@ function makeService(existing: Record<string, unknown>[] = []) {
   const doubles = svc as unknown as {
     persistProfiles_: (op: "create" | "update", data: unknown, rest: unknown[]) => Promise<unknown>
     listCottageFoodProfiles: (filter: Record<string, unknown>) => Promise<Record<string, unknown>[]>
-    baseRepository_: { transaction: (task: (manager: unknown) => Promise<unknown>) => Promise<unknown> }
+    baseRepository_: {
+      transaction: (task: (manager: unknown) => Promise<unknown>) => Promise<unknown>
+      getFreshManager: () => unknown
+    }
+    eventBusModuleService_: { emit: (messages: Array<{ name: string; data: unknown }>, options: unknown) => Promise<void> }
   }
   doubles.persistProfiles_ = async (op, data, rest) => {
     persisted.push({ op, data, rest })
     steps.push(["persist", op, data])
+    if (op === "update") {
+      // What the ORM does at flush: one `updated` per id-keyed row, into the
+      // aggregator of the context this call was handed.
+      const context = rest[0] as { messageAggregator?: Aggregator } | undefined
+      for (const row of Array.isArray(data) ? data : [data]) {
+        const id = (row as { id?: unknown }).id
+        if (typeof id !== "string") continue
+        atCommit.push(() =>
+          context?.messageAggregator?.saveRawMessageData({
+            eventName: UPDATED,
+            source: "cottageFoodModuleService",
+            object: "cottage_food_profile",
+            action: "updated",
+            data: { id },
+          })
+        )
+      }
+    }
     return data
   }
   doubles.listCottageFoodProfiles = async (filter) => existing.filter((p) => p.seller_id === filter.seller_id)
-  doubles.baseRepository_ = { transaction: (task) => task(manager) }
+  doubles.baseRepository_ = {
+    transaction: async (task) => {
+      const result = await task(manager)
+      for (const flush of atCommit.splice(0)) flush()
+      steps.push(["commit"])
+      return result
+    },
+    getFreshManager: () => ({ fresh: true }),
+  }
+  doubles.eventBusModuleService_ = {
+    emit: async (messages) => {
+      steps.push(["emit", messages.map((message) => [message.name, message.data])])
+    },
+  }
   return { svc, persisted, steps, manager }
 }
 
@@ -120,11 +173,13 @@ describe("the generated profile writers derive jurisdiction_code", () => {
   it("update: the row whose state is being written is locked before the ORM is handed it, in the same transaction", async () => {
     const { svc, steps, persisted, manager } = makeService()
     await svc.updateCottageFoodProfiles({ id: "p1", state_code: "South Carolina" })
-    // The table lock the update will need, then the row, then the ORM.
-    expect(steps).toEqual([
+    // The table lock the update will need, then the row, then the ORM, all
+    // before the commit.
+    expect(steps.slice(0, 4)).toEqual([
       ["sql", LOCK_TABLE, []],
       ["sql", LOCK_ONE, ["p1"]],
       ["persist", "update", { id: "p1", state_code: "South Carolina", jurisdiction_code: "US-SC" }],
+      ["commit"],
     ])
     // The generated update gets the transaction the lock was taken in.
     expect((persisted[0].rest[0] as { transactionManager: unknown }).transactionManager).toBe(manager)
@@ -132,7 +187,49 @@ describe("the generated profile writers derive jurisdiction_code", () => {
     // Clearing the state is a write of both columns too.
     const clearing = makeService()
     await clearing.svc.updateCottageFoodProfiles({ id: "p1", state_code: null })
-    expect(clearing.steps.map((step) => step[0])).toEqual(["sql", "sql", "persist"])
+    expect(clearing.steps.map((step) => step[0])).toEqual(["sql", "sql", "persist", "commit", "emit"])
+  })
+
+  it("update: the event the generated update raised before the override still leaves, once, after the commit", async () => {
+    // One row, with a state and without one: the transaction is this method's
+    // either way, so the event is this method's to emit either way.
+    const { svc, steps } = makeService()
+    await svc.updateCottageFoodProfiles({ id: "p1", state_code: "SC" })
+    expect(steps.map((step) => step[0])).toEqual(["sql", "sql", "persist", "commit", "emit"])
+    expect(steps[4]).toEqual(["emit", [[UPDATED, { id: "p1" }]]])
+
+    const plain = makeService()
+    await plain.svc.updateCottageFoodProfiles({ id: "p1", permit_number: "7" })
+    expect(plain.steps).toEqual([
+      ["persist", "update", { id: "p1", permit_number: "7" }],
+      ["commit"],
+      ["emit", [[UPDATED, { id: "p1" }]]],
+    ])
+
+    // A list: one event per row, in one emit.
+    const many = makeService()
+    await many.svc.updateCottageFoodProfiles([
+      { id: "p2", state_code: "GA" },
+      { id: "p1", permit_number: "7" },
+    ])
+    expect(many.steps.filter((step) => step[0] === "emit")).toEqual([
+      ["emit", [[UPDATED, { id: "p2" }], [UPDATED, { id: "p1" }]]],
+    ])
+
+    // Through the module's own upsert.
+    const saved = makeService([{ id: "p1", seller_id: "sel_1" }])
+    await saved.svc.upsertProfileForSeller("sel_1", { state_code: "Georgia" })
+    expect(saved.steps.filter((step) => step[0] === "emit")).toEqual([["emit", [[UPDATED, { id: "p1" }]]]])
+  })
+
+  it("update: the context the generated update is handed carries the aggregator this method emits from", async () => {
+    const { svc, persisted } = makeService()
+    await svc.updateCottageFoodProfiles({ id: "p1", state_code: "SC" })
+    const handed = persisted[0].rest[0] as { messageAggregator?: { count: () => number }; manager?: unknown }
+    expect(typeof handed.messageAggregator?.count).toBe("function")
+    // Emitted and cleared: nothing is left to be sent a second time.
+    expect(handed.messageAggregator?.count()).toBe(0)
+    expect(handed.manager).toEqual({ fresh: true })
   })
 
   it("update: a list locks each row that names a state once, in id order; a write that names no state locks nothing", async () => {
@@ -148,18 +245,19 @@ describe("the generated profile writers derive jurisdiction_code", () => {
       ["sql", LOCK_TABLE, []],
       ["sql", `SELECT "id" FROM "cottage_food_profile" WHERE "id" IN (?, ?) ORDER BY "id" FOR UPDATE`, ["p1", "p3"]],
     ])
-    expect(many.steps.map((step) => step[0])).toEqual(["sql", "sql", "persist"])
+    expect(many.steps.map((step) => step[0])).toEqual(["sql", "sql", "persist", "commit", "emit"])
 
     const none = makeService()
     await none.svc.updateCottageFoodProfiles({ id: "p1", permit_number: "7", jurisdiction_code: "US-SC" })
     await none.svc.updateCottageFoodProfiles({ id: "p1", state_code: undefined })
-    expect(none.steps).toEqual([
+    expect(none.steps.filter((step) => step[0] === "sql")).toEqual([])
+    expect(none.steps.filter((step) => step[0] === "persist")).toEqual([
       ["persist", "update", { id: "p1", permit_number: "7" }],
       ["persist", "update", { id: "p1" }],
     ])
   })
 
-  it("joins a transaction the caller is already in, and passes a create's context through untouched", async () => {
+  it("joins a transaction the caller is already in, emits nothing inside it, and passes a create's context through untouched", async () => {
     const { svc, persisted, steps } = makeService()
     const sql: string[] = []
     const callerManager = { execute: async (statement: string) => (sql.push(statement.replace(/\s+/g, " ").trim()), []) }
@@ -168,10 +266,14 @@ describe("the generated profile writers derive jurisdiction_code", () => {
     await svc.updateCottageFoodProfiles({ id: "p1", state_code: "SC" }, sharedContext)
     expect(persisted[0].rest).toEqual([sharedContext])
     expect(persisted[0].rest[0]).toBe(sharedContext)
-    expect(persisted[1].rest[0]).toBe(sharedContext)
-    // The locks went to the caller's manager, not to a transaction of its own.
+    // The update's context is a copy the decorators made; the transaction in it is the caller's.
+    expect((persisted[1].rest[0] as { transactionManager: unknown }).transactionManager).toBe(callerManager)
+    // The locks went to the caller's manager, not to a transaction of its own...
     expect(sql).toEqual([LOCK_TABLE, LOCK_ONE])
     expect(steps.filter((step) => step[0] === "sql")).toEqual([])
+    // ...which was never opened or committed here, so nothing has been flushed
+    // and nothing is emitted: the commit, and what follows it, are the caller's.
+    expect(steps.map((step) => step[0])).toEqual(["persist", "persist"])
   })
 
   it("upsertProfileForSeller: a first save and a later save both go through the derivation", async () => {
