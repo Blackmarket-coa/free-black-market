@@ -20,6 +20,10 @@ const h = await vi.hoisted(async () => {
   return {
     order,
     pending: false,
+    /** Every value a component set its one state to (whether a sign-out failed). */
+    states: [] as unknown[],
+    /** Render as if the last sign-out had failed. */
+    failedShown: false,
     transitions: [] as Array<Promise<unknown>>,
     actions: [] as Array<() => Promise<unknown>>,
     pushToken: undefined as string | undefined,
@@ -46,6 +50,7 @@ vi.mock("react", async (importOriginal) => {
         h.transitions.push(Promise.resolve(callback()))
       },
     ],
+    useState: (initial: unknown) => [initial === false && h.failedShown ? true : initial, (next: unknown) => h.states.push(next)],
   }
 })
 vi.mock("@/lib/helpers/session-lock", () => ({
@@ -62,7 +67,9 @@ vi.mock("@/lib/helpers/session-lock", () => ({
 }))
 vi.mock("@/lib/data/customer", () => ({ signout: h.signout }))
 vi.mock("@/lib/data/vendor-auth", () => ({ sellerLogout: h.sellerLogout }))
-vi.mock("next/navigation", () => ({
+// Next's own unstable_rethrow, so a redirect is told from a failure as in the app.
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
   useRouter: () => ({ refresh: h.refresh }),
   useParams: () => ({ locale: "us" }),
   usePathname: () => "/user",
@@ -83,7 +90,7 @@ import { PortalSignOutButton } from "@/components/sections/Portal/PortalSignOutB
 import { SellerSessionSignOut } from "@/components/sections/Portal/SellerSessionSignOut"
 import { UserNavigation } from "@/components/molecules/UserNavigation/UserNavigation"
 import { opaque } from "@/lib/data/__tests__/support/portal-harness"
-import { attributeValues, elements } from "./support/html"
+import { attributeValues, elementWith, elements, textOf } from "./support/html"
 
 /** The one button in a tree with this test id, and its click. */
 function button(tree: unknown, testId: string) {
@@ -96,8 +103,13 @@ function button(tree: unknown, testId: string) {
 
 const isAsync = (fn: unknown) => Object.prototype.toString.call(fn) === "[object AsyncFunction]"
 
+/** What a server action that redirects rejects with on the client, as Next makes it. */
+const redirected = () => Object.assign(new Error("NEXT_REDIRECT"), { digest: "NEXT_REDIRECT;push;/;307;" })
+
 beforeEach(() => {
   h.order.length = 0
+  h.states.length = 0
+  h.failedShown = false
   h.transitions.length = 0
   h.actions.length = 0
   h.pending = false
@@ -124,14 +136,38 @@ describe("the portal's sign-out", () => {
     expect(h.signout).toHaveBeenCalledWith(undefined)
   })
 
-  it("an action that fails before it returns is still the lock's to pass on: the wrapped action is async", async () => {
+  it("signout's redirect home is passed on for Next to follow, even one thrown before a promise: the wrapped action is async", async () => {
+    const redirect = redirected()
     h.signout.mockImplementationOnce(() => {
-      throw new Error("NEXT_REDIRECT")
+      throw redirect
     })
     button(PortalSignOutButton({}), "portal-sign-out").onClick()
-    // An async wrapper turns that throw into its own rejection, which the transition hands to Next.
-    await expect(h.transitions[0]).rejects.toThrow("NEXT_REDIRECT")
+    // The async wrapper turns that throw into its own rejection; the button
+    // passes it on, and the transition hands it to Next's router.
+    await expect(h.transitions[0]).rejects.toBe(redirect)
     expect(h.order).toEqual(["lock taken", "lock released"])
+    expect(h.states).toEqual([false])
+  })
+
+  it("a sign-out that could not be reached is said, not thrown at the page: the member is still signed in", async () => {
+    h.signout.mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    button(PortalSignOutButton({}), "portal-sign-out").onClick()
+    await expect(h.transitions[0]).resolves.toBeUndefined()
+    // Cleared when pressed, then set: the failure is shown.
+    expect(h.states).toEqual([false, true])
+  })
+
+  it("says so in words, beside the button, and only after a failure", () => {
+    expect(renderToStaticMarkup(<PortalSignOutButton />)).not.toContain("portal-sign-out-failed")
+    h.failedShown = true
+    const html = renderToStaticMarkup(<PortalSignOutButton />)
+    expect(textOf(elementWith(html, "data-testid", "portal-sign-out-failed") ?? "")).toBe(
+      "You're still signed in: we couldn't reach the server. Try again in a moment."
+    )
+    expect(html).toContain('role="alert"')
+    expect(textOf(elementWith(renderToStaticMarkup(<SellerSessionSignOut />), "data-testid", "sign-out-other-seller-failed") ?? "")).toBe(
+      "That account is still signed in on this device: we couldn't reach the server. Try again in a moment."
+    )
   })
 
   it("while it waits, it says so and takes no second press", () => {
@@ -156,6 +192,14 @@ describe("signing another account's seller session out", () => {
     expect(h.sellerLogout).toHaveBeenCalledWith(h.pushToken)
     expect(h.signout).not.toHaveBeenCalled()
     expect(isAsync(h.actions[0])).toBe(true)
+  })
+
+  it("one that could not be reached is said, not thrown, and the page is not read again as if it had worked", async () => {
+    h.sellerLogout.mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    button(SellerSessionSignOut() as ReactElement, "sign-out-other-seller").onClick()
+    await expect(h.transitions[0]).resolves.toBeUndefined()
+    expect(h.states).toEqual([false, true])
+    expect(h.refresh).not.toHaveBeenCalled()
   })
 
   it("while it waits, it says so and takes no second press", () => {

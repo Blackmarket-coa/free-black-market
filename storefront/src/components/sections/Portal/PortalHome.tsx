@@ -6,6 +6,7 @@ import type { PortalBuild } from "@/lib/portal/types"
 import { CharacterCard } from "./CharacterCard"
 import { PortalDestinations, type DestinationEntry, type HomeLiveData } from "./PortalDestinations"
 import { PortalNotice } from "./PortalNotice"
+import { PortalSignOutButton } from "./PortalSignOutButton"
 import { SellerSessionSignOut } from "./SellerSessionSignOut"
 
 /** How each destination listed without the context is reached (contract §9, rows 2 and 3). */
@@ -28,6 +29,12 @@ export type PortalHomeProps = {
    */
   portal: ResolvedPortal | null
   contextNotice: string | null
+  /**
+   * The context answered that the session is over (401): the notice then
+   * offers a way to sign in again, by ending this session first. In a page
+   * render the data layer cannot clear the cookie itself.
+   */
+  contextSignedOut?: boolean
   /** The build as read; null when it was not. */
   build: PortalBuild | null
   /** Set when the build could not be read. */
@@ -46,7 +53,15 @@ export type PortalHomeProps = {
  * is said about the stall. Nothing here offers a purchase or an upgrade, and
  * there is no XP.
  */
-export const PortalHome = ({ greetingName, portal, contextNotice, build, buildNotice, live }: PortalHomeProps) => {
+export const PortalHome = ({
+  greetingName,
+  portal,
+  contextNotice,
+  contextSignedOut = false,
+  build,
+  buildNotice,
+  live,
+}: PortalHomeProps) => {
   const destinations: DestinationEntry[] = portal
     ? portal.destinations
     : destinationsWithoutContext(build?.applied?.decision ?? null).map((id) => ({
@@ -70,7 +85,10 @@ export const PortalHome = ({ greetingName, portal, contextNotice, build, buildNo
           <CharacterCard greetingName={greetingName} build={build} buildFailed={buildNotice !== null} />
           {contextNotice ? (
             <PortalNotice tone="error" testId="context-notice">
-              {contextNotice}
+              <p>{contextNotice}</p>
+              {contextSignedOut ? (
+                <PortalSignOutButton label="Sign out, then sign in again" className="px-0 normal-case underline" />
+              ) : null}
             </PortalNotice>
           ) : null}
           {buildNotice ? (

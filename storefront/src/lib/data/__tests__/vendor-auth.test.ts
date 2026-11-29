@@ -443,6 +443,18 @@ describe.each([
     expect(h.revalidatePath).toHaveBeenCalledWith("/", "layout")
   })
 
+  it("sellerLogout with no seller session left (it expired) still clears its clock, revalidates, and sends nothing", async () => {
+    h.jar.set("_fbm_seller_since", sinceFor(LOGIN_A, NOW - HOUR))
+    h.backend([])
+
+    await sellerLogout()
+
+    expect(h.calls).toEqual([])
+    expect(h.jar.has("_fbm_seller_since")).toBe(false)
+    expect(h.writesTo("_fbm_seller_jwt")).toEqual([{ name: "_fbm_seller_jwt", value: "", options: expect.objectContaining({ maxAge: -1 }) }])
+    expect(h.revalidatePath).toHaveBeenCalledWith("/", "layout")
+  })
+
   it("sellerLogout clears the seller session before it tells the push service, and still sends the ended session's token", async () => {
     const seller = ownSeller({ issuedAt: NOW - HOUR })
     h.jar.set("_fbm_seller_jwt", seller)

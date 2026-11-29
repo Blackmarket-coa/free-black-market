@@ -1,7 +1,7 @@
 "use client"
 
-import { useTransition } from "react"
-import { useRouter } from "next/navigation"
+import { useState, useTransition } from "react"
+import { unstable_rethrow, useRouter } from "next/navigation"
 import { sellerLogout } from "@/lib/data/vendor-auth"
 import { signOutPushToken, withSessionLock } from "@/lib/helpers/session-lock"
 import { PortalNotice } from "./PortalNotice"
@@ -19,14 +19,25 @@ import { PortalNotice } from "./PortalNotice"
  * none detaches every device of that account's store from its order pushes,
  * as the vendor surface's own sign-out always has: whether a member's tidy-up
  * should do that to another account is the owner's call (recorded as open).
+ *
+ * A sign-out that could not be reached is said, not thrown: thrown, it
+ * replaced the page with the error page (measured in review).
  */
 export const SellerSessionSignOut = () => {
   const router = useRouter()
   const [pending, startTransition] = useTransition()
+  const [failed, setFailed] = useState(false)
 
   const signThatAccountOut = () => {
+    setFailed(false)
     startTransition(async () => {
-      await withSessionLock(async () => sellerLogout(signOutPushToken()))
+      try {
+        await withSessionLock(async () => sellerLogout(signOutPushToken()))
+      } catch (error) {
+        unstable_rethrow(error)
+        setFailed(true)
+        return
+      }
       router.refresh()
     })
   }
@@ -47,6 +58,11 @@ export const SellerSessionSignOut = () => {
       >
         {pending ? "Signing that account out…" : "Sign that account out"}
       </button>
+      {failed ? (
+        <p role="alert" className="label-sm text-negative mt-1" data-testid="sign-out-other-seller-failed">
+          That account is still signed in on this device: we couldn&apos;t reach the server. Try again in a moment.
+        </p>
+      ) : null}
     </PortalNotice>
   )
 }

@@ -521,7 +521,7 @@ describe("the /vendor sign-in and sign-out with the portal flag off, as before t
   it.each([
     ["this device only, given its push token", true],
     ["every device of the store, given none, as the vendor surface always has", false],
-  ] as const)("sellerLogout detaches %s, with the seller's token, then clears the seller cookie", async (_label, withDevice) => {
+  ] as const)("sellerLogout clears the seller cookie and detaches %s, with the ended session's token", async (_label, withDevice) => {
     tokens.seller = sellerToken({ login: LOGIN_A, actor: "sel_01", issuedAt: NOW - HOUR })
     h.jar.set("_fbm_seller_jwt", tokens.seller)
     h.jar.set(SELLER_SINCE, sinceFor(LOGIN_A, NOW - HOUR))

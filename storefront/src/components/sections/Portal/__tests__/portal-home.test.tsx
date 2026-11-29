@@ -277,6 +277,14 @@ describe("the character card", () => {
     expect(text).toContain("Change your build")
   })
 
+  it("the market name is the applied build's, not a draft's that was never accepted", () => {
+    const body = appliedBuildBody()
+    const drafted = build({ ...body, draft: { ...(body.draft as Record<string, unknown>), answers: { goals: { main: "grow_or_make" }, display_name: "Unaccepted Name" } } })
+    const text = textOf(elementWith(render({ portal: portal(shopper(), drafted), build: drafted }), "data-testid", "character-card") ?? "")
+    expect(text).toContain("In the market you go by Okra Queen.")
+    expect(text).not.toContain("Unaccepted Name")
+  })
+
   it("before any build, invites one", () => {
     const text = textOf(elementWith(render({ portal: portal(shopper(), null), greetingName: null }), "data-testid", "character-card") ?? "")
     expect(text).toContain("Welcome")
@@ -300,6 +308,16 @@ describe("when the portal could not be read", () => {
     expect(attributeValues(html, "href")).toContain("/us/user/settings")
     // What the build has for later does not depend on the context.
     expect(attributeValues(elementWith(html, "data-testid", "portal-later") ?? "", "data-capability")).toEqual(["deliveries.carry"])
+  })
+
+  it("the session over (a context 401): the notice offers a real way to sign in again, by signing out first", () => {
+    const html = render({ portal: null, contextNotice: "Your session has ended. Sign in again to continue.", contextSignedOut: true })
+    const notice = elementWith(html, "data-testid", "context-notice") ?? ""
+    expect(notice).toContain('data-testid="portal-sign-out"')
+    expect(textOf(notice)).toContain("Sign out, then sign in again")
+    // Any other failure offers no sign-in: the member is signed in.
+    const other = elementWith(render({ portal: null, contextNotice: "We couldn't load this part of your account just now." }), "data-testid", "context-notice") ?? ""
+    expect(other).not.toContain("portal-sign-out")
   })
 
   it("the build failed: a notice, the starting places, and nothing said about a build", () => {

@@ -190,6 +190,14 @@ describe("the /user home with the flag on", () => {
     expect(page).not.toContain('data-capability="stall.status"')
   })
 
+  it("a 401 on the context: the notice, and a way to sign in again", async () => {
+    h.portalContext.mockResolvedValue(failed("signed_out", "Your session has ended. Sign in again to continue."))
+    const page = await html(UserPage())
+    const notice = elementWith(page, "data-testid", "context-notice") ?? ""
+    expect(textOf(notice)).toContain("Your session has ended. Sign in again to continue.")
+    expect(notice).toContain('data-testid="portal-sign-out"')
+  })
+
   it("a 429 on the context says how long to wait", async () => {
     h.portalContext.mockResolvedValue(failed("rate_limited", "Too many requests just now.", { retryAfterSeconds: 20 }))
     const page = await html(UserPage())

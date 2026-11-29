@@ -1,6 +1,7 @@
 "use client"
 
-import { useTransition } from "react"
+import { useState, useTransition } from "react"
+import { unstable_rethrow } from "next/navigation"
 import { signout } from "@/lib/data/customer"
 import { signOutPushToken, withSessionLock } from "@/lib/helpers/session-lock"
 import { cn } from "@/lib/utils"
@@ -18,28 +19,44 @@ import { cn } from "@/lib/utils"
  * press meanwhile.
  *
  * `signout` redirects home when it is done, which Next delivers to the
- * caller as a rejection; the lock passes it on unchanged and the transition
- * hands it to Next's router.
+ * caller as a rejection: that is passed on (`unstable_rethrow`) for Next's
+ * router to follow. Any other failure (the action could not be reached) is
+ * caught and said: the member is still signed in. Uncaught, it replaced the
+ * page with the error page, every cookie still set (measured in review).
  */
-export const PortalSignOutButton = ({ className }: { className?: string }) => {
+export const PortalSignOutButton = ({ className, label = "Sign out" }: { className?: string; label?: string }) => {
   const [pending, startTransition] = useTransition()
+  const [failed, setFailed] = useState(false)
 
   const signOut = () => {
+    setFailed(false)
     startTransition(async () => {
-      await withSessionLock(async () => signout(signOutPushToken()))
+      try {
+        await withSessionLock(async () => signout(signOutPushToken()))
+      } catch (error) {
+        unstable_rethrow(error)
+        setFailed(true)
+      }
     })
   }
 
   return (
-    <button
-      type="button"
-      onClick={signOut}
-      disabled={pending}
-      aria-busy={pending || undefined}
-      data-testid="portal-sign-out"
-      className={cn("label-md uppercase px-4 py-3 my-3 md:my-0 w-full text-left disabled:opacity-50", className)}
-    >
-      {pending ? "Signing out…" : "Sign out"}
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={signOut}
+        disabled={pending}
+        aria-busy={pending || undefined}
+        data-testid="portal-sign-out"
+        className={cn("label-md uppercase px-4 py-3 my-3 md:my-0 w-full text-left disabled:opacity-50", className)}
+      >
+        {pending ? "Signing out…" : label}
+      </button>
+      {failed ? (
+        <p role="alert" className="label-sm text-negative px-4" data-testid="portal-sign-out-failed">
+          You&apos;re still signed in: we couldn&apos;t reach the server. Try again in a moment.
+        </p>
+      ) : null}
+    </>
   )
 }

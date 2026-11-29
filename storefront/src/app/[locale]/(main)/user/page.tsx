@@ -118,6 +118,7 @@ async function configuredHome(customer: HttpTypes.StoreCustomer) {
       greetingName={customer.first_name || null}
       portal={portal}
       contextNotice={contextNotice}
+      contextSignedOut={!context.ok && context.reason === "signed_out"}
       build={readBuild}
       buildNotice={buildNotice}
       live={live}
