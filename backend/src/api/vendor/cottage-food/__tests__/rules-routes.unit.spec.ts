@@ -140,7 +140,15 @@ function world(opts: { profile?: Row | null; rules?: "all" | "none" | "throws"; 
     retrieveCottageFoodLabel: async (id: string) => labels.find((l) => l.id === id),
     createCottageFoodLabels: async (data: Row) => {
       calls.labelWrites++
-      const row = { id: `label_${labels.length + 1}`, ...data }
+      // Every column the model declares, as Postgres answers a row: Phase 6's are there, null, whatever the flag says.
+      const row = {
+        id: `label_${labels.length + 1}`,
+        allergen_details: null,
+        registration_id_snapshot: null,
+        jurisdiction_code_snapshot: null,
+        rule_snapshot: null,
+        ...data,
+      }
       labels.push(row)
       return row
     },
@@ -230,10 +238,7 @@ describe("flag off: the rule store is never read and the new fields are never ta
       }
     }
     // Nothing the body sent was stored: no detail, no snapshot, no ID, and PATCH ignored the product.
-    expect(w.labels[0]).not.toHaveProperty("allergen_details")
-    expect(w.labels[0]).not.toHaveProperty("rule_snapshot")
-    expect(w.labels[0]).not.toHaveProperty("registration_id_snapshot")
-    expect(w.labels[0].product_id).toBeNull()
+    expect(w.labels[0]).toEqual(expect.objectContaining({ allergen_details: null, rule_snapshot: null, registration_id_snapshot: null, product_id: null }))
     expect(w.calls.upserts[0]).toEqual({})
     // The label prints its permit line, as it always did.
     expect(created.body!.text).toContain("Permit #SC-1")
