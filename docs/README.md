@@ -1,5 +1,7 @@
 # Documentation Index
 
+> **Privacy/security software-map alignment (2026-11-27):** [Composition Layer — privacy/security ownership](COMPOSITION_LAYER.md#privacysecurity-composition-and-technical-ownership-2026-11-27) maps supported FBM handoffs to the consolidated [Blackmask software map](https://github.com/Blackmarket-coa/blackmask/blob/main/docs/black-mask/software-map.md) and advanced [Forge tooling](https://github.com/Blackmarket-coa/Forge/blob/master/SOFTWARE_MAP.md). FBM keeps commerce authority; contextual entry/return, consent, role gates and private-data boundaries are proposed integration requirements, not shipped features.
+
 > **December launch audit (2026-11-21):** [Business baseline and FBM/Forge readiness](FBM_DECEMBER_LAUNCH_READINESS.md) records founder-confirmed economics/community direction, existing mobile and creator-tool reuse, platform build boundaries, verification limits and a prioritized backlog for the December 31 target.
 
 > **Shared game planning (2026-11-21):** [Coalition game and creator commerce](FBM_COALITION_GAME_AND_CREATOR_COMMERCE_PLAN.md) adapts Blackout's original companion/collection/cooperative exploration direction to FBM, including optional AR, creator packs, consent, code-adoption boundaries and verified commerce/delivery acceptance. Accepted planning only; no game or dependencies installed.
@@ -239,3 +241,17 @@ Start with the whitepaper; the rest are phase-specific deep dives.
   with tests (no LangGraph dependency, no model calls, not deployed).
 - End-to-end tests: `e2e/README.md`.
 - Repository overview and full layout: `README.md` (repo root).
+
+## Ecosystem gap register — November 28, 2026
+
+- [BMC ecosystem gaps and app ownership](BMC_ECOSYSTEM_GAPS_AND_APP_OWNERSHIP.md) — all ten gaps, existing foundations, primary/supporting apps, proposed entry points, completion criteria and delivery order.
+- [FBM responsibility map](FBM_PRODUCT_STRATEGY.md#ecosystem-business-and-organization-gaps--november-28-2026) — primary ownership of G01, G02, G03, G05, G06, G07, G08 plus explicit cross-app boundaries.
+
+The register is a planning snapshot. It does not promote partial or proposed capabilities to deployed or verified status.
+
+## Long-term problems and Coliseum integration — November 29, 2026
+
+- [FBM problem registry and long-term goals](FBM_PROBLEM_REGISTRY_AND_LONG_TERM_GOALS.md): 192 topics in 48 families, strategic alignment highlights, horizons and evidence-based attribution.
+- [Blackout Coliseum strategy](https://github.com/Blackmarket-coa/blackout/blob/develop/docs/coliseum/STRATEGY_AND_TOPIC_CATALOG.md): debate/evidence records, Armory, official source intake, topic watching and experiments.
+- [Global livestream and recorded-video research](https://github.com/Blackmarket-coa/blackout/blob/develop/docs/research/LIVESTREAM_CREATOR_INCOME_AND_RECORDED_VIDEO.md): income mechanisms, experience gaps and pilots.
+- [FBM live and recorded commerce map](BLACKOUT_LIVE_COMMERCE_MAP.md): transaction, offer validity, delivery and integration requirements.
