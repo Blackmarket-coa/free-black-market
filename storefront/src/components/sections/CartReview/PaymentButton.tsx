@@ -359,7 +359,11 @@ const StripePaymentButton = ({
 
   const handlePayment = async () => {
     setSubmitting(true)
+    // A new press: neither an earlier refusal nor what Stripe said about the
+    // card the last time is about it, and the two would otherwise be read
+    // together when this press is refused with the session kept.
     clearPlaceOrderRefusal()
+    setErrorMessage(null)
 
     if (!stripe || !elements || !card || !cart || !chargeIsCartTotal) {
       setSubmitting(false)
