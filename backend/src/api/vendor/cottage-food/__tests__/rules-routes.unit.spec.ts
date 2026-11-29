@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import { COTTAGE_FOOD_MODULE } from "../../../../modules/cottage-food"
 import CottageFoodModuleService from "../../../../modules/cottage-food/service"
@@ -37,6 +38,9 @@ import { notCovered, scView } from "../../../../modules/cottage-food/__tests__/s
  */
 const FLAG = PHASE0_FEATURE_FLAGS.PLATES_V1
 type Row = Record<string, any>
+/** What Medusa's publishable-key middleware leaves on a store request: a key made up at run time, and its one sales channel. */
+const storefrontKeyContext = () => ({ key: ["pk", "test", randomUUID().slice(0, 8)].join("_"), sales_channel_ids: ["sc_1"] })
+
 type TestRes = { statusCode: number; body: Row | undefined; status: (code: number) => TestRes; json: (payload: Row) => TestRes }
 
 const createRes = (): TestRes => {
@@ -165,7 +169,7 @@ function world(opts: { profile?: Row | null; rules?: "all" | "none" | "throws"; 
       return storeView(opts.rules ?? "all", options.includeDrafts)
     },
   }
-  const owned = opts.owned ?? { prod_mine: "sel_1", prod_theirs: "sel_2" }
+  const owned: Record<string, string> = { ...(opts.owned ?? { prod_mine: "sel_1", prod_theirs: "sel_2" }) }
   const query = {
     graph: async (args: Row) => {
       if (args.entity === "seller_product") {
@@ -194,13 +198,13 @@ function world(opts: { profile?: Row | null; rules?: "all" | "none" | "throws"; 
     },
   }
   const req = (body: Row = {}, params: Row = {}, query: Row = {}) =>
-    ({ body, params, query, _seller_id: "sel_1", _sellerContextResolved: true, scope, publishable_key_context: { key: "pk", sales_channel_ids: ["sc_1"] } }) as never
+    ({ body, params, query, _seller_id: "sel_1", _sellerContextResolved: true, scope, publishable_key_context: storefrontKeyContext() }) as never
   const call = async (handler: (req: never, res: never) => Promise<unknown>, body: Row = {}, params: Row = {}, q: Row = {}) => {
     const res = createRes()
     await handler(req(body, params, q), res as never)
     return res
   }
-  return { svc, profiles, labels, calls, call }
+  return { svc, profiles, labels, calls, call, owned }
 }
 
 afterEach(() => {
@@ -571,5 +575,106 @@ describe("GET /store/cottage-food/disclosures, handler", () => {
     const seller = (await open.call(getDisclosures, {}, {}, { product_ids: "prod_mine" })).body!.sellers.sel_1
     expect(seller.address).toBe("12 King St")
     expect(seller.registration_id).toBe("HBF-1")
+  })
+})
+
+describe("after review", () => {
+  beforeEach(() => {
+    process.env[FLAG] = "true"
+  })
+
+  it("only a refresh rewrites: a rename and every other plain PATCH leave the snapshot and the copied lines as they were", async () => {
+    const w = world({ profile: { registration_id: "HBF-1", permit_number: "SC-1" } })
+    const id = (await w.call(createLabel, { product_name: "Pralines", allergens: ["tree_nuts"], allergen_details: { tree_nuts: ["pecans"] } })).body!.label.id
+    const SNAPSHOT_KEYS = [
+      "rule_snapshot",
+      "registration_id_snapshot",
+      "jurisdiction_code_snapshot",
+      "disclosure_text_snapshot",
+      "business_name_snapshot",
+      "address_snapshot",
+      "permit_number_snapshot",
+    ]
+    const snapshotOf = () => JSON.stringify(SNAPSHOT_KEYS.map((key) => [key, w.labels[0][key]]))
+    const before = snapshotOf()
+    // The profile changes, so a refresh would copy something new.
+    Object.assign(w.profiles[0], { label_business_name: "Renamed Pantry", label_address: "1 New St", registration_id: "HBF-2" })
+    for (const body of [
+      { product_name: "Pecan Pralines" },
+      { net_weight_text: "9 oz" },
+      { reviewed: true },
+      { allergens: ["tree_nuts", "milk"] },
+      { allergen_details: { tree_nuts: ["walnuts"] } },
+      { ingredients: ["Sugar"] },
+      { product_id: "prod_mine" },
+      { refresh_profile_snapshot: false },
+    ]) {
+      const res = await w.call(patchLabel, body, { id })
+      expect(res.statusCode).toBe(200)
+      expect(snapshotOf()).toBe(before)
+    }
+    // The refresh is what changes it.
+    await w.call(patchLabel, { refresh_profile_snapshot: true }, { id })
+    expect(snapshotOf()).not.toBe(before)
+    expect(w.labels[0].business_name_snapshot).toBe("Renamed Pantry")
+  })
+
+  it("a PATCH that sends the label's current product back is no change, even once the product has left the store; a different one is checked", async () => {
+    const w = world()
+    const id = (await w.call(createLabel, { product_name: "Jam", product_id: "prod_mine" })).body!.label.id
+    // The product is no longer linked to this store.
+    delete w.owned.prod_mine
+    for (const product_id of ["prod_mine", "  prod_mine "]) {
+      const res = await w.call(patchLabel, { product_id, net_weight_text: "9 oz" }, { id })
+      expect(res.statusCode).toBe(200)
+      expect(w.labels[0].product_id).toBe("prod_mine")
+      expect(w.labels[0].net_weight_text).toBe("9 oz")
+    }
+    const writes = w.calls.labelWrites
+    expect((await w.call(patchLabel, { product_id: "prod_theirs", net_weight_text: "1 lb" }, { id })).statusCode).toBe(404)
+    expect(w.calls.labelWrites).toBe(writes)
+    // Unlinking is always allowed; sending null to an unlinked label is no change either.
+    expect((await w.call(patchLabel, { product_id: null }, { id })).body!.label.product_id).toBeNull()
+    expect((await w.call(patchLabel, { product_id: "" }, { id })).statusCode).toBe(200)
+    // And relinking it now that it is not the store's is refused.
+    expect((await w.call(patchLabel, { product_id: "prod_mine" }, { id })).statusCode).toBe(404)
+  })
+
+  it("the product id shapes the reviewer measured: a padded own id is trimmed; whitespace is no product; true, false, 0, an object and an array are 404", async () => {
+    for (const flag of ["", "true"]) {
+      process.env[FLAG] = flag
+      const w = world()
+      expect((await w.call(createLabel, { product_name: "Padded", product_id: "  prod_mine  " })).body!.label.product_id).toBe("prod_mine")
+      expect((await w.call(createLabel, { product_name: "Blank", product_id: " \t " })).body!.label.product_id).toBeNull()
+      for (const product_id of [true, false, 0, 1, { id: "prod_mine" }, ["prod_mine"]]) {
+        expect((await w.call(createLabel, { product_name: "Odd", product_id })).statusCode).toBe(404)
+      }
+      expect(w.labels).toHaveLength(2)
+    }
+  })
+
+  it("a label whose stored snapshot is not well formed is answered, flag on or off: list, detail, edit", async () => {
+    for (const flag of ["", "true"]) {
+      process.env[FLAG] = flag
+      const w = world({ profile: { permit_number: "SC-1" } })
+      w.labels.push({
+        id: "odd",
+        seller_id: "sel_1",
+        product_name: "Odd Jam",
+        product_id: null,
+        business_name_snapshot: "Lowcountry Pantry",
+        permit_number_snapshot: "SC-1",
+        allergen_details: null,
+        registration_id_snapshot: null,
+        jurisdiction_code_snapshot: "US-SC",
+        rule_snapshot: { taken_at: "2026-11-29T00:00:00.000Z", rules: [], statement: null, permit_line: false },
+      })
+      const detail = await w.call(getLabel, {}, { id: "odd" })
+      expect(detail.statusCode).toBe(200)
+      // Read as no snapshot: the permit line prints, as on a label made before Phase 6.
+      expect(detail.body!.text).toBe("Odd Jam\nLowcountry Pantry\nPermit #SC-1")
+      expect((await w.call(patchLabel, { reviewed: true }, { id: "odd" })).statusCode).toBe(200)
+      expect((await w.call(listLabels)).statusCode).toBe(200)
+    }
   })
 })

@@ -2,7 +2,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { COTTAGE_FOOD_MODULE } from "../../../../modules/cottage-food"
 import type CottageFoodModuleService from "../../../../modules/cottage-food/service"
 import { getSellerId } from "../../quests/_helpers"
-import { profileForResponse } from "../_helpers"
+import { platesOn, profileForResponse } from "../_helpers"
 import { sellerRuleView } from "../_rules"
 
 /**
@@ -18,8 +18,9 @@ import { sellerRuleView } from "../_rules"
  * zero.
  *
  * With FF_PLATES_V1 on the module is handed the seller's view of their
- * state's rules (`_rules.ts`): expiry is read as a date in the seller's
- * timezone (`expires_on`), the advisories add what the rules say about the
+ * state's rules (`_rules.ts`) and asked for expiry as a date in the seller's
+ * timezone (`expires_on`; the botanical overview and the vendor-quest
+ * substrate ask for the same, so all three count one way), the advisories add what the rules say about the
  * seller's declarations, and `jurisdiction` and `rule_notes` (the annual cap
  * and food-handler rows, "not stated" by South Carolina's sources) are added.
  * With it off the answer is what it was before Plates phase 6.
@@ -33,7 +34,7 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
 
   const service = req.scope.resolve<CottageFoodModuleService>(COTTAGE_FOOD_MODULE)
   const rules = await sellerRuleView(req.scope, () => service.getProfileForSeller(sellerId))
-  const snapshot = await service.getComplianceSnapshot(sellerId, undefined, rules)
+  const snapshot = await service.getComplianceSnapshot(sellerId, undefined, rules, { expiryAsDate: platesOn() })
 
   // The snapshot carries the whole profile row; it leaves as every other
   // vendor response sends it. Same key, same place.

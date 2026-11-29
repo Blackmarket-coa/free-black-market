@@ -32,6 +32,18 @@ async function loadOwnedLabel(
 }
 
 /**
+ * Whether a PATCH's `product_id` is the one the label already has (a blank
+ * string and null both being no product). An editor that sends the whole
+ * label back sends its current product too; that is no change, so it is not
+ * checked again, and an edit to a label whose product has since left the
+ * seller's store is not refused for it. A different product is checked.
+ */
+function sameProduct(sent: unknown, current: string | null | undefined): boolean {
+  const normalised = typeof sent === "string" ? sent.trim() || null : sent
+  return normalised === (current ?? null)
+}
+
+/**
  * GET /vendor/cottage-food/labels/:id
  * The composed label — structured pieces, printable text, and a checklist of
  * what's still missing.
@@ -103,7 +115,7 @@ export const PATCH = async (
   const patch: Record<string, unknown> = { id: req.params.id }
   const plates = platesOn()
 
-  if (plates && "product_id" in body) {
+  if (plates && "product_id" in body && !sameProduct(body.product_id, owned.product_id)) {
     const product = await ownedProductId(req.scope, sellerId, body.product_id)
     if (!product.ok) return res.status(404).json({ message: "Product not found" })
     patch.product_id = product.value

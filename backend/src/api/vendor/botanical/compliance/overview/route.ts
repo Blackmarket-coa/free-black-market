@@ -3,6 +3,7 @@ import { BOTANICAL_MODULE } from "../../../../../modules/botanical"
 import type BotanicalModuleService from "../../../../../modules/botanical/service"
 import { COTTAGE_FOOD_MODULE } from "../../../../../modules/cottage-food"
 import type CottageFoodModuleService from "../../../../../modules/cottage-food/service"
+import { featureFlagState } from "../../../../../shared/feature-flags"
 import { getSellerId } from "../../../quests/_helpers"
 
 /** Frameworks with no consumer-labeling regime → "none_required". */
@@ -35,7 +36,11 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
       service.listActivePathwaysForMaker(makerId),
       service.listPhLogsForMaker(makerId),
       service.listGerminationLogsForMaker(makerId),
-      cottageFood.getComplianceSnapshot(makerId),
+      // Expiry counted as the cottage-food dashboard counts it: as a date in
+      // the seller's timezone with FF_PLATES_V1 on, as before with it off.
+      cottageFood.getComplianceSnapshot(makerId, undefined, undefined, {
+        expiryAsDate: featureFlagState.isEnabled("PLATES_V1"),
+      }),
     ])
 
   const passingPhPathways = new Set(
