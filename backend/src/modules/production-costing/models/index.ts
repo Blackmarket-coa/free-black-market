@@ -1,2 +1,5 @@
 export { default as ProductionCostEntry } from "./production-cost-entry"
 export { CostCategory, CostSource } from "./production-cost-entry"
+export { default as ProductionRecipe } from "./production-recipe"
+export { default as ProductionRecipeLine } from "./production-recipe-line"
+export { RECIPE_LINE_UNITS, type RecipeLineUnit } from "./production-recipe-line"
