@@ -78,7 +78,7 @@ export const ActionNotice = ({ outcome, onDismiss }: { outcome: RuleActionOutcom
 
   if (outcome.ok) {
     return (
-      <div ref={ref} role="status" className="border-ui-tag-green-border bg-ui-tag-green-bg rounded-md border px-4 py-3">
+      <div ref={ref} role="status" data-outcome="success" className="border-ui-tag-green-border bg-ui-tag-green-bg rounded-md border px-4 py-3">
         <Text size="small" weight="plus" className="text-ui-tag-green-text">
           {outcome.title}
         </Text>
