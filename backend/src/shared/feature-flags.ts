@@ -330,6 +330,13 @@ export const PHASE0_FEATURE_FLAGS = {
   // key is left out and those answers are what they were before the column;
   // the code is derived and stored either way, and nothing reads it to allow
   // or refuse anything.
+  // Phase 6: it also decides whether the cottage-food routes read the rules
+  // (api/vendor/cottage-food/_rules.ts builds the view only with it on): the
+  // labels, checklist and compliance view for the seller, the Phase 6 fields
+  // and columns in and out, expiry read as a date, the store's batched
+  // GET /store/cottage-food/disclosures (404 off) and the producer
+  // disclosure's permit lines. Off, those answers are what they were before
+  // Phase 6, byte for byte (integration-tests/http/fixtures/cottage-food-flag-off-goldens.json).
   PLATES_V1: "FF_PLATES_V1",
   // The unified member portal's first release (R1) in the storefront's
   // `/user`: GET /store/portal/context, GET/PUT /store/portal/build and
