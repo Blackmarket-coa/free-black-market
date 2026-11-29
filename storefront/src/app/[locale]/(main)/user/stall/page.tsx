@@ -8,9 +8,13 @@ import { phase1ModuleFlags } from "@/lib/feature-flags"
 import { resolvePortal } from "@/lib/portal/capabilities"
 import { waitSentence } from "@/lib/portal/presentation"
 
-export const metadata: Metadata = {
-  title: "Your Stall",
-  description: "Open your stall, follow your application, and open your stall's tools.",
+/** As on /user/build: with the portal flag off there is no page and no title. */
+export async function generateMetadata(): Promise<Metadata> {
+  if (!phase1ModuleFlags.unifiedPortal) notFound()
+  return {
+    title: "Your Stall",
+    description: "Open your stall, follow your application, and open your stall's tools.",
+  }
 }
 
 /**

@@ -9,9 +9,19 @@ import { retrievePortalBuild } from "@/lib/data/portal"
 import { phase1ModuleFlags } from "@/lib/feature-flags"
 import { waitSentence } from "@/lib/portal/presentation"
 
-export const metadata: Metadata = {
-  title: "Your Build",
-  description: "Answer a few questions and your account puts what you came for first.",
+/**
+ * With the portal flag off this page does not exist, its title included:
+ * a static `metadata` export was served (and became the tab's title) even
+ * though the page itself answered 404 (measured in review). The middleware
+ * keeps the request from reaching this route at all with the flag off; this
+ * is the same rule where the route is reached anyway.
+ */
+export async function generateMetadata(): Promise<Metadata> {
+  if (!phase1ModuleFlags.unifiedPortal) notFound()
+  return {
+    title: "Your Build",
+    description: "Answer a few questions and your account puts what you came for first.",
+  }
 }
 
 /**
