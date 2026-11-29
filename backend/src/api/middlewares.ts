@@ -735,6 +735,21 @@ export default defineMiddlewares({
       ],
     },
     {
+      // Plates pilot, Phase 6: home-kitchen disclosures for up to 50 products
+      // at a time (allergens per product, what each seller published, and
+      // the reviewed rule text for their state). A public read that takes
+      // ids, so it is limited per visitor IP like the catalog. The flag goes
+      // first: with FF_PLATES_V1 off the route is a 404 that counts against
+      // no limit (the handler repeats the check).
+      matcher: "/store/cottage-food/disclosures",
+      method: "GET",
+      middlewares: [
+        requireFeatureFlagMiddleware("PLATES_V1"),
+        trustProxyMiddleware,
+        publicCatalogRateLimiter,
+      ],
+    },
+    {
       // The published commission schedule. Read-only, no seller-specific data,
       // and deliberately as open as the catalog: the whole point of the page it
       // backs is that anyone can check our take rate without an account.

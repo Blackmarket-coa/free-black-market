@@ -90,7 +90,15 @@ describe("a request body cannot set jurisdiction_code", () => {
   it("is not on any of the helper's field lists; state_code is", () => {
     const source = readFileSync(path.join(__dirname, "../_helpers.ts"), "utf8")
     const lists = [...source.matchAll(/const ([A-Z_]+_FIELDS) = \[([\s\S]*?)\] as const/g)]
-    expect(lists.map((m) => m[1])).toEqual(["TEXT_FIELDS", "DATE_FIELDS", "BOOLEAN_FIELDS", "NULLABLE_NUMBER_FIELDS"])
+    // Phase 6 adds two lists read only with FF_PLATES_V1 on; the code is on neither.
+    expect(lists.map((m) => m[1])).toEqual([
+      "TEXT_FIELDS",
+      "DATE_FIELDS",
+      "BOOLEAN_FIELDS",
+      "PLATES_TEXT_FIELDS",
+      "PLATES_BOOLEAN_FIELDS",
+      "NULLABLE_NUMBER_FIELDS",
+    ])
     const fields = lists.flatMap((m) => [...m[2].matchAll(/"([a-z_]+)"/g)].map((f) => f[1]))
     expect(fields).toContain("state_code")
     expect(fields).not.toContain("jurisdiction_code")
@@ -202,12 +210,26 @@ describe("what a vendor response carries", () => {
     expect(res.body?.profile).toEqual(storedRow())
   })
 
+  // Phase 6: with the flag on, the profile and onboarding answers add the
+  // seller's state as FBM reads it (none here: no profile) and, for the
+  // profile, the statement on file for it. With it off they are as before.
+  const NO_STATE = { jurisdiction: { code: null, name: null, coverage: "not_covered" } }
   it.each([
-    ["GET /vendor/cottage-food/profile", getProfile, { profile: null }],
-    ["GET /vendor/cottage-food/onboarding", getOnboarding, { needs_setup: true, profile: null, checklist: [] }],
-    ["GET /vendor/cottage-food/compliance", getCompliance, { has_profile: false, profile: null, advisories: [] }],
-  ] as const)("%s: a seller with no profile is answered as before, flag off and on", async (_name, handler, answer) => {
-    for (const flag of ["", "true"]) {
+    ["GET /vendor/cottage-food/profile", getProfile, { profile: null }, { profile: null, ...NO_STATE, statement: null }],
+    [
+      "GET /vendor/cottage-food/onboarding",
+      getOnboarding,
+      { needs_setup: true, profile: null, checklist: [] },
+      { needs_setup: true, profile: null, checklist: [], ...NO_STATE },
+    ],
+    [
+      "GET /vendor/cottage-food/compliance",
+      getCompliance,
+      { has_profile: false, profile: null, advisories: [] },
+      { has_profile: false, profile: null, advisories: [] },
+    ],
+  ] as const)("%s: a seller with no profile is answered as before with the flag off, and with Phase 6's keys on", async (_name, handler, off, on) => {
+    for (const [flag, answer] of [["", off], ["true", on]] as const) {
       process.env[FLAG] = flag
       const { req, noProfile } = makeReq()
       noProfile()
@@ -215,6 +237,7 @@ describe("what a vendor response carries", () => {
       await handler(req, res as never)
       expect(res.statusCode).toBe(200)
       expect(res.body).toEqual(answer)
+      expect(Object.keys(res.body ?? {})).toEqual(Object.keys(answer))
     }
   })
 

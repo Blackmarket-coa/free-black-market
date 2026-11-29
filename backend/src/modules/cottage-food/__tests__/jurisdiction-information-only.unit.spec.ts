@@ -59,6 +59,8 @@ describe("the profile's jurisdiction_code decides nothing", () => {
     expect(readers).toEqual([
       // Leaves it (and the label's snapshot of it) out of a response unless FF_PLATES_V1 is on; keeps it off the body allowlist.
       "api/vendor/cottage-food/_helpers.ts",
+      // Phase 6: the one reader. Picks the state whose rules are shown; answers a view, never a refusal.
+      "api/vendor/cottage-food/_rules.ts",
       // A comment: the body is not where it comes from.
       "api/vendor/cottage-food/profile/route.ts",
       // Re-exports the backfill's types, and no value (pinned below).
@@ -145,9 +147,11 @@ describe("the profile's jurisdiction_code decides nothing", () => {
     // two store routes and the two label routes (Phase 6) hand the row to
     // `_rules.ts`, which reads the code; they never name it.
     const picksFields = [
+      "api/store/cottage-food/disclosures/route.ts",
       "api/store/cottage-food/producers/[handle]/disclosure/route.ts",
       "api/vendor/botanical/compliance/overview/route.ts",
       "api/vendor/cottage-food/labels/[id]/route.ts",
+      "api/vendor/cottage-food/labels/route.ts",
     ]
     expect(readers.map((s) => s.name).sort()).toEqual([...sendsTheRow, ...picksFields].sort())
 
@@ -182,4 +186,30 @@ describe("the profile's jurisdiction_code decides nothing", () => {
     expect(importsOf(rules)).toEqual(["./models"])
   })
 
+  it("_rules.ts, the code's one reader, is imported only by the cottage-food vendor routes and the two store disclosure routes", () => {
+    const READER = "api/vendor/cottage-food/_rules"
+    const importers = sources
+      .filter((s) => importsOf(s).some((spec) => resolved(s.name, spec) === READER))
+      .map((s) => s.name)
+      .sort()
+    expect(importers).toEqual([
+      "api/store/cottage-food/disclosures/route.ts",
+      "api/store/cottage-food/producers/[handle]/disclosure/route.ts",
+      "api/vendor/cottage-food/compliance/route.ts",
+      "api/vendor/cottage-food/labels/[id]/route.ts",
+      "api/vendor/cottage-food/labels/route.ts",
+      "api/vendor/cottage-food/onboarding/route.ts",
+      "api/vendor/cottage-food/profile/route.ts",
+    ])
+    // The store routes are buyers: they take the buyer views, never the seller's (which holds drafts).
+    for (const name of importers.filter((n) => n.startsWith("api/store/"))) {
+      const text = sources.find((s) => s.name === name)!.text
+      expect(text).toMatch(/\bbuyerRuleViews?\b/)
+      expect(text).not.toMatch(/\bsellerRuleView\b/)
+    }
+    // And the buyer read asks the store for no drafts, then drops any that come back.
+    const reader = sources.find((s) => s.name === `${READER}.ts`)!.text
+    expect(reader).toMatch(/includeDrafts: audience === "seller"/)
+    expect(reader).toMatch(/audience === "seller" \|\| rule\.review_status === "reviewed"/)
+  })
 })

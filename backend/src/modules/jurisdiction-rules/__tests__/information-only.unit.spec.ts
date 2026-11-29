@@ -59,6 +59,14 @@ describe("jurisdiction rules never block a sale", () => {
       "api/admin/jurisdiction-rules/route.ts",
       "api/admin/jurisdiction-rules/schema.ts",
       "api/admin/jurisdiction-sources/route.ts",
+      // Plates Phase 6. The cottage-food routes' one way in: it reads a
+      // seller's or a buyer's view of their state's rules with getRuleView
+      // (pinned below: no other method), only with FF_PLATES_V1 on, and hands
+      // it to the cottage-food module, which never resolves the store. Its
+      // importers (the cottage-food vendor routes and the two store disclosure
+      // routes; nothing on the cart, checkout or order path) are pinned in
+      // `cottage-food/__tests__/jurisdiction-information-only.unit.spec.ts`.
+      "api/vendor/cottage-food/_rules.ts",
       "api/vendor/plates/_shared.ts",
       "api/vendor/plates/jurisdictions/[code]/route.ts",
       "api/vendor/plates/jurisdictions/route.ts",
@@ -82,6 +90,15 @@ describe("jurisdiction rules never block a sale", () => {
     expect(named).toEqual(["../jurisdiction-rules/us-jurisdictions"])
     // And this directory is spelled nowhere else in the file, in any form.
     expect(cottageFood.match(/jurisdiction-rules/g)).toHaveLength(1)
+
+    // Phase 6's reader reads, and only through the one read that leaves out
+    // a version whose text no longer matches its hash: getRuleView. It calls
+    // no writer and no other read on the service.
+    const reader = readFileSync(path.join(SRC, "api/vendor/cottage-food/_rules.ts"), "utf8")
+    expect([...reader.matchAll(/\bstore\.(\w+)\(/g)].map((m) => m[1])).toEqual(["getRuleView"])
+    expect(reader).not.toMatch(/\b(createDraftVersion|markReviewed|withdrawRule|recomputeCoverage|registerSource|openCoverage|listJurisdiction\w*|retrieveJurisdiction\w*)\b/)
+    const fromStore = [...reader.matchAll(/\bfrom\s*(["'`])([^"'`\n]+)\1/g)].map((m) => m[2]).filter((m) => m.includes("jurisdiction-rules"))
+    expect(fromStore).toEqual(["../../../modules/jurisdiction-rules", "../../../modules/jurisdiction-rules", "../../../modules/jurisdiction-rules/service"])
   })
 
   it("is not reached from anything on the cart, checkout or order path", () => {

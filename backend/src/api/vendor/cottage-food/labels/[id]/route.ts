@@ -2,7 +2,15 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { COTTAGE_FOOD_MODULE } from "../../../../../modules/cottage-food"
 import type CottageFoodModuleService from "../../../../../modules/cottage-food/service"
 import { getSellerId } from "../../../quests/_helpers"
-import { sanitizeIngredients, sanitizeAllergens } from "../../_helpers"
+import {
+  ownedProductId,
+  platesOn,
+  renderedForResponse,
+  sanitizeAllergenDetails,
+  sanitizeAllergens,
+  sanitizeIngredients,
+} from "../../_helpers"
+import { sellerRuleView } from "../../_rules"
 
 /**
  * Fetch a label only if it belongs to this seller.
@@ -27,6 +35,12 @@ async function loadOwnedLabel(
  * GET /vendor/cottage-food/labels/:id
  * The composed label — structured pieces, printable text, and a checklist of
  * what's still missing.
+ *
+ * The text reads as the label was printed: from what is stored on it, never
+ * from the rules as they stand now. With FF_PLATES_V1 on the answer adds the
+ * missing list built from the seller's state's rules, the statement on file
+ * (a draft is offered for copying, never printed) and `drift`: what has
+ * changed in the rules since the label was made.
  */
 export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
   const sellerId = await getSellerId(req)
@@ -36,7 +50,8 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
   const owned = await loadOwnedLabel(service, sellerId, req.params.id)
   if (!owned) return res.status(404).json({ message: "Label not found" })
 
-  res.json(await service.renderLabel(req.params.id))
+  const rules = await sellerRuleView(req.scope, () => service.getProfileForSeller(sellerId))
+  res.json(renderedForResponse(await service.renderLabel(req.params.id, rules)))
 }
 
 interface UpdateLabelBody {
@@ -47,8 +62,12 @@ interface UpdateLabelBody {
   allergen_cross_contact_note?: string | null
   /** Seller confirming they've read the composed label. */
   reviewed?: boolean
-  /** Re-snapshot the producer/disclosure lines from the current profile. */
+  /** Re-snapshot the producer/disclosure lines (and, with FF_PLATES_V1 on, the rules) from the current profile. */
   refresh_profile_snapshot?: boolean
+  /** FF_PLATES_V1 on only: link the label to a product of this store, or `null` to unlink. */
+  product_id?: unknown
+  /** FF_PLATES_V1 on only: `{ tree_nuts: ["pecans"] }`, or `null` to clear. */
+  allergen_details?: unknown
 }
 
 /**
@@ -61,6 +80,13 @@ interface UpdateLabelBody {
  * jurisdiction requires. FBM never sets it on their behalf and never marks a
  * label "approved" — that isn't a judgment the platform is in a position to
  * make.
+ *
+ * With FF_PLATES_V1 on it also takes `product_id` (a product of this
+ * seller's store, checked like the create: anything else is 404 "Product not
+ * found" and nothing is written; `null` unlinks) and `allergen_details`, and a
+ * refresh re-takes the rule snapshot too, which is the only way a label's
+ * printed statement changes. With the flag off both fields are ignored, as
+ * they always were.
  */
 export const PATCH = async (
   req: MedusaRequest<UpdateLabelBody>,
@@ -75,6 +101,17 @@ export const PATCH = async (
 
   const body = req.body ?? {}
   const patch: Record<string, unknown> = { id: req.params.id }
+  const plates = platesOn()
+
+  if (plates && "product_id" in body) {
+    const product = await ownedProductId(req.scope, sellerId, body.product_id)
+    if (!product.ok) return res.status(404).json({ message: "Product not found" })
+    patch.product_id = product.value
+  }
+  if (plates && "allergen_details" in body) {
+    const details = sanitizeAllergenDetails(body.allergen_details)
+    if (details !== undefined) patch.allergen_details = details
+  }
 
   if (typeof body.product_name === "string" && body.product_name.trim()) {
     patch.product_name = body.product_name.trim().slice(0, 300)
@@ -101,16 +138,13 @@ export const PATCH = async (
     patch.seller_reviewed_at = body.reviewed ? new Date() : null
   }
 
+  const rules = await sellerRuleView(req.scope, () => service.getProfileForSeller(sellerId))
   if (body.refresh_profile_snapshot) {
-    const profile = await service.getProfileForSeller(sellerId)
-    patch.disclosure_text_snapshot = profile?.label_disclosure_text ?? null
-    patch.business_name_snapshot = profile?.label_business_name ?? null
-    patch.address_snapshot = profile?.label_address ?? null
-    patch.permit_number_snapshot = profile?.permit_number ?? null
+    Object.assign(patch, await service.labelSnapshotFields(sellerId, rules))
   }
 
   await service.updateCottageFoodLabels(patch)
-  res.json(await service.renderLabel(req.params.id))
+  res.json(renderedForResponse(await service.renderLabel(req.params.id, rules)))
 }
 
 /**
