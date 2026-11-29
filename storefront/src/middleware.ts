@@ -252,8 +252,11 @@ export async function middleware(request: NextRequest) {
 
   const countryCode = await getCountryCode(request, regionMap)
 
+  // The first segment must BE the country code. A containment check took
+  // "/user" (which contains "us") as already prefixed, so it was served as the
+  // locale "user" and a member signing in landed on the home page.
   const urlHasCountryCode =
-    countryCode && request.nextUrl.pathname.split("/")[1].includes(countryCode)
+    countryCode && request.nextUrl.pathname.split("/")[1] === countryCode
 
   // If no country code in URL but we can resolve one, redirect to locale-prefixed path
   if (!urlHasCountryCode && countryCode) {
