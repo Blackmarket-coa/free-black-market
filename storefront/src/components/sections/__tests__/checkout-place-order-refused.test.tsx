@@ -24,6 +24,14 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
  * is what the page coming back does to everything under `PaymentWrapper`.
  * Nothing survives from one render to the next but module state, so what the
  * second render shows is what the buyer would be left reading.
+ *
+ * A server render never subscribes, so what `PaymentButton` subscribes with
+ * is kept (`h.stores`, through the `react` mock below) and a test calls it as
+ * React would.
+ *
+ * And, as in that file, every later `useState` update is written down
+ * (`h.stateUpdates`): the card button's own error is state that a server
+ * render never paints again.
  */
 
 const h = vi.hoisted(() => {
@@ -38,6 +46,9 @@ const h = vi.hoisted(() => {
     payButton: { props: undefined as undefined | { disabled?: boolean; onClick?: () => unknown } },
     /** As in checkout-card-payment-refused.test.tsx: the card button starts as its effect would leave it for a complete card. */
     cardEntered: false,
+    stateUpdates: [] as unknown[],
+    /** Every `useSyncExternalStore` read: what it subscribes with and what it reads. */
+    stores: [] as Array<{ subscribe: (listener: () => void) => () => void; getSnapshot: () => unknown }>,
   }
 })
 
@@ -45,7 +56,22 @@ vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>()
   return {
     ...actual,
-    useState: (initial: unknown) => actual.useState(h.cardEntered && initial === true ? false : initial),
+    useState: (initial: unknown) => {
+      const [value, set] = actual.useState(h.cardEntered && initial === true ? false : initial)
+      const recordingSet = (next: unknown) => {
+        h.stateUpdates.push(next)
+        set(next)
+      }
+      return [value, recordingSet]
+    },
+    useSyncExternalStore: <T,>(
+      subscribe: (listener: () => void) => () => void,
+      getSnapshot: () => T,
+      getServerSnapshot?: () => T
+    ): T => {
+      h.stores.push({ subscribe, getSnapshot })
+      return actual.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
+    },
   }
 })
 
@@ -102,12 +128,12 @@ vi.mock("@stripe/react-stripe-js", async (importOriginal) => {
 
 let PaymentButton: typeof import("../CartReview/PaymentButton").default
 let PaymentWrapper: typeof import("../../organisms/PaymentContainer/PaymentWrapper").default
-let clearPlaceOrderRefusal: typeof import("@/lib/helpers/place-order-refusal").clearPlaceOrderRefusal
+let refusalStore: typeof import("@/lib/helpers/place-order-refusal")
 
 beforeAll(async () => {
   PaymentButton = (await import("../CartReview/PaymentButton")).default
   PaymentWrapper = (await import("../../organisms/PaymentContainer/PaymentWrapper")).default
-  clearPlaceOrderRefusal = (await import("@/lib/helpers/place-order-refusal")).clearPlaceOrderRefusal
+  refusalStore = await import("@/lib/helpers/place-order-refusal")
 })
 
 beforeEach(() => {
@@ -117,8 +143,10 @@ beforeEach(() => {
   h.subscriptionsOn = false
   h.payButton.props = undefined
   h.cardEntered = false
+  h.stateUpdates.length = 0
+  h.stores.length = 0
   // Module state: what one test recorded is not another's.
-  clearPlaceOrderRefusal()
+  refusalStore.clearPlaceOrderRefusal()
 })
 
 const CARD = "pp_stripe_stripe"
@@ -340,5 +368,130 @@ describe("when nothing is to be said", () => {
     const html = checkout(cartWith(20, [{ provider_id: CARD, amount: 20, id: "payses_new" }]))
     expect(html).not.toContain(AMOUNT_MISMATCH_MESSAGE)
     expect(html).not.toContain('data-testid="place-order-refusal"')
+  })
+})
+
+describe("refusals no Server Action brings back", () => {
+  it("a cart with tickets and other lines: says tickets check out on their own, and places nothing", async () => {
+    const MIXED =
+      "Tickets must be checked out on their own. Please purchase the tickets in your cart separately from other items."
+    h.cardEntered = true
+    const cart = cartWith(20, [{ provider_id: CARD, amount: 20 }], [ticketLine, plainLine])
+    checkout(cart)
+
+    await h.payButton.props?.onClick?.()
+
+    expect(h.placeOrder).not.toHaveBeenCalled()
+    expect(h.placeTicketOrder).not.toHaveBeenCalled()
+    expect(textOf(checkout(cart))).toContain(MIXED)
+  })
+
+  it("an error the action threw: says what it was, without the SDK's prefix", async () => {
+    const UNREACHABLE = "The store could not be reached. Please try again."
+    h.cardEntered = true
+    const cart = cartWith(20, [{ provider_id: CARD, amount: 20 }])
+    checkout(cart)
+    h.placeOrder.mockRejectedValueOnce(new Error(`Error setting up the request: ${UNREACHABLE}`))
+
+    await h.payButton.props?.onClick?.()
+    expect(h.placeOrder).toHaveBeenCalledTimes(1)
+
+    const text = textOf(checkout(cart))
+    expect(text).toContain(UNREACHABLE)
+    expect(text).not.toContain("Error setting up the request")
+  })
+})
+
+describe("a second press", () => {
+  it("manual provider: forgets the first press's refusal", async () => {
+    vi.stubEnv("NODE_ENV", "development")
+    try {
+      const cart = cartWith(20, [{ provider_id: MANUAL, amount: 20 }])
+      checkout(cart)
+      h.placeOrder.mockResolvedValueOnce(refusal("cart_completion_incomplete", INCOMPLETE_MESSAGE))
+      await h.payButton.props?.onClick?.()
+      expect(textOf(checkout(cart))).toContain(INCOMPLETE_MESSAGE)
+
+      // Pressed again on the page that came back, and placed.
+      h.placeOrder.mockRejectedValueOnce(redirected())
+      await h.payButton.props?.onClick?.()
+
+      expect(h.placeOrder).toHaveBeenCalledTimes(2)
+      expect(checkout(cart)).not.toContain('data-testid="place-order-refusal"')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it("ticket checkout for a cart that owes nothing: forgets the first press's refusal", async () => {
+    const SEAT_TAKEN = "Seat 7 in row 1 is no longer available. Please choose another seat."
+    const cart = cartWith(0, [], [ticketLine])
+    checkout(cart)
+    h.placeTicketOrder.mockResolvedValueOnce(refusal("seat_unavailable", SEAT_TAKEN))
+    await h.payButton.props?.onClick?.()
+    expect(textOf(checkout(cart))).toContain(SEAT_TAKEN)
+
+    h.placeTicketOrder.mockRejectedValueOnce(redirected())
+    await h.payButton.props?.onClick?.()
+
+    expect(h.placeTicketOrder).toHaveBeenCalledTimes(2)
+    expect(checkout(cart)).not.toContain('data-testid="place-order-refusal"')
+  })
+
+  it("card: clears what Stripe said about the card the last time, so a decline is not read beside this press's refusal", async () => {
+    const DECLINED = "Your card was declined."
+    h.cardEntered = true
+    const cart = cartWith(20, [{ provider_id: CARD, amount: 20 }])
+    checkout(cart)
+    h.confirmCardPayment.mockResolvedValueOnce({ error: { message: DECLINED, payment_intent: { status: "requires_payment_method" } } })
+    await h.payButton.props?.onClick?.()
+    expect(h.stateUpdates).toContain(DECLINED)
+    expect(h.placeOrder).not.toHaveBeenCalled()
+
+    // The same button again (a decline brings no new page): the card goes
+    // through, and the order is refused with the session kept.
+    h.placeOrder.mockResolvedValueOnce(refusal("cart_completion_incomplete", INCOMPLETE_MESSAGE))
+    const atPress = h.stateUpdates.length
+    await h.payButton.props?.onClick?.()
+    const updates = h.stateUpdates.slice(atPress)
+
+    expect(h.placeOrder).toHaveBeenCalledTimes(1)
+    // Submitting, then the card's error set back to none, before Stripe is asked.
+    expect(updates.slice(0, 2)).toEqual([true, null])
+    expect(updates).not.toContain(DECLINED)
+    expect(textOf(checkout(cart))).toContain(INCOMPLETE_MESSAGE)
+  })
+})
+
+describe("the store as PaymentButton reads it", () => {
+  /** PaymentButton's read of the refusal store, out of every `useSyncExternalStore` in the tree. */
+  const refusalRead = () => {
+    const reads = h.stores.filter((read) => read.getSnapshot === refusalStore.currentPlaceOrderRefusal)
+    expect(reads.length).toBeGreaterThan(0)
+    return reads[reads.length - 1]
+  }
+
+  it("subscribes, so a refusal recorded while the button stays mounted is drawn", async () => {
+    // The manual provider: the page around the button is the same `<div>`
+    // before and after, so PaymentButton stays mounted, and is told.
+    vi.stubEnv("NODE_ENV", "development")
+    try {
+      checkout(cartWith(20, [{ provider_id: MANUAL, amount: 20 }]))
+      const listener = vi.fn()
+      const unsubscribe = refusalRead().subscribe(listener)
+      h.placeOrder.mockResolvedValueOnce(refusal("cart_seller_inactive", SELLER_INACTIVE_MESSAGE))
+
+      await h.payButton.props?.onClick?.()
+
+      // Told once: the press had nothing to clear, then the refusal.
+      expect(listener).toHaveBeenCalledTimes(1)
+      expect(refusalRead().getSnapshot()).toMatchObject({ cartId: "cart_1", message: SELLER_INACTIVE_MESSAGE })
+
+      unsubscribe()
+      refusalStore.clearPlaceOrderRefusal()
+      expect(listener).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })
