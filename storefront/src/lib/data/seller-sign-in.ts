@@ -10,12 +10,14 @@ import { backendRequest, tokenFromAnswer } from "./backend-request"
 /**
  * A seller sign-in with the member's password, on behalf of the login the
  * customer session belongs to. Shared by the portal's two seller flows:
- * "Open stall tools" (`sellerStepUp`, which keeps the token) and "Open your
- * stall" (`applyToSell`, which files one application with it and drops it).
+ * "Open stall tools" (`stepUpSellerSession`, lib/data/seller-step-up.ts,
+ * which keeps the token) and "Open your stall" (`applyToSell`,
+ * lib/data/portal.ts, which files one application with it and lets it go).
  *
  * NOT a `"use server"` module, and it must never become one: this function
  * returns a token, and every export of a `"use server"` module is callable
- * from the browser with its return value sent there.
+ * from the browser with its return value sent there. It reads no cookie: the
+ * caller says which login the sign-in must be for.
  *
  * The token is handed on only when the backend answered it and it names the
  * same login as the customer token (`auth_identity_id`). A token for any

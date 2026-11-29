@@ -237,6 +237,47 @@ describe("the fixtures", () => {
     expect(portal.stall.reason).toBe("flag_off")
   })
 
+  it("flag off: nothing about the login is passed on either, so a page cannot learn from it whether there is a stall", () => {
+    // Everything a page could read a fact from, in every state it can be in.
+    const stores: PortalStore[] = [
+      live(),
+      live({ store_status: "SUSPENDED" }),
+      { link: "unmatched", message: "This account's store link needs a look from support." },
+      { link: "closed" },
+      { link: "removed" },
+      { link: "none" },
+    ]
+    const answers = stores.flatMap((store) =>
+      (["none", "same_login", "other_login"] as const).map((sellerSession) =>
+        resolve({
+          context: context({
+            store,
+            application: application("accepted"),
+            build: { draft_revision: 4, applied_version: 2, applied_at: "2026-11-21T09:00:00.000Z" },
+          }),
+          applied: SELLING_BUILD,
+          sellerSession,
+          flags: { unifiedPortal: false, off: ["messages"] },
+        })
+      )
+    )
+
+    // One answer, whatever went in.
+    for (const answer of answers) expect(answer).toEqual(answers[0])
+    expect(answers[0].stall).toEqual({
+      shown: false,
+      actions: STALL_ACTIONS.map((id) => ({ id, resolution: FLAG_OFF })),
+      primary: null,
+      reason: "flag_off",
+      message: null,
+      store: null,
+      application: null,
+      otherSellerSession: false,
+    })
+    expect(answers[0].build).toEqual({ draftRevision: 0, appliedVersion: null, appliedAt: null })
+    expect(JSON.stringify(answers[0])).not.toMatch(/Ada|adas-garden|harvest|accepted|support|2026/)
+  })
+
   it.each(["SUSPENDED", "INACTIVE"] as const)("suspended (%s): the store's tools are off, with or without a session", (status) => {
     for (const sellerSession of ["none", "same_login", "other_login"] as const) {
       const portal = resolve({ context: context({ store: live({ store_status: status }) }), sellerSession })

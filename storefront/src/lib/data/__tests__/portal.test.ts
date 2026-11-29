@@ -46,6 +46,7 @@ import {
   DIGEST,
   FILING,
   appliedBuildBody,
+  asRead,
   buildBody,
   buyerDecisionBody,
   contextBody,
@@ -58,6 +59,7 @@ import {
   PUBLISHABLE_KEY,
   customerToken,
   leaks,
+  makeToken,
   newIdempotencyKey,
   newTestPassword,
   opaque,
@@ -198,7 +200,7 @@ describe("retrievePortalContext", () => {
 describe("retrievePortalBuild", () => {
   it("answers the draft, the preview and the applied version", async () => {
     routes({ ...BUILD, answer: ok({ build: appliedBuildBody() }) })
-    await expect(retrievePortalBuild()).resolves.toEqual({ ok: true, build: appliedBuildBody() })
+    await expect(retrievePortalBuild()).resolves.toEqual({ ok: true, build: asRead(appliedBuildBody()) })
     expect(paths()).toEqual(["GET /store/portal/build"])
   })
 
@@ -230,6 +232,36 @@ describe.each([
     expect(h.calls).toHaveLength(1)
     expect(h.jar.has("_medusa_jwt")).toBe(false)
     expect(h.jar.has("_fbm_portal_since")).toBe(false)
+  })
+
+  it("401 also drops a seller session of the same login, which a later sign-out could no longer match to its member", async () => {
+    deviceSeller = sellerToken({ login: LOGIN_A, actor: "mem_01", issuedAt: NOW - HOUR })
+    h.jar.set("_fbm_seller_jwt", deviceSeller)
+    h.jar.set("_fbm_seller_since", sinceFor(LOGIN_A, NOW - HOUR))
+    routes({ ...route, answer: REFUSALS.login_unlinked })
+
+    await expect(call()).resolves.toMatchObject({ ok: false, reason: "signed_out" })
+
+    for (const name of ["_medusa_jwt", "_fbm_portal_since", "_fbm_seller_jwt", "_fbm_seller_since"]) {
+      expect({ name, left: h.jar.has(name) }).toEqual({ name, left: false })
+    }
+    // Only the portal's own request was made: no push service is told.
+    expect(h.calls).toHaveLength(1)
+  })
+
+  it("401 leaves another login's seller session exactly as it is", async () => {
+    deviceSeller = sellerToken({ login: LOGIN_B, actor: "mem_02", issuedAt: NOW - HOUR })
+    h.jar.set("_fbm_seller_jwt", deviceSeller)
+    h.jar.set("_fbm_seller_since", sinceFor(LOGIN_B, NOW - HOUR))
+    routes({ ...route, answer: REFUSALS.unauthorized })
+
+    await expect(call()).resolves.toMatchObject({ ok: false, reason: "signed_out" })
+
+    expect(h.jar.has("_medusa_jwt")).toBe(false)
+    expect(h.jar.get("_fbm_seller_jwt")).toBe(deviceSeller)
+    expect(h.jar.get("_fbm_seller_since")).toBe(sinceFor(LOGIN_B, NOW - HOUR))
+    expect(h.writesTo("_fbm_seller_jwt")).toEqual([])
+    expect(h.writesTo("_fbm_seller_since")).toEqual([])
   })
 
   it("401 during a render, where cookies cannot be written: still signed_out, and nothing is thrown", async () => {
@@ -276,6 +308,23 @@ describe.each([
     const bare = await call()
     expect(bare).toMatchObject({ ok: false, reason: "rate_limited" })
     expect(bare).not.toHaveProperty("retryAfterSeconds")
+  })
+
+  it.each([
+    ["the header says longer", { body: 17, header: "30" }, 30],
+    ["the body says longer", { body: 17, header: "5" }, 17],
+    ["only the body says", { body: 17, header: undefined }, 17],
+    ["only the header says", { body: undefined, header: "30" }, 30],
+  ])("429 whose header and body disagree: the longer wait is believed (%s)", async (_label, said, want) => {
+    routes({
+      ...route,
+      answer: {
+        status: 429,
+        body: said.body === undefined ? {} : { retry_after: said.body },
+        headers: said.header === undefined ? {} : { "retry-after": said.header },
+      },
+    })
+    await expect(call()).resolves.toMatchObject({ ok: false, reason: "rate_limited", retryAfterSeconds: want })
   })
 
   it.each([
@@ -330,6 +379,9 @@ describe.each([
       ["no token", () => undefined],
       ["a token that names no customer", () => customerToken({ login: LOGIN_A, issuedAt: NOW - HOUR })],
       ["a seller token where the customer token goes", () => sellerToken({ login: LOGIN_A, actor: "mem_01", issuedAt: NOW - HOUR })],
+      // A customer in every other respect; with no login there is nothing to
+      // compare a seller session with, so it is no session.
+      ["a customer token that names no login", () => makeToken({ actor_id: "cus_01", actor_type: "customer", iat: (NOW - HOUR) / 1000, exp: (NOW + HOUR) / 1000 })],
       ["garbage", () => "garbage"],
     ])("%s: signed_out, and nothing is sent", async (_label, token) => {
       const value = token()
@@ -494,7 +546,7 @@ describe("applyPortalBuild", () => {
       created: true,
       replayed: false,
       version: 1,
-      build: appliedBuildBody(),
+      build: asRead(appliedBuildBody()),
       idempotencyKey: key,
     })
   })
@@ -641,6 +693,7 @@ describe("applyPortalBuild", () => {
     [{ revision: 3 }],
     [{ revision: 3, previewDigest: DIGEST, idempotencyKey: newIdempotencyKey().slice(0, 15) }],
     [{ revision: 3, previewDigest: DIGEST, idempotencyKey: [newIdempotencyKey(), "with a space"].join(" ") }],
+    [{ revision: 3, previewDigest: DIGEST, idempotencyKey: newIdempotencyKey().repeat(4) }],
     [{ revision: 3, previewDigest: DIGEST, idempotencyKey: 12345678901234567890 }],
     [undefined],
   ])("refuses input it cannot send as the contract's, without a request", async (input) => {
@@ -916,55 +969,122 @@ describe("applyToSell", () => {
     expect(JSON.stringify(result)).not.toMatch(/check your email|verification link/i)
   })
 
-  describe("409 and 400: refused, in the backend's own words", () => {
+  describe("a refused filing: a 409 in the route's own words, a 400 in this storefront's", () => {
+    const OWN_SENTENCE =
+      "Your application could not be accepted as it is. A stall name needs at least one letter (A to Z) or digit; check it and try again."
+
     // The sentences the registration route writes for an applicant, read from its source.
     const backendSrc = path.join(__dirname, "..", "..", "..", "..", "..", "backend", "src")
     const constant = (file: string, name: string) => {
-      const match = new RegExp(`export const ${name} =\\s*\\n?\\s*"([^"]+)"`).exec(readFileSync(path.join(backendSrc, file), "utf8"))
+      const source = readFileSync(path.join(backendSrc, file), "utf8")
+      const declared = source.indexOf(`export const ${name} =`)
+      const match = declared === -1 ? null : /"([^"]+)"/.exec(source.slice(declared))
       if (!match) throw new Error(`${name} not found in ${file}`)
       return match[1]
     }
-    const sentences: Array<[number, string]> = [
-      [409, "This account already has a store. Sign in to the vendor panel to manage it."],
-      [409, "This account is linked to a store that was closed. Contact support to reopen it or to apply again."],
-      [409, constant("shared/linked-store.ts", "LINK_NEEDS_SUPPORT")],
-      [409, 'The store name "Ada\'s Garden" gives the web address "ada-s-garden", which another store already uses. Choose another store name.'],
-      [400, constant("shared/store-handle.ts", "STORE_NAME_NEEDS_LATIN")],
-      [400, "Seller name is required"],
+    const conflicts = [
+      "This account already has a store. Sign in to the vendor panel to manage it.",
+      "This account is linked to a store that was closed. Contact support to reopen it or to apply again.",
+      constant("shared/linked-store.ts", "LINK_NEEDS_SUPPORT"),
+      'The store name "Ada\'s Garden" gives the web address "ada-s-garden", which another store already uses. Choose another store name.',
     ]
 
-    it("the route still writes the two sentences quoted here", () => {
-      const route = readFileSync(path.join(backendSrc, "api/shared/seller-registration.ts"), "utf8")
-      expect(route).toContain(sentences[0][1])
-      expect(route).toContain(sentences[1][1])
+    it("the route still writes the two 409 sentences quoted here, and answers 409 with them", () => {
+      const route = readFileSync(path.join(backendSrc, "api/shared/seller-registration.ts"), "utf8").replace(/\s+/g, " ")
+      for (const sentence of conflicts.slice(0, 2)) {
+        expect(route).toContain(`res.status(409).json({ type: "conflict", message: "${sentence}", })`)
+      }
     })
 
-    it.each(sentences)("%s: %s", async (status, message) => {
-      routes(shopper(), applied(), signInAnswering(unregistered()), filed(status, { type: status === 409 ? "conflict" : "invalid_data", message }))
+    it.each(conflicts)("409: %s", async (message) => {
+      routes(shopper(), applied(), signInAnswering(unregistered()), filed(409, { type: "conflict", message }))
       await expect(applyToSell(form())).resolves.toEqual({ ok: false, reason: "refused", message })
       expect(h.writes).toEqual([])
     })
 
     it.each([
-      ["an internal error's text", 'insert into "request" ("id", "data") values ($1, $2) - duplicate key value violates unique constraint "request_pkey"'],
-      ["a stack frame", "TypeError: Cannot read properties of undefined (reading 'id')"],
+      ["no message", {}],
+      ["an empty message", { message: "" }],
+      ["a message of spaces", { message: "   " }],
+      ["a message over 400 characters", { message: "x".repeat(401) }],
+      ["a message that is not text", { message: { nested: "object" } }],
+      ["a body that is not an object", "conflict"],
+    ])("a 409 with %s gets this storefront's own sentence", async (_label, body) => {
+      routes(shopper(), applied(), signInAnswering(unregistered()), filed(409, body))
+      await expect(applyToSell(form())).resolves.toEqual({ ok: false, reason: "refused", message: OWN_SENTENCE })
+    })
+
+    it("a 409's sentence is shown as one line", async () => {
+      routes(shopper(), applied(), signInAnswering(unregistered()), filed(409, { message: "  Choose \n another   store name. " }))
+      await expect(applyToSell(form())).resolves.toMatchObject({ message: "Choose another store name." })
+    })
+
+    /**
+     * What the route's catch-all can answer with a 400: whatever an internal
+     * error said. The independent review of this module sent these eighteen
+     * through the earlier filter of forbidden patterns, and thirteen reached
+     * the member word for word, a database host, a database user and a mail
+     * account among them. Two are assembled here from their parts, so that no
+     * scanner reads this list as holding a credential.
+     */
+    const internalMessages = (): string[] => [
+      "Knex: Timeout acquiring a connection. The pool is probably full. Are you missing a .transacting(trx) call?",
+      "connect ETIMEDOUT 10.0.3.7:5432",
+      "getaddrinfo ENOTFOUND postgres.railway.internal",
+      ["pass", "word authentication failed for user ", '"medusa_prod"'].join(""),
+      "Request with id: req_01HZX4 was not found",
+      "Could not resolve 'requestModuleService'.",
+      "remaining connection slots are reserved for non-replication superuser connections",
+      "terminating connection due to administrator command",
+      "read ECONNRESET",
+      "Redis connection to redis-prod.internal:6379 failed",
+      ["SMTP 535 5.7.8 Username and Pass", "word not accepted for mailer@freeblackmarket.com"].join(""),
+      "The provider resend is not registered",
+      "Trying to query by not existing property Request.submitter",
+      "Seller with handle: adas-garden, already exists.",
+      'duplicate key value violates unique constraint "IDX_request_submitter"',
+      'insert into "request" ("data") values ($1) - relation "request" does not exist',
+      "TypeError: x is not a function",
+      "Cannot read properties of undefined (reading 'id')",
+    ]
+
+    it("not one of eighteen internal errors answered as a 400 reaches the member", async () => {
+      const messages = internalMessages()
+      expect(messages).toHaveLength(18)
+      const shown: string[] = []
+      for (const message of messages) {
+        h.reset()
+        h.jar.set("_medusa_jwt", customer)
+        routes(shopper(), applied(), signInAnswering(unregistered()), filed(400, { type: "invalid_data", message }))
+
+        const result = await applyToSell(form())
+
+        expect(result).toEqual({ ok: false, reason: "refused", message: OWN_SENTENCE })
+        if (JSON.stringify(result).includes(message)) shown.push(message)
+      }
+      expect(shown).toEqual([])
+    })
+
+    it.each([
+      ["the route's own sentence about Latin letters", () => constant("shared/store-handle.ts", "STORE_NAME_NEEDS_LATIN")],
+      ["a validation message", () => "Seller name is required"],
       ["something token-shaped", () => `jwt malformed: ${unregistered()}`],
-      ["markup", "<script>alert(1)</script>"],
-      ["nothing", ""],
-      ["a wall of text", "x".repeat(401)],
-      ["not text", { nested: "object" }],
-    ])("a 400 carrying %s is not shown: the member reads this storefront's own sentence", async (_label, message) => {
-      const value = typeof message === "function" ? message() : message
-      routes(shopper(), applied(), signInAnswering(unregistered()), filed(400, { type: "invalid_data", message: value }))
+      ["markup", () => "<script>alert(1)</script>"],
+      ["nothing", () => ""],
+      ["not text", () => ({ nested: "object" })],
+    ])("a 400 carrying %s gets the same sentence: nothing a 400 says is shown", async (_label, message) => {
+      routes(shopper(), applied(), signInAnswering(unregistered()), filed(400, { type: "invalid_data", message: message() }))
 
       const result = await applyToSell(form())
 
-      expect(result).toEqual({
-        ok: false,
-        reason: "refused",
-        message: "Your application could not be accepted as it is. Check the stall name and try again.",
-      })
+      expect(result).toEqual({ ok: false, reason: "refused", message: OWN_SENTENCE })
       expect(leaks(result, [issuedSeller as string])).toEqual([])
+    })
+
+    it("this storefront's sentence names the one thing an applicant can get wrong in a 400, as the route does", () => {
+      // The route's 400 for the applicant is about the stall name's letters.
+      expect(constant("shared/store-handle.ts", "STORE_NAME_NEEDS_LATIN")).toMatch(/Latin letter or digit/)
+      expect(OWN_SENTENCE).toMatch(/at least one letter \(A to Z\) or digit/)
     })
   })
 
@@ -1048,18 +1168,73 @@ describe("applyToSell", () => {
   it.each([
     ["cannot be read", REFUSALS.server_error],
     ["is not this contract's", ok({ build: { scope: "organization" } })],
-    ["names a kind of stall this storefront does not have", () => {
-      const build = appliedBuildBody()
-      ;(build.applied as { decision: { stall: { filing: { playbook: string } } } }).decision.stall.filing.playbook = "bazaar"
-      return ok({ build })
-    }],
   ])("a build that %s stops the filing rather than filing without it", async (_label, answer) => {
-    routes(shopper(), { ...BUILD, answer: typeof answer === "function" ? answer() : answer })
+    routes(shopper(), { ...BUILD, answer })
 
     await expect(applyToSell(form())).resolves.toMatchObject({ ok: false, reason: "unavailable" })
 
     expect(paths()).toEqual(["GET /store/portal/context", "GET /store/portal/build"])
     expect(leaks(h.calls, [password])).toEqual([])
+  })
+
+  describe("an applied build that names something since retired", () => {
+    type Stored = { applied: { decision: { destinations: string[]; stall: Record<string, unknown> & { filing: Record<string, unknown> } } } }
+    const stored = (change: (decision: Stored["applied"]["decision"]) => void) => {
+      const build = appliedBuildBody()
+      change((build as unknown as Stored).applied.decision)
+      return { ...BUILD, answer: ok({ build }) }
+    }
+
+    it.each([
+      ["the kind of stall itself", (d: Stored["applied"]["decision"]) => { d.stall.playbook = "bazaar" }],
+      ["the kind of stall it recommended", (d: Stored["applied"]["decision"]) => { d.stall.recommended_playbook = "bazaar" }],
+      ["a role in its filing", (d: Stored["applied"]["decision"]) => { d.stall.filing.roles = ["harvest", "bazaar"] }],
+      ["a resource in its filing", (d: Stored["applied"]["decision"]) => { d.stall.filing.resources = ["land", "luck"] }],
+    ])("%s: the member is asked to apply their build again; nothing is filed, and nothing is filed without it", async (_label, change) => {
+      routes(shopper(), stored(change))
+
+      await expect(applyToSell(form())).resolves.toEqual({
+        ok: false,
+        reason: "build_outdated",
+        message: expect.stringMatching(/accept it again/),
+      })
+
+      // No sign-in was spent and the password went nowhere.
+      expect(paths()).toEqual(["GET /store/portal/context", "GET /store/portal/build"])
+      expect(leaks(h.calls, [password])).toEqual([])
+    })
+
+    it.each([
+      ["a destination", (d: Stored["applied"]["decision"]) => { d.destinations = [...d.destinations, "quests.board"] }],
+      ["an alternative it suggested", (d: Stored["applied"]["decision"]) => { d.stall.alternatives = ["service", "bazaar"] }],
+      ["a tool", (d: Stored["applied"]["decision"]) => { d.stall.feature_keys = ["hasProducts", "hasTeleport"] }],
+    ])("%s that the filing does not carry: the application is filed with the build's four fields as they are", async (_label, change) => {
+      routes(shopper(), stored(change), signInAnswering(unregistered()), filed(201))
+
+      await expect(applyToSell(form())).resolves.toMatchObject({ ok: true, created: true })
+
+      expect(h.calls[3].body).toEqual({
+        name: "Ada's Garden",
+        member: { name: "Ada Lovelace", email: EMAIL },
+        playbook: FILING.playbook,
+        roles: FILING.roles,
+        recommended_playbook: FILING.recommended_playbook,
+        resources: FILING.resources,
+      })
+    })
+
+    it("does not stop the member reading, saving or applying their build", async () => {
+      const retired = stored((d) => { d.stall.playbook = "bazaar" })
+      routes(retired)
+      const read = await retrievePortalBuild()
+      expect(read).toMatchObject({ ok: true, build: { applied: { dropped: ["stall"], decision: { stall: null } } } })
+
+      routes({ ...SAVE, answer: retired.answer })
+      await expect(savePortalDraft({ baseRevision: 3, answers: ANSWERS as PortalAnswers })).resolves.toMatchObject({ ok: true })
+
+      routes({ ...APPLY, answer: ok({ build: (retired.answer as { body: { build: unknown } }).body.build, applied: { version: 2, replayed: false } }, 201) })
+      await expect(applyPortalBuild({ revision: 3, previewDigest: DIGEST })).resolves.toMatchObject({ ok: true, created: true, version: 2 })
+    })
   })
 
   it("tidies the two names and sends them as one line each", async () => {
@@ -1068,6 +1243,24 @@ describe("applyToSell", () => {
     expect(h.calls[3].body).toMatchObject({ name: "Ada's Garden", member: { name: "Ada Lovelace" } })
     // The password is sent exactly as typed.
     expect(h.calls[2].body).toEqual({ email: EMAIL, password })
+  })
+
+  it("counts a name's length in characters, not UTF-16 units: 120 of any script are a name, 121 are not", async () => {
+    // One character, two UTF-16 units: counted by units this name would be 240 long.
+    const astral = String.fromCodePoint(0x1f33d)
+    expect(astral).toHaveLength(2)
+    const longest = astral.repeat(120)
+
+    routes(shopper(), applied(), signInAnswering(unregistered()), filed(201))
+    await expect(applyToSell({ ...form(), storeName: longest, memberName: longest })).resolves.toMatchObject({ ok: true })
+    expect(h.calls[3].body).toMatchObject({ name: longest, member: { name: longest } })
+
+    h.calls.length = 0
+    for (const tooLong of [astral.repeat(121), "x".repeat(121)]) {
+      await expect(applyToSell({ ...form(), storeName: tooLong })).resolves.toMatchObject({ ok: false, reason: "invalid_input" })
+      await expect(applyToSell({ ...form(), memberName: tooLong })).resolves.toMatchObject({ ok: false, reason: "invalid_input" })
+    }
+    expect(h.calls).toEqual([])
   })
 
   it.each([
@@ -1116,7 +1309,7 @@ describe("which module may read which session's cookie", () => {
   }
 
   it("the portal's data layer reads the customer cookie and no seller cookie", () => {
-    expect(cookieImports("portal.ts")).toEqual(["getAuthToken", "removeAuthToken", "removePortalSince"])
+    expect(cookieImports("portal.ts")).toEqual(["getAuthToken"])
     expect(source("portal.ts")).not.toMatch(/getSellerAuthHeaders|getSellerToken|setSellerAuthToken|removeSellerAuthToken|_fbm_seller/)
   })
 

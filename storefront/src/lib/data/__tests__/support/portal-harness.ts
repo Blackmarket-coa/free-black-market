@@ -40,7 +40,10 @@ export type BackendCall = {
 
 export type BackendAnswer =
   | { status: number; body?: unknown; headers?: Record<string, string> }
+  /** The request fails at once, with no answer. */
   | "network_error"
+  /** The backend never answers: the request ends only when its own signal gives up on it. */
+  | "never"
 
 export type BackendRoute = {
   method: string
@@ -56,6 +59,8 @@ export function createHarness() {
   const jar = new Map<string, string>()
   const writes: CookieWrite[] = []
   const calls: BackendCall[] = []
+  /** The cookies on the device at the moment each request in `calls` was made, by the same index. */
+  const cookiesAtCall: Array<Record<string, string>> = []
   const unexpected: string[] = []
   const logs: unknown[][] = []
   let routes: BackendRoute[] = []
@@ -86,6 +91,7 @@ export function createHarness() {
       abortable: Boolean(init?.signal),
     }
     calls.push(call)
+    cookiesAtCall.push(Object.fromEntries(jar))
 
     const route = routes.find(
       (r) => r.method === call.method && r.path === call.path
@@ -96,6 +102,14 @@ export function createHarness() {
     }
     const answer = typeof route.answer === "function" ? route.answer(call) : route.answer
     if (answer === "network_error") throw new TypeError("fetch failed")
+    if (answer === "never") {
+      const signal = init?.signal
+      return new Promise<Response>((_resolve, reject) => {
+        const giveUp = () => reject(signal?.reason ?? new Error("aborted"))
+        if (signal?.aborted) giveUp()
+        else signal?.addEventListener("abort", giveUp, { once: true })
+      })
+    }
     return new Response(
       answer.body === undefined ? null : JSON.stringify(answer.body),
       {
@@ -115,6 +129,7 @@ export function createHarness() {
     jar,
     writes,
     calls,
+    cookiesAtCall,
     unexpected,
     logs,
     cookies,
@@ -132,6 +147,7 @@ export function createHarness() {
       jar.clear()
       writes.length = 0
       calls.length = 0
+      cookiesAtCall.length = 0
       unexpected.length = 0
       logs.length = 0
       routes = []

@@ -69,7 +69,7 @@ export type PortalResolverInput = {
   /** The seller cookie on this device (`retrieveSellerSessionState`). */
   sellerSession: SellerSessionState
   flags: {
-    /** The storefront's `unifiedPortal` flag. Off, nothing resolves. */
+    /** The storefront's `unifiedPortal` flag. Off, nothing resolves and nothing about the login is passed on. */
     unifiedPortal: boolean
     /** Destinations this storefront has switched off by a flag of their own. */
     off?: readonly CapabilityId[]
@@ -206,9 +206,9 @@ function resolveStallAction(
 function resolveCapability(id: CapabilityId, input: PortalResolverInput): CapabilityResolution {
   const definition = CAPABILITIES[id]
 
-  // Row 1. The portal's own flag, then the flag of the destination (an
-  // action is offered by its destination, so it goes dark with it).
-  if (!input.flags.unifiedPortal) return unavailable("flag_off")
+  // Row 1. The portal's own flag is `resolvePortal`'s first line; here, the
+  // flag of the destination (an action is offered by its destination, so it
+  // goes dark with it).
   const off = input.flags.off ?? []
   if (off.includes(id) || (definition.of !== undefined && off.includes(definition.of))) {
     return unavailable("flag_off")
@@ -258,28 +258,55 @@ function listDestinations(input: PortalResolverInput): CapabilityId[] {
   return listed
 }
 
+/**
+ * What the resolver answers with the portal flag off: nothing. Every
+ * capability is `flag_off`, nothing is listed, and no fact about the login
+ * (its store, its application, its build, another account's seller session)
+ * is passed on, whatever the context says. A page branches on the flag; it
+ * cannot learn from this whether the member has a stall.
+ */
+function nothingResolved(): ResolvedPortal {
+  const off = unavailable("flag_off")
+  return {
+    capabilities: Object.fromEntries(CAPABILITY_IDS.map((id) => [id, off])) as Record<
+      CapabilityId,
+      CapabilityResolution
+    >,
+    destinations: [],
+    later: [],
+    stall: {
+      shown: false,
+      actions: STALL_ACTIONS.map((id) => ({ id, resolution: off })),
+      primary: null,
+      reason: "flag_off",
+      message: null,
+      store: null,
+      application: null,
+      otherSellerSession: false,
+    },
+    build: { draftRevision: 0, appliedVersion: null, appliedAt: null },
+  }
+}
+
 export function resolvePortal(input: PortalResolverInput): ResolvedPortal {
+  if (!input.flags.unifiedPortal) return nothingResolved()
+
   const capabilities = Object.fromEntries(
     CAPABILITY_IDS.map((id) => [id, resolveCapability(id, input)])
   ) as Record<CapabilityId, CapabilityResolution>
   const resolved = (id: CapabilityId): ResolvedCapability => ({ id, resolution: capabilities[id] })
 
   const { context } = input
-  const on = input.flags.unifiedPortal
   const buildListed = new Set<CapabilityId>(input.applied?.destinations ?? [])
 
   // An unavailable entry shows only when the build itself lists it (a
   // destination whose flag is off). One this function added is left out.
-  const destinations = on
-    ? listDestinations(input)
-        .filter((id) => capabilities[id].state !== "unavailable" || buildListed.has(id))
-        .map(resolved)
-    : []
-  const later = on
-    ? (input.applied?.later ?? [])
-        .filter((id, index, all) => CAPABILITIES[id]?.kind === "later" && all.indexOf(id) === index)
-        .map(resolved)
-    : []
+  const destinations = listDestinations(input)
+    .filter((id) => capabilities[id].state !== "unavailable" || buildListed.has(id))
+    .map(resolved)
+  const later = (input.applied?.later ?? [])
+    .filter((id, index, all) => CAPABILITIES[id]?.kind === "later" && all.indexOf(id) === index)
+    .map(resolved)
 
   const actions = STALL_ACTIONS.map(resolved)
   const primary = actions.find((action) => action.resolution.state !== "unavailable") ?? null

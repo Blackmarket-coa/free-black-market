@@ -10,7 +10,7 @@ import {
   sinceFor,
 } from "@/lib/data/__tests__/support/portal-harness"
 import {
-  SESSION_ABSOLUTE_CAP_MS,
+  KEEPER_RENEWAL_LIMIT_MS,
   TOKEN_REFRESH_WINDOW_MS,
   acceptRefreshedToken,
   decideRefresh,
@@ -23,8 +23,14 @@ import {
 } from "../seller-token"
 
 /**
- * The claims both sessions read, the same-login check, and the absolute cap
+ * The claims both sessions read, the same-login check, and when the
+ * storefront's keepers stop renewing a session: seven days after its sign-in
  * (docs/UNIFIED_MEMBER_PORTAL_R1_PLAN.md §3, owner's answer 5).
+ *
+ * That seven days is what these keepers do, not a limit on a session: the
+ * since-cookie is unsigned and the backend renews any valid token. The last
+ * block shows it: an unedited session stops at seven days, and one whose
+ * since-cookie is moved to its current token's issue time never does.
  *
  * Everything here is pure: the clock is an argument. The cookie and network
  * sides are pinned in lib/data/__tests__/{session,vendor-auth,customer-portal-session}.test.ts.
@@ -223,12 +229,12 @@ describe.each(["customer", "seller"] as const)("decideRefresh for the %s session
   // In its refresh window: issued 20 hours ago, 4 hours left.
   const due = session({ signedInAt: NOW - 20 * HOUR, issuedAt: NOW - 20 * HOUR })
 
-  it("refreshes a token in its last six hours, and says when the session's cap is", () => {
+  it("refreshes a token in its last six hours, and says until when the keeper renews", () => {
     expect(decideRefresh({ ...due, now: NOW })).toEqual({
       refresh: true,
-      cap_at: NOW - 20 * HOUR + SESSION_ABSOLUTE_CAP_MS,
+      renew_until: NOW - 20 * HOUR + KEEPER_RENEWAL_LIMIT_MS,
     })
-    expect(SESSION_ABSOLUTE_CAP_MS).toBe(7 * DAY)
+    expect(KEEPER_RENEWAL_LIMIT_MS).toBe(7 * DAY)
     expect(TOKEN_REFRESH_WINDOW_MS).toBe(6 * HOUR)
   })
 
@@ -318,51 +324,52 @@ describe.each(["customer", "seller"] as const)("decideRefresh for the %s session
     ).toEqual({ refresh: false, reason: "since_invalid" })
   })
 
-  describe("the cap", () => {
+  describe("the seven-day renewal limit", () => {
     // Signed in exactly six days ago; the current token (a day's life) was
-    // issued 20 hours ago. A token minted now would end exactly at the cap.
+    // issued 20 hours ago. A token minted now would end exactly seven days
+    // after the sign-in.
     const signedInAt = NOW - 6 * DAY
-    const capAt = signedInAt + SESSION_ABSOLUTE_CAP_MS
+    const renewUntil = signedInAt + KEEPER_RENEWAL_LIMIT_MS
     const late = session({ signedInAt, issuedAt: NOW - 20 * HOUR })
 
-    it("allows the last refresh whose token would end exactly at the cap", () => {
-      expect(decideRefresh({ ...late, now: NOW })).toEqual({ refresh: true, cap_at: capAt })
-      expect(decideRefresh({ ...late, now: NOW - SECOND })).toEqual({ refresh: true, cap_at: capAt })
+    it("allows the last refresh whose token would end exactly at sign-in plus seven days", () => {
+      expect(decideRefresh({ ...late, now: NOW })).toEqual({ refresh: true, renew_until: renewUntil })
+      expect(decideRefresh({ ...late, now: NOW - SECOND })).toEqual({ refresh: true, renew_until: renewUntil })
     })
 
-    it("refuses one second later: the new token would outlive the cap", () => {
-      expect(decideRefresh({ ...late, now: NOW + SECOND })).toEqual({ refresh: false, reason: "capped" })
+    it("refuses one second later: the new token would outlive it", () => {
+      expect(decideRefresh({ ...late, now: NOW + SECOND })).toEqual({ refresh: false, reason: "past_renewal_limit" })
     })
 
     it("is measured from the sign-in, not from the current token's own issue time", () => {
       // The token was issued (by a refresh) 20 hours ago. Counted from there,
-      // the cap would be six days away and this would refresh.
+      // the limit would be six days away and this would refresh.
       const lateByAnHour = { ...late, now: NOW + HOUR }
-      expect(decideRefresh(lateByAnHour)).toEqual({ refresh: false, reason: "capped" })
+      expect(decideRefresh(lateByAnHour)).toEqual({ refresh: false, reason: "past_renewal_limit" })
       // The same token and clock, with a session that really did start 20 hours ago.
       expect(
         decideRefresh({ ...lateByAnHour, since: sinceFor(LOGIN_A, NOW - 20 * HOUR) })
       ).toMatchObject({ refresh: true })
     })
 
-    it("stays refused at the cap and long after it", () => {
-      for (const elapsed of [SESSION_ABSOLUTE_CAP_MS - SECOND, SESSION_ABSOLUTE_CAP_MS, SESSION_ABSOLUTE_CAP_MS + SECOND, 30 * DAY]) {
+    it("stays refused at seven days and long after", () => {
+      for (const elapsed of [KEEPER_RENEWAL_LIMIT_MS - SECOND, KEEPER_RENEWAL_LIMIT_MS, KEEPER_RENEWAL_LIMIT_MS + SECOND, 30 * DAY]) {
         const at = signedInAt + elapsed
         const current = make({ login: LOGIN_A, actor, issuedAt: at - 20 * HOUR })
         expect({
           elapsed,
           decision: decideRefresh({ token: current, since: sinceFor(LOGIN_A, signedInAt), actorType, now: at }),
-        }).toEqual({ elapsed, decision: { refresh: false, reason: "capped" } })
+        }).toEqual({ elapsed, decision: { refresh: false, reason: "past_renewal_limit" } })
       }
     })
 
-    it("a short-lived token may be refreshed nearer the cap, and never past it", () => {
+    it("a short-lived token may be refreshed nearer the seven days, and the keeper refuses one that would pass them", () => {
       // One hour of life: a token minted now ends an hour from now.
-      const at = capAt - HOUR
+      const at = renewUntil - HOUR
       const short = make({ login: LOGIN_A, actor, issuedAt: at - 50 * 60 * SECOND, expiresAt: at + 10 * 60 * SECOND })
       const since = sinceFor(LOGIN_A, signedInAt)
-      expect(decideRefresh({ token: short, since, actorType, now: at })).toEqual({ refresh: true, cap_at: capAt })
-      expect(decideRefresh({ token: short, since, actorType, now: at + SECOND })).toEqual({ refresh: false, reason: "capped" })
+      expect(decideRefresh({ token: short, since, actorType, now: at })).toEqual({ refresh: true, renew_until: renewUntil })
+      expect(decideRefresh({ token: short, since, actorType, now: at + SECOND })).toEqual({ refresh: false, reason: "past_renewal_limit" })
     })
   })
 })
@@ -370,45 +377,45 @@ describe.each(["customer", "seller"] as const)("decideRefresh for the %s session
 describe.each(["customer", "seller"] as const)("acceptRefreshedToken for the %s session", (actorType) => {
   const make = tokenOf(actorType)
   const actor = actorOf(actorType)
-  const capAt = NOW + DAY
+  const renewUntil = NOW + DAY
   const current = make({ login: LOGIN_A, actor, issuedAt: NOW - 20 * HOUR })
   const check = (refreshed: string | null | undefined, over: { current?: string | null } = {}) =>
-    acceptRefreshedToken({ current, refreshed, actorType, capAt, now: NOW, ...over })
+    acceptRefreshedToken({ current, refreshed, actorType, renewUntil, now: NOW, ...over })
 
-  it("accepts the same login's token, of the same kind, that names an actor and ends by the cap", () => {
-    expect(check(make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: capAt - HOUR }))).toEqual({ accept: true })
+  it("accepts the same login's token, of the same kind, that names an actor and ends by the limit", () => {
+    expect(check(make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: renewUntil - HOUR }))).toEqual({ accept: true })
     // The actor may change (a login relinked to its member); the login may not.
-    expect(check(make({ login: LOGIN_A, actor: "another_actor", issuedAt: NOW, expiresAt: capAt - HOUR }))).toEqual({ accept: true })
+    expect(check(make({ login: LOGIN_A, actor: "another_actor", issuedAt: NOW, expiresAt: renewUntil - HOUR }))).toEqual({ accept: true })
   })
 
-  it("the cap, to the second: a token ending at the cap is kept, one ending a second later is not", () => {
-    expect(check(make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: capAt }))).toEqual({ accept: true })
-    expect(check(make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: capAt + SECOND }))).toEqual({
+  it("the limit, to the second: a token ending exactly at it is kept, one ending a second later is not", () => {
+    expect(check(make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: renewUntil }))).toEqual({ accept: true })
+    expect(check(make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: renewUntil + SECOND }))).toEqual({
       accept: false,
-      reason: "outlives_cap",
+      reason: "outlives_renewal_limit",
     })
-    expect(check(make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: capAt + 30 * DAY }))).toEqual({
+    expect(check(make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: renewUntil + 30 * DAY }))).toEqual({
       accept: false,
-      reason: "outlives_cap",
+      reason: "outlives_renewal_limit",
     })
   })
 
   it("refuses a token for a different login, whatever else it says", () => {
-    expect(check(make({ login: LOGIN_B, actor, issuedAt: NOW, expiresAt: capAt - HOUR }))).toEqual({
+    expect(check(make({ login: LOGIN_B, actor, issuedAt: NOW, expiresAt: renewUntil - HOUR }))).toEqual({
       accept: false,
       reason: "different_login",
     })
   })
 
   it("refuses when the token that asked cannot say which login it was", () => {
-    const refreshed = make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: capAt - HOUR })
+    const refreshed = make({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: renewUntil - HOUR })
     for (const unreadable of [null, "garbage", makeToken({ actor_id: actor, actor_type: actorType })]) {
       expect(check(refreshed, { current: unreadable })).toEqual({ accept: false, reason: "different_login" })
     }
   })
 
   it("refuses a token that names no actor: the login no longer has this role", () => {
-    expect(check(make({ login: LOGIN_A, issuedAt: NOW, expiresAt: capAt - HOUR }))).toEqual({
+    expect(check(make({ login: LOGIN_A, issuedAt: NOW, expiresAt: renewUntil - HOUR }))).toEqual({
       accept: false,
       reason: "unregistered",
     })
@@ -416,7 +423,7 @@ describe.each(["customer", "seller"] as const)("acceptRefreshedToken for the %s 
 
   it("refuses the other session's kind of token", () => {
     const other = actorType === "customer" ? sellerToken : customerToken
-    expect(check(other({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: capAt - HOUR }))).toEqual({
+    expect(check(other({ login: LOGIN_A, actor, issuedAt: NOW, expiresAt: renewUntil - HOUR }))).toEqual({
       accept: false,
       reason: "wrong_actor_type",
     })
@@ -444,9 +451,9 @@ describe.each(["customer", "seller"] as const)("a %s session refreshed for as lo
     ["checked every hour", HOUR],
     ["checked every 37 minutes", 37 * 60 * SECOND],
     ["checked every 5 hours", 5 * HOUR],
-  ])("never holds a token valid past seven days from the sign-in (%s)", (_label, step) => {
+  ])("a browser nobody has edited never holds a token valid past seven days from the sign-in (%s)", (_label, step) => {
     const signedInAt = NOW
-    const capAt = signedInAt + SESSION_ABSOLUTE_CAP_MS
+    const renewUntil = signedInAt + KEEPER_RENEWAL_LIMIT_MS
     const since = sinceFor(LOGIN_A, signedInAt)
     let token = make({ login: LOGIN_A, actor, issuedAt: signedInAt })
     let refreshes = 0
@@ -457,7 +464,7 @@ describe.each(["customer", "seller"] as const)("a %s session refreshed for as lo
       if (!decision.refresh) continue
       // The backend mints a token for a day from the moment it is asked.
       const minted = make({ login: LOGIN_A, actor, issuedAt: now })
-      const verdict = acceptRefreshedToken({ current: token, refreshed: minted, actorType, capAt: decision.cap_at, now })
+      const verdict = acceptRefreshedToken({ current: token, refreshed: minted, actorType, renewUntil: decision.renew_until, now })
       expect(verdict).toEqual({ accept: true })
       token = minted
       refreshes += 1
@@ -466,8 +473,33 @@ describe.each(["customer", "seller"] as const)("a %s session refreshed for as lo
 
     // The loop did refresh, so the bound below is about a kept-alive session.
     expect(refreshes).toBeGreaterThanOrEqual(5)
-    expect(latestExpiry).toBeLessThanOrEqual(capAt)
-    // And it got most of the way there: the cap is not a day-one cutoff.
+    expect(latestExpiry).toBeLessThanOrEqual(renewUntil)
+    // And it got most of the way there: the limit is not a day-one cutoff.
     expect(latestExpiry).toBeGreaterThan(signedInAt + 6 * DAY)
+  })
+
+  it("is not bound by it once the since-cookie is edited: moved to each new token's issue time, the keeper renews for a month", () => {
+    // What the limit is not. The cookie is unsigned, so this is all it takes;
+    // and a copied token needs no cookie at all, only the backend's refresh
+    // route. Pinned so that nobody reads the seven days as a boundary.
+    const signedInAt = NOW
+    let token = make({ login: LOGIN_A, actor, issuedAt: signedInAt })
+    let since = sinceFor(LOGIN_A, signedInAt)
+    let latestExpiry = signedInAt + DAY
+
+    for (let now = signedInAt; now <= signedInAt + 31 * DAY; now += HOUR) {
+      const decision = decideRefresh({ token, since, actorType, now })
+      if (!decision.refresh) continue
+      const minted = make({ login: LOGIN_A, actor, issuedAt: now })
+      expect(
+        acceptRefreshedToken({ current: token, refreshed: minted, actorType, renewUntil: decision.renew_until, now })
+      ).toEqual({ accept: true })
+      token = minted
+      latestExpiry = now + DAY
+      // The edit: the cookie now says the session began with this token.
+      since = sinceFor(LOGIN_A, now)
+    }
+
+    expect(latestExpiry).toBeGreaterThan(signedInAt + 30 * DAY)
   })
 })

@@ -3,6 +3,7 @@
 import { useTransition } from "react"
 import { useRouter } from "next/navigation"
 import { sellerLogout } from "@/lib/data/vendor-auth"
+import { withSessionLock } from "@/lib/helpers/session-lock"
 import { getLastPushToken } from "@/lib/native/push-notifications"
 
 /**
@@ -21,7 +22,10 @@ export const VendorSessionControls = () => {
     startTransition(async () => {
       // Token when we have it; the server detaches every device for this
       // seller when we don't, so sign-out is never silently partial.
-      await sellerLogout(getLastPushToken() ?? undefined)
+      // Under the cross-tab session lock when the member portal's flag is
+      // on (a plain call when it is off): a refresh on its way in another
+      // tab lands before this sign-out is sent.
+      await withSessionLock(() => sellerLogout(getLastPushToken() ?? undefined))
       router.refresh()
     })
   }

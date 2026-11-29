@@ -13,6 +13,15 @@
  * `null` for a body that is not this contract's, and the data layer turns
  * that into a failed result: a page never renders from a shape it only
  * hoped for.
+ *
+ * One thing is read tolerantly: the decision stored with an applied build.
+ * It is a snapshot the backend never recomputes, so it can name a kind of
+ * stall, a tool or a destination that has since been retired, for as long as
+ * the member keeps that build. Reading it strictly would make the member's
+ * whole build unreadable, and with it saving, applying and filing. So what
+ * it names that this storefront no longer knows is left out, and the paths
+ * left out are listed (`applied.dropped`), as the backend does for a stored
+ * draft (`draft.dropped`). Everything the storefront SENDS stays strict.
  */
 
 import {
@@ -105,7 +114,12 @@ export type PortalStallDecision = {
   overridden: boolean
   /** The tools approval turns on for these roles. */
   feature_keys: UiFeatureKey[]
-  filing: PortalFiling
+  /**
+   * Null only in a stored applied decision whose filing names something
+   * since retired (`applied.dropped` then lists `stall.filing`). A preview's
+   * always has one.
+   */
+  filing: PortalFiling | null
 }
 
 export type PortalReason = {
@@ -155,6 +169,16 @@ export type PortalBuild = {
     draft_revision: number
     answers: PortalAnswers
     decision: PortalDecision
+    /**
+     * Paths in the stored decision that named something this storefront no
+     * longer has, and were left out: `destinations`, `later`, `stall` (the
+     * kind of stall itself is retired, so `decision.stall` is null),
+     * `stall.alternatives`, `stall.roles`, `stall.feature_keys`,
+     * `stall.filing`. Empty for a build that reads whole. Never values.
+     * When it is not empty the member's build is out of date: saving and
+     * applying it again gives a current one.
+     */
+    dropped: string[]
   }
 }
 
@@ -343,26 +367,77 @@ export function readPortalFiling(value: unknown): PortalFiling | null {
   return { playbook, roles, recommended_playbook, resources }
 }
 
-function readStallDecision(value: unknown): PortalStallDecision | null {
-  if (!isRecord(value)) return null
-  const recommended_playbook = oneOf(PLAYBOOK_IDS, value.recommended_playbook)
-  const alternatives = allOf(PLAYBOOK_IDS, value.alternatives)
-  const playbook = oneOf(PLAYBOOK_IDS, value.playbook)
-  const roles = allOf(PLAYBOOK_IDS, value.roles)
-  const feature_keys = allOf(UI_FEATURE_KEYS, value.feature_keys)
-  const filing = readPortalFiling(value.filing)
+/** A list of ids with the ones this storefront does not know left out, and whether any were. */
+const knownOf = <T extends string>(
+  allowed: readonly T[],
+  value: unknown
+): { kept: T[]; lost: boolean } | null => {
+  const items = texts(value, 64)
+  if (!items) return null
+  const kept = items.filter((item): item is T => (allowed as readonly string[]).includes(item))
+  return { kept, lost: kept.length !== items.length }
+}
+
+/**
+ * A decision's stall. Strict for a preview, which the backend computed just
+ * now from its current vocabulary: anything unknown there means this is not
+ * the contract this storefront was built for. Tolerant for a stored one
+ * (`dropped` given): see the note at the top of this file.
+ *
+ * `undefined` means the value is not a stall at all (a wrong type, a missing
+ * field), in either mode. `null` means a stored stall whose kind is retired.
+ */
+function readStallDecision(value: unknown, dropped?: string[]): PortalStallDecision | null | undefined {
+  if (!isRecord(value)) return undefined
   if (
-    !recommended_playbook ||
-    !alternatives ||
-    !playbook ||
-    !roles ||
-    typeof value.overridden !== "boolean" ||
-    !feature_keys ||
-    !filing
+    typeof value.recommended_playbook !== "string" ||
+    typeof value.playbook !== "string" ||
+    typeof value.overridden !== "boolean"
   ) {
+    return undefined
+  }
+  const recommended_playbook = oneOf(PLAYBOOK_IDS, value.recommended_playbook)
+  const playbook = oneOf(PLAYBOOK_IDS, value.playbook)
+  const alternatives = knownOf(PLAYBOOK_IDS, value.alternatives)
+  const roles = knownOf(PLAYBOOK_IDS, value.roles)
+  const feature_keys = knownOf(UI_FEATURE_KEYS, value.feature_keys)
+  const filing = readPortalFiling(value.filing)
+  if (!alternatives || !roles || !feature_keys) return undefined
+
+  if (!dropped) {
+    const whole =
+      recommended_playbook && playbook && filing && !alternatives.lost && !roles.lost && !feature_keys.lost
+    return whole
+      ? {
+          recommended_playbook,
+          alternatives: alternatives.kept,
+          playbook,
+          roles: roles.kept,
+          overridden: value.overridden,
+          feature_keys: feature_keys.kept,
+          filing,
+        }
+      : undefined
+  }
+
+  // Stored. A stall of a kind that no longer exists cannot be shown as one.
+  if (!recommended_playbook || !playbook) {
+    dropped.push("stall")
     return null
   }
-  return { recommended_playbook, alternatives, playbook, roles, overridden: value.overridden, feature_keys, filing }
+  if (alternatives.lost) dropped.push("stall.alternatives")
+  if (roles.lost) dropped.push("stall.roles")
+  if (feature_keys.lost) dropped.push("stall.feature_keys")
+  if (!filing) dropped.push("stall.filing")
+  return {
+    recommended_playbook,
+    alternatives: alternatives.kept,
+    playbook,
+    roles: roles.kept,
+    overridden: value.overridden,
+    feature_keys: feature_keys.kept,
+    filing,
+  }
 }
 
 function readReasons(value: unknown): PortalReason[] | null {
@@ -386,19 +461,27 @@ function readReasons(value: unknown): PortalReason[] | null {
   return reasons
 }
 
-const knownCapabilities = (value: unknown): CapabilityId[] | null => {
+/**
+ * Capability ids in the order the build lists them, once each, without the
+ * ones this contract does not have. With `dropped` (a stored decision), a
+ * list that lost one is recorded under `path`.
+ */
+const knownCapabilities = (value: unknown, path: string, dropped?: string[]): CapabilityId[] | null => {
   const ids = texts(value, 64)
-  // An id this contract does not have is not rendered; the rest still are.
-  return ids ? CAPABILITY_IDS.filter((id) => ids.includes(id)).sort((a, b) => ids.indexOf(a) - ids.indexOf(b)) : null
+  if (!ids) return null
+  const kept = CAPABILITY_IDS.filter((id) => ids.includes(id)).sort((a, b) => ids.indexOf(a) - ids.indexOf(b))
+  if (dropped && ids.some((id) => !(CAPABILITY_IDS as readonly string[]).includes(id))) dropped.push(path)
+  return kept
 }
 
-function readDecision(value: unknown): PortalDecision | null {
+/** A decision: a preview's read strictly, a stored one (`dropped` given) tolerantly. */
+function readDecision(value: unknown, dropped?: string[]): PortalDecision | null {
   if (!isRecord(value)) return null
   const version = whole(value.version)
-  const destinations = knownCapabilities(value.destinations)
-  const later = knownCapabilities(value.later)
+  const destinations = knownCapabilities(value.destinations, "destinations", dropped)
+  const later = knownCapabilities(value.later, "later", dropped)
   const reasons = readReasons(value.reasons)
-  const stall = value.stall === null ? null : readStallDecision(value.stall)
+  const stall = value.stall === null ? null : readStallDecision(value.stall, dropped)
   if (
     version === null ||
     value.scope !== "member" ||
@@ -406,7 +489,7 @@ function readDecision(value: unknown): PortalDecision | null {
     !destinations ||
     !later ||
     !reasons ||
-    (value.stall !== null && !stall)
+    stall === undefined
   ) {
     return null
   }
@@ -448,7 +531,8 @@ export function readPortalBuild(value: unknown): PortalBuild | null {
     const version = whole(applied.version)
     const applied_at = timestampOrNull(applied.applied_at)
     const draft_revision = whole(applied.draft_revision)
-    const appliedDecision = readDecision(applied.decision)
+    const dropped: string[] = []
+    const appliedDecision = readDecision(applied.decision, dropped)
     if (
       version === null ||
       applied_at === undefined ||
@@ -464,6 +548,7 @@ export function readPortalBuild(value: unknown): PortalBuild | null {
       draft_revision,
       answers: pickPortalAnswers(applied.answers),
       decision: appliedDecision,
+      dropped,
     }
   }
 

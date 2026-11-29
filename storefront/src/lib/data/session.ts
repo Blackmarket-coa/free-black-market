@@ -25,8 +25,12 @@ import {
  * Medusa issues customer tokens for one day and nothing renewed them, so a
  * member was signed out a day after signing in whatever the cookie's own
  * seven days said. `refreshCustomerSession` renews the token in its last six
- * hours, up to an absolute cap of seven days from the sign-in that started
- * the session (`_fbm_portal_since`, lib/data/cookies.ts).
+ * hours, until seven days after the sign-in that started the session
+ * (`_fbm_portal_since`, lib/data/cookies.ts), and then stops.
+ *
+ * That seven days is a rule this keeper follows, not a limit on the session:
+ * the since-cookie is unsigned, and the backend renews any valid token
+ * whoever asks (lib/helpers/seller-token.ts says what it is and is not).
  *
  * Behind the storefront's `unifiedPortal` flag: off, it reads no cookie and
  * calls nothing.
@@ -34,6 +38,11 @@ import {
  * Like `refreshSellerSession`, it writes a cookie, so it only ever runs as a
  * server action called from the client (`PortalSessionKeeper`), never during
  * a Server Component render, where cookies are sealed.
+ *
+ * A refresh that is still on its way when the member signs out in another
+ * tab would put the cookie back when it lands. `PortalSessionKeeper` and the
+ * sign-out buttons take one cross-tab lock to keep the two apart
+ * (lib/helpers/session-lock.ts), which narrows that and does not close it.
  *
  * It is called from the `/user` layout only, on purpose: every refresh is a
  * `POST /auth/*`, which draws on the one sign-in limit all visitors share
@@ -58,12 +67,12 @@ export type CustomerSessionRefresh =
     }
 
 /**
- * Renew the customer token when it is close to expiring and the session is
- * younger than the cap. Never signs anyone out: when it does not refresh, the
- * current token is left as it is, to end at its own `exp`.
+ * Renew the customer token when it is close to expiring and the session
+ * began less than seven days ago. Never signs anyone out: when it does not
+ * refresh, the current token is left as it is, to end at its own `exp`.
  *
  * A new token is stored only after it has come back from the backend and
- * names the same login and a customer, and ends by the cap.
+ * names the same login and a customer, and ends by sign-in plus seven days.
  */
 export async function refreshCustomerSession(): Promise<CustomerSessionRefresh> {
   if (!phase1ModuleFlags.unifiedPortal) {
@@ -103,7 +112,7 @@ export async function refreshCustomerSession(): Promise<CustomerSessionRefresh> 
     current: token,
     refreshed,
     actorType: "customer",
-    capAt: decision.cap_at,
+    renewUntil: decision.renew_until,
     now,
   })
   if (!verdict.accept || !refreshed) {

@@ -127,27 +127,30 @@ export const removeSellerAuthToken = async () => {
 };
 
 /**
- * When each session started: the absolute cap on refreshing it
- * (`SESSION_ABSOLUTE_CAP_MS`, lib/helpers/seller-token.ts).
+ * When each session started: what the keepers' seven-day renewal limit is
+ * measured from (`KEEPER_RENEWAL_LIMIT_MS`, lib/helpers/seller-token.ts).
  *
  * One cookie per session, because the two start at different moments and can
  * belong to different logins: `_fbm_portal_since` for the customer session
  * (`_medusa_jwt`), `_fbm_seller_since` for the seller session
  * (`_fbm_seller_jwt`). One shared timestamp would let signing in again as a
- * shopper move the seller session's clock.
+ * shopper move the seller session's start.
  *
  * The value is `<sign-in token's iat>.<auth_identity_id>`
  * (`formatSessionSince`). It is written only where a token has just been
  * issued for a password, and only read by the keepers: a keeper that could
- * write it would turn "the cookie is missing" into "the session starts now",
- * which is the cap failing open. With no cookie, or one that does not parse
- * or names another login, a session is simply not refreshed.
+ * write it would turn "the cookie is missing" into "the session starts now".
+ * With no cookie, or one that does not parse or names another login, a
+ * session is simply not renewed.
  *
- * httpOnly like the tokens. It is not signed: the storefront holds no secret
- * to sign with, and whoever can rewrite an httpOnly cookie already holds the
- * token beside it. The cap bounds what the storefront's keepers will do.
- * Seven days: after that the cap has passed and the cookie has nothing left
- * to allow.
+ * httpOnly like the tokens, and NOT signed: the storefront holds no secret to
+ * sign with. A member who edits this cookie moves the limit, and the backend
+ * renews any valid token whatever this says, so it limits only what the
+ * storefront's own keepers do in a browser nobody has edited. It is not a
+ * boundary on the session; that needs the backend (seller-token.ts says how).
+ *
+ * Seven days: after that the keepers have stopped and the cookie has nothing
+ * left to allow.
  */
 const PORTAL_SINCE_COOKIE = '_fbm_portal_since';
 const SELLER_SINCE_COOKIE = '_fbm_seller_since';

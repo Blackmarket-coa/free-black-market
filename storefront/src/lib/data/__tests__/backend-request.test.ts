@@ -15,7 +15,7 @@ const h = await vi.hoisted(async () => {
 
 vi.mock("@/lib/logger", () => ({ logger: h.logger }))
 
-import { backendRequest, tokenFromAnswer } from "@/lib/data/backend-request"
+import { REQUEST_TIMEOUT_MS, backendRequest, tokenFromAnswer } from "@/lib/data/backend-request"
 import {
   BACKEND_URL,
   NOW,
@@ -83,6 +83,44 @@ describe("backendRequest", () => {
     expect(h.calls[0].body).toEqual({ revision: 3, preview_digest: "d" })
     expect(h.calls[0].headers["content-type"]).toBe("application/json")
     expect(h.calls[0].headers["idempotency-key"]).toBe(sentWith)
+  })
+
+  describe("a backend that does not answer", () => {
+    /** Records what each request asked `AbortSignal.timeout` for, and makes the wait a few milliseconds. */
+    const shortWaits = () => {
+      const asked: number[] = []
+      const real = AbortSignal.timeout.bind(AbortSignal)
+      const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+        asked.push(ms)
+        return real(5)
+      })
+      return { asked, restore: () => spy.mockRestore() }
+    }
+
+    it("is given ten seconds, then the request is abandoned and reads as no answer", async () => {
+      const waits = shortWaits()
+      h.backend([{ method: "GET", path: "/store/portal/context", answer: "never" }])
+
+      await expect(backendRequest("/store/portal/context", { method: "GET", bearer: token() })).resolves.toEqual({
+        status: 0,
+        body: null,
+        retryAfter: null,
+      })
+
+      expect(waits.asked).toEqual([REQUEST_TIMEOUT_MS])
+      expect(REQUEST_TIMEOUT_MS).toBe(10_000)
+      waits.restore()
+    })
+
+    it("is given the caller's own wait when the caller names one", async () => {
+      const waits = shortWaits()
+      h.backend([{ method: "DELETE", path: "/x", answer: "never" }])
+
+      await expect(backendRequest("/x", { method: "DELETE", timeoutMs: 3_000 })).resolves.toMatchObject({ status: 0 })
+
+      expect(waits.asked).toEqual([3_000])
+      waits.restore()
+    })
   })
 
   it.each([401, 403, 404, 409, 422, 429, 500])("hands back a %s with its body instead of throwing", async (status) => {

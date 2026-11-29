@@ -28,6 +28,24 @@
  *
  * The comparisons fail closed: a token that does not decode, or names no
  * login, is the same login as nothing.
+ *
+ * WHAT THE SEVEN-DAY RENEWAL LIMIT IS, AND IS NOT
+ *
+ * `decideRefresh` and `acceptRefreshedToken` make the storefront's own
+ * keepers stop renewing a session seven days after the password sign-in that
+ * started it. That is all it is: a rule these keepers follow. It is not a
+ * boundary on the session:
+ *
+ *   - the since-cookies it is measured from are not signed (the storefront
+ *     holds no secret to sign with), so a member who edits one moves it;
+ *   - the backend's `POST /auth/token/refresh` renews any valid token,
+ *     however old the session, so anyone holding a copied token renews it
+ *     there without the storefront;
+ *   - a token that has been refreshed stays valid until its own expiry.
+ *
+ * So it bounds an unedited browser that only ever talks to the storefront,
+ * and nothing else. A real absolute lifetime needs the backend: the sign-in
+ * time carried in the token and enforced at refresh, plus revocation.
  */
 
 export type SellerTokenClaims = {
@@ -110,8 +128,8 @@ export function shouldRefreshToken(
 }
 
 /* ---------------------------------------------------------------------------
- * Both sessions: who a token is, whether two tokens are one login, and the
- * absolute lifetime of a session.
+ * Both sessions: who a token is, whether two tokens are one login, and when
+ * the storefront's keepers stop renewing a session.
  * ------------------------------------------------------------------------- */
 
 /**
@@ -194,22 +212,24 @@ export function sellerSessionState(
 export const TOKEN_REFRESH_WINDOW_MS = SELLER_TOKEN_REFRESH_WINDOW_MS
 
 /**
- * The absolute lifetime of a session: seven days from the password sign-in
- * that started it (owner's answer 5, docs/UNIFIED_MEMBER_PORTAL_R1_PLAN.md
- * §10). No keeper stores a token that is still valid after that moment, so a
- * session cannot be kept alive past it by refreshing. Until this cap a seller
- * token could be refreshed forever.
+ * How long the storefront's keepers go on renewing a session: seven days
+ * from the password sign-in that started it (owner's answer 5,
+ * docs/UNIFIED_MEMBER_PORTAL_R1_PLAN.md §10). Past that, a keeper stores no
+ * token: none that is still valid after sign-in plus seven days.
+ *
+ * A rule for these keepers, not a limit on the session: see "what the
+ * seven-day renewal limit is, and is not" at the top of this file.
  */
-export const SESSION_ABSOLUTE_CAP_MS = 7 * 24 * 60 * 60 * 1000
+export const KEEPER_RENEWAL_LIMIT_MS = 7 * 24 * 60 * 60 * 1000
 
 /**
  * When a session started, as its since-cookie holds it:
  * `<sign-in token's iat, in seconds>.<auth_identity_id>`.
  *
  * Written once, by the code that has just been handed a token for a password
- * (`login`, `signup`, `sellerLogin`, `sellerStepUp`), from that token. A
- * keeper only reads it. The login is in the value so that a since-cookie can
- * never bound a session of another login.
+ * (`login`, `signup`, `sellerLogin`, the seller step-up), from that token. A
+ * keeper only reads it. The login is in the value so that a since-cookie is
+ * never read for a session of another login.
  */
 export type SessionSince = {
   /** Epoch milliseconds. */
@@ -251,25 +271,25 @@ export type RefreshRefusal =
   | "expired"
   /** More than the refresh window left. */
   | "not_due"
-  /** No since-cookie: when the session started is unknown, so it is not extended. */
+  /** No since-cookie: when the session started is unknown, so it is not renewed. */
   | "no_since"
-  /** A since-cookie that is malformed, in the future, or later than the token it should bound. */
+  /** A since-cookie that is malformed, in the future, or later than the token it is read for. */
   | "since_invalid"
   /** A since-cookie written for another login. */
   | "since_other_login"
-  /** A refreshed token would outlive the cap. */
-  | "capped"
+  /** A token minted now would still be valid after sign-in plus seven days. */
+  | "past_renewal_limit"
 
 export type RefreshDecision =
-  | { refresh: true; /** Epoch milliseconds after which no token of this session may be valid. */ cap_at: number }
+  | { refresh: true; /** Epoch milliseconds: sign-in plus seven days. A keeper stores no token valid after it. */ renew_until: number }
   | { refresh: false; reason: RefreshRefusal }
 
 /**
  * Whether a keeper may ask the backend for a new token, decided from the
- * current token, the since-cookie and the time. Fails closed at every step:
+ * current token, the since-cookie and the time. Every doubt is a refusal:
  * the answer is `refresh: true` only when the session's start is known, is
  * this login's, is not later than the token or the clock, and a token minted
- * now would still end by the cap.
+ * now would end by sign-in plus seven days.
  */
 export function decideRefresh(input: {
   token: string | null | undefined
@@ -302,19 +322,19 @@ export function decideRefresh(input: {
   const since = parseSessionSince(input.since)
   if (!since) return refuse("since_invalid")
   if (since.auth_identity_id !== claims.auth_identity_id) return refuse("since_other_login")
-  // A start in the future, or after the token it is meant to bound was
-  // issued, is not this session's start.
+  // A start in the future, or after the token it is read for was issued, is
+  // not this session's start.
   if (since.since > now || since.since > claims.issued_at) return refuse("since_invalid")
 
-  // Measured from the first sign-in, never from this token's own `iat`, which
+  // Measured from the sign-in, never from this token's own `iat`, which
   // moves with every refresh. A token minted now lives as long as this one
-  // did; if that would end after the cap, the call is not made (it would
-  // also spend the sign-in limit every visitor shares, SD-58).
-  const capAt = since.since + SESSION_ABSOLUTE_CAP_MS
+  // did; if that would end after sign-in plus seven days, the call is not
+  // made (it would also spend the sign-in limit every visitor shares, SD-58).
+  const renewUntil = since.since + KEEPER_RENEWAL_LIMIT_MS
   const lifetime = claims.expires_at - claims.issued_at
-  if (now + lifetime > capAt) return refuse("capped")
+  if (now + lifetime > renewUntil) return refuse("past_renewal_limit")
 
-  return { refresh: true, cap_at: capAt }
+  return { refresh: true, renew_until: renewUntil }
 }
 
 /** Why a token the backend answered a refresh with is thrown away. */
@@ -327,22 +347,22 @@ export type RefreshedTokenRefusal =
   | "unregistered"
   | "no_expiry"
   | "already_expired"
-  /** It would still be valid after the session's cap. */
-  | "outlives_cap"
+  /** It would still be valid after sign-in plus seven days. */
+  | "outlives_renewal_limit"
 
 /**
  * Whether a token the backend answered `POST /auth/token/refresh` with may
  * replace the current one. Decided from the new token before it is stored
  * (SD-126): the same login, an actor, the same kind of session, and an `exp`
- * at or before the cap. This last check is what makes the cap absolute: it
- * reads the token actually issued, not an estimate.
+ * no later than sign-in plus seven days. That last check reads the token
+ * actually issued, not an estimate of it.
  */
 export function acceptRefreshedToken(input: {
   current: string | null | undefined
   refreshed: string | null | undefined
   actorType: SessionActorType
-  /** `cap_at` from `decideRefresh`. */
-  capAt: number
+  /** `renew_until` from `decideRefresh`. */
+  renewUntil: number
   now: number
 }): { accept: true } | { accept: false; reason: RefreshedTokenRefusal } {
   const refuse = (reason: RefreshedTokenRefusal) => ({ accept: false as const, reason })
@@ -353,6 +373,6 @@ export function acceptRefreshedToken(input: {
   if (!refreshed.actor_id) return refuse("unregistered")
   if (refreshed.expires_at === null) return refuse("no_expiry")
   if (refreshed.expires_at <= input.now) return refuse("already_expired")
-  if (refreshed.expires_at > input.capAt) return refuse("outlives_cap")
+  if (refreshed.expires_at > input.renewUntil) return refuse("outlives_renewal_limit")
   return { accept: true }
 }

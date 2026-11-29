@@ -7,7 +7,7 @@ import {
   readPortalFiling,
 } from "../types"
 import { opaque } from "@/lib/data/__tests__/support/portal-harness"
-import { contextBody, buildBody, decisionBody, buyerDecisionBody } from "./fixtures"
+import { appliedBuildBody, asRead, contextBody, buildBody, decisionBody, buyerDecisionBody } from "./fixtures"
 
 /**
  * The readers that turn the portal routes' JSON into this contract's shapes
@@ -132,7 +132,9 @@ describe("readPortalBuild", () => {
       decision: buyerDecisionBody(),
     }
     const read = readPortalBuild(buildBody({ applied }))
-    expect(read?.applied).toEqual(applied)
+    // As stored, with nothing left out.
+    expect(read?.applied).toEqual({ ...applied, dropped: [] })
+    expect(readPortalBuild(appliedBuildBody())).toEqual(asRead(appliedBuildBody()))
   })
 
   it("reads an empty draft: revision 0, no answers, the buyer build as its preview", () => {
@@ -205,6 +207,105 @@ describe("readPortalBuild", () => {
       expect({ label, read: readPortalBuild(buildBody(over)) }).toEqual({ label, read: null })
     }
     for (const body of [null, undefined, "", [], 7]) expect(readPortalBuild(body)).toBeNull()
+  })
+})
+
+describe("readPortalBuild: a stored applied decision that names something since retired", () => {
+  type Decision = ReturnType<typeof decisionBody>
+  type Stall = NonNullable<Decision["stall"]>
+  /** The applied build of the fixtures, with its stored decision changed. */
+  const stored = (change: (decision: Decision & { stall: Stall }) => void) => {
+    const body = appliedBuildBody()
+    change((body.applied as { decision: Decision & { stall: Stall } }).decision)
+    return body
+  }
+  const appliedOf = (body: unknown) => readPortalBuild(body)?.applied
+
+  it("a kind of stall that no longer exists: the build still reads; the stall is left out and said to be", () => {
+    for (const field of ["playbook", "recommended_playbook"] as const) {
+      const body = stored((d) => { d.stall[field] = "bazaar" })
+      const read = readPortalBuild(body)
+
+      expect(read).not.toBeNull()
+      expect(read?.applied?.decision.stall).toBeNull()
+      expect(read?.applied?.dropped).toEqual(["stall"])
+      // Everything else is as it was stored: the draft, the preview, the rest of the decision.
+      expect(read?.draft).toEqual(body.draft)
+      expect(read?.preview).toEqual(body.preview)
+      expect(read?.applied?.decision.destinations).toEqual(decisionBody().destinations)
+      expect(read?.applied?.answers).toEqual((body.applied as { answers: unknown }).answers)
+    }
+  })
+
+  it.each([
+    ["an alternative", (d: { stall: Stall }) => { d.stall.alternatives = ["service", "bazaar", "grove"] }, "stall.alternatives", { alternatives: ["service", "grove"] }],
+    ["a role", (d: { stall: Stall }) => { d.stall.roles = ["harvest", "bazaar"] }, "stall.roles", { roles: ["harvest"] }],
+    ["a tool", (d: { stall: Stall }) => { d.stall.feature_keys = ["hasProducts", "hasTeleport", "hasFarm"] }, "stall.feature_keys", { feature_keys: ["hasProducts", "hasFarm"] }],
+  ])("%s: left out of its list, and the list is named", (_label, change, path, kept) => {
+    const applied = appliedOf(stored(change as (d: Decision & { stall: Stall }) => void))
+    expect(applied?.dropped).toEqual([path])
+    expect(applied?.decision.stall).toMatchObject(kept)
+    // The filing was whole, so it still is.
+    expect(applied?.decision.stall?.filing).toEqual(decisionBody().stall.filing)
+  })
+
+  it.each([
+    ["a resource", { resources: ["land", "luck"] }],
+    ["a role", { roles: ["harvest", "bazaar"] }],
+    ["its playbook", { playbook: "bazaar" }],
+    ["what it recommended", { recommended_playbook: "bazaar" }],
+  ])("a filing that names %s since retired is left out whole: it is never sent in part", (_label, over) => {
+    const applied = appliedOf(stored((d) => { Object.assign(d.stall.filing, over) }))
+    expect(applied?.dropped).toEqual(["stall.filing"])
+    expect(applied?.decision.stall?.filing).toBeNull()
+    // The stall itself is still there to show.
+    expect(applied?.decision.stall).toMatchObject({ playbook: "harvest", roles: ["harvest"] })
+  })
+
+  it("a destination, or something for later: left out, in the build's order, and the lists are named", () => {
+    const applied = appliedOf(
+      stored((d) => {
+        d.destinations = ["quests.board", "stall.status", "market.browse", "xp.levels", "build"]
+        d.later = ["nodes.operate", "deliveries.carry"]
+      })
+    )
+    expect(applied?.decision.destinations).toEqual(["stall.status", "market.browse", "build"])
+    expect(applied?.decision.later).toEqual(["deliveries.carry"])
+    expect(applied?.dropped).toEqual(["destinations", "later"])
+  })
+
+  it("says every path it left out, and never what was in it", () => {
+    const applied = appliedOf(
+      stored((d) => {
+        d.destinations = [...d.destinations, "quests.board"]
+        d.stall.alternatives = ["bazaar"]
+        d.stall.roles = ["harvest", "emporium"]
+        d.stall.feature_keys = ["hasTeleport"]
+        d.stall.filing.resources = ["luck"]
+      })
+    )
+    expect(applied?.dropped).toEqual(["destinations", "stall.alternatives", "stall.roles", "stall.feature_keys", "stall.filing"])
+    expect(JSON.stringify(applied?.dropped)).not.toMatch(/quests|bazaar|emporium|Teleport|luck/)
+  })
+
+  it("the same retired id in the PREVIEW still means this is not the contract: the backend computed that now", () => {
+    const body = appliedBuildBody()
+    ;(body.preview.decision.stall as { playbook: string }).playbook = "bazaar"
+    expect(readPortalBuild(body)).toBeNull()
+  })
+
+  it("a stored decision that is broken, not merely old, is still not read", () => {
+    const broken: Array<[string, (d: Decision & { stall: Stall }) => void]> = [
+      ["a stall that is not an object", (d) => { (d as { stall: unknown }).stall = "harvest" }],
+      ["a playbook that is not text", (d) => { (d.stall as { playbook: unknown }).playbook = 7 }],
+      ["roles that are not a list", (d) => { (d.stall as { roles: unknown }).roles = "harvest" }],
+      ["overridden that is not a boolean", (d) => { (d.stall as { overridden: unknown }).overridden = "no" }],
+      ["destinations that are not a list", (d) => { (d as { destinations: unknown }).destinations = "market.browse" }],
+      ["another scope", (d) => { (d as { scope: string }).scope = "organization" }],
+    ]
+    for (const [label, change] of broken) {
+      expect({ label, read: readPortalBuild(stored(change)) }).toEqual({ label, read: null })
+    }
   })
 })
 

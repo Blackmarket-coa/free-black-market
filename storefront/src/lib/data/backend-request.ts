@@ -37,12 +37,14 @@ export type BackendRequestInit = {
   bearer?: string | null
   body?: Record<string, unknown>
   idempotencyKey?: string
+  /** How long to wait for an answer before giving up; `REQUEST_TIMEOUT_MS` unless given. */
+  timeoutMs?: number
 }
 
 const NO_ANSWER: BackendAnswer = { status: 0, body: null, retryAfter: null }
 
-/** A page render must not hang on a backend that does not answer. */
-const TIMEOUT_MS = 10_000
+/** A page render must not hang on a backend that does not answer: ten seconds, then "no answer". */
+export const REQUEST_TIMEOUT_MS = 10_000
 
 const wholeSeconds = (value: string | null): number | null =>
   value !== null && /^[0-9]{1,6}$/.test(value.trim()) ? Number(value.trim()) : null
@@ -78,7 +80,7 @@ export async function backendRequest(
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       // Never cache an authenticated answer.
       cache: "no-store",
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(init.timeoutMs ?? REQUEST_TIMEOUT_MS),
     })
   } catch (error) {
     logger.warn("[backend-request] no answer", {

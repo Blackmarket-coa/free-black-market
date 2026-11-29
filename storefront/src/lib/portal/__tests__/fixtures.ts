@@ -141,3 +141,10 @@ export const appliedBuildBody = (over: Json = {}) =>
     },
     ...over,
   })
+
+/**
+ * A build body as `readPortalBuild` returns it: the same, with the list of
+ * what was left out of the stored applied decision (nothing, for these).
+ */
+export const asRead = <T extends { applied: null | Json }>(build: T) =>
+  build.applied ? { ...build, applied: { ...build.applied, dropped: [] as string[] } } : build

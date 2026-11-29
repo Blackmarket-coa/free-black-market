@@ -20,10 +20,11 @@ import {
   type PortalContext,
 } from "../portal/types"
 import { backendRequest, type BackendAnswer } from "./backend-request"
-import { getAuthToken, removeAuthToken, removePortalSince } from "./cookies"
+import { getAuthToken } from "./cookies"
+import { dropPortalSessions } from "./portal-session"
 import { signInSellerForLogin } from "./seller-sign-in"
 import { retrieveSellerSessionState } from "./session"
-import { sellerStepUp } from "./vendor-auth"
+import { stepUpSellerSession } from "./seller-step-up"
 
 /**
  * The unified member portal's data layer
@@ -31,11 +32,11 @@ import { sellerStepUp } from "./vendor-auth"
  *
  * Every function here answers `{ ok: true, ... }` or `{ ok: false, reason,
  * message }` and never throws for something the backend said: a page renders
- * from the reason. `message` is always this module's own sentence, safe to
- * show, except where the contract asks for the backend's own words (a refused
- * stall application), and those are passed through a filter. No result, and
- * no log line, carries a token, a password, a request body or a response
- * body.
+ * from the reason. `message` is always this module's own sentence, with one
+ * exception: a stall application the registration route refused with a 409,
+ * whose sentence that route wrote for the applicant. Nothing else a backend
+ * says is shown. No result, and no log line, carries a token, a password, a
+ * request body or a response body.
  *
  * Behind two flags that both fail closed. With the storefront's
  * `unifiedPortal` off, every function answers `feature_disabled` before it
@@ -48,9 +49,15 @@ import { sellerStepUp } from "./vendor-auth"
  * imports no accessor for the seller cookie at all
  * (`__tests__/portal.test.ts` holds it to that). The two seller flows ask for
  * the member's password again and get a seller token from the backend for
- * it: `openStallTools` keeps it (through `sellerStepUp`, same login only),
- * `applyToSell` files one application with it and drops it. Neither sends the
- * customer token to a seller route, or a seller token to a portal route.
+ * it: `openStallTools` keeps it (through `stepUpSellerSession`, same login
+ * only), `applyToSell` files one application with it and drops it. Neither
+ * sends the customer token to a seller route, or a seller token to a portal
+ * route.
+ *
+ * `openStallTools` is the ONLY browser-callable way to a seller step-up. It
+ * takes a password and nothing else: the address to sign in with comes from
+ * the backend's context, and it goes on only when the resolver says the
+ * tools are this login's to open.
  *
  * Only the fields the contract names are ever sent. The backend takes who is
  * asking from the token, so nothing here sends a customer id, a seller id or
@@ -191,8 +198,19 @@ export type ApplyToSellResult =
         | "already_pending"
         | "wrong_password"
         | "different_login"
-        /** 409 or 400 from the filing: `message` is the backend's own. */
+        /**
+         * 409 or 400 from the filing. For a 409 `message` is the registration
+         * route's own sentence for the applicant (a taken stall name, a closed
+         * store); for a 400 it is this module's.
+         */
         | "refused"
+        /**
+         * The applied build names a kind of stall, or a resource, that is no
+         * longer offered, so it cannot be filed as it stands. The member
+         * applies their build again first (`build.applied.dropped` says what
+         * went).
+         */
+        | "build_outdated"
         /** 403 from the filing: a case for support. */
         | "needs_support"
       message: string
@@ -231,7 +249,10 @@ const MESSAGES = {
   different_login: "That sign-in belongs to a different account, so it was not used.",
   not_a_seller: "This account does not have an approved stall yet.",
   other_seller_session: "Another vendor account is signed in on this device. Sign that account out first.",
-  refused: "Your application could not be accepted as it is. Check the stall name and try again.",
+  refused:
+    "Your application could not be accepted as it is. A stall name needs at least one letter (A to Z) or digit; check it and try again.",
+  build_outdated:
+    "Your build names a kind of stall that is no longer offered. Open your build, accept it again, then apply.",
   needs_support: "We couldn't file your application for this account. Contact support and we'll sort it out.",
   application_received: "Application received; an organizer reviews new stalls.",
   sign_in_rate_limited: "Too many sign-in attempts just now. Wait a minute and try again.",
@@ -260,22 +281,32 @@ const typeOf = (body: unknown): string | null =>
 const wholeOrNull = (value: unknown): number | null =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
 
-/** How long a 429 says to wait: the body's `retry_after`, else the header. Never more than an hour. */
+/**
+ * How long a 429 says to wait. The backend says it twice, in the body's
+ * `retry_after` and in the `Retry-After` header; when the two disagree the
+ * longer one is believed, so a retry is never sent early. Never more than an
+ * hour.
+ */
 const retryAfterOf = (answer: BackendAnswer): number | null => {
   const fromBody = isRecord(answer.body) ? wholeOrNull(answer.body.retry_after) : null
-  const seconds = fromBody ?? answer.retryAfter
-  return seconds === null ? null : Math.min(seconds, 3600)
+  const said = [fromBody, answer.retryAfter].filter((seconds): seconds is number => seconds !== null)
+  return said.length === 0 ? null : Math.min(Math.max(...said), 3600)
 }
 
 /**
- * The customer session is over (contract §2, both 401s): drop it. In a
- * Server Component render cookies are sealed and this is a no-op; the page
- * sends the member to sign in either way.
+ * The customer session is over (contract §2, both 401s): drop it, and with it
+ * a seller session of the same login on this device (`dropPortalSessions`,
+ * lib/data/portal-session.ts). Left behind, that seller session could no
+ * longer be matched to its member by a later sign-out, which compares it with
+ * a customer token that is gone. Another login's seller session is not
+ * touched.
+ *
+ * In a Server Component render cookies are sealed and this is a no-op; the
+ * page sends the member to sign in either way.
  */
 async function dropCustomerSession(): Promise<void> {
   try {
-    await removeAuthToken()
-    await removePortalSince()
+    await dropPortalSessions()
   } catch {
     // Read during a render: nothing can be written here.
   }
@@ -317,6 +348,11 @@ type CustomerSession = { ok: true; token: string; claims: TokenClaims }
  * The member's customer token, to send as the bearer. Refused here, before
  * anything is sent, unless it is shaped like a customer's: the backend
  * verifies it, this only declines to send something that cannot be one.
+ *
+ * That includes a token that names no login. Medusa's tokens always do, and
+ * everything the portal decides about a seller session is a comparison with
+ * this token's login: with none, nothing can be compared, so it is treated as
+ * no session at all.
  */
 async function customerSession(): Promise<CustomerSession | PortalFailure> {
   if (!phase1ModuleFlags.unifiedPortal) return failure("feature_disabled")
@@ -578,8 +614,8 @@ const stallUnavailable = (portal: ResolvedPortal, id: "stall.open_tools" | "stal
  * It asks the backend first (the context), and goes on only when the
  * resolver says the tools are this login's to open: a live, active store and
  * an email-and-password login. The address the sign-in uses is the context's
- * (`login.email`), never one a page passes in. `sellerStepUp` then stores the
- * token only if it is the same login's and names a seller.
+ * (`login.email`), never one a page passes in. `stepUpSellerSession` then
+ * stores the token only if it is the same login's and names a seller.
  *
  * Spends one sign-in from the limit all visitors share (SD-58), and none when
  * a seller session of this login is already on the device.
@@ -601,7 +637,7 @@ export async function openStallTools(input: { password: string }): Promise<OpenS
     return stallUnavailable(portal, "stall.open_tools")
   }
 
-  const result = await sellerStepUp({ email: context.login.email, password })
+  const result = await stepUpSellerSession({ email: context.login.email, password })
   if (result.ok) return { ok: true, alreadyOpen: false }
 
   switch (result.reason) {
@@ -619,7 +655,20 @@ export async function openStallTools(input: { password: string }): Promise<OpenS
 /** What was typed, exactly as typed; empty when nothing usable was given. */
 const textOrEmpty = (value: unknown): string => (typeof value === "string" ? value : "")
 
-/** One line of a member's text, trimmed; null when empty or too long to be a name. */
+/** The longest stall name or member name this form sends, in characters. */
+const NAME_MAX = 120
+
+/**
+ * One line of a member's text, trimmed; null when empty or too long to be a
+ * name.
+ *
+ * Length is counted in characters (code points), not UTF-16 units, as the
+ * backend counts the one length it limits in this contract (the display
+ * name, `answers.ts`): a name in a script outside the basic plane, or with
+ * emoji, is not cut to half its length. The registration route itself sets
+ * no upper limit on either name (`createSellerRegistrationSchema` requires
+ * only one character), so this limit is the storefront's own.
+ */
 const oneLine = (value: unknown, max: number): string | null => {
   if (typeof value !== "string") return null
   const text = value.replace(/\s+/g, " ").trim()
@@ -627,20 +676,26 @@ const oneLine = (value: unknown, max: number): string | null => {
 }
 
 /**
- * The backend's own sentence for a refused application (contract §10: "409
- * or 400: the backend's own message"), or null when it is not one a member
- * should be shown. Those refusals are written for the applicant (a taken
- * stall name, a closed store). The same route's catch-all also answers 400
- * with whatever an internal error said, so anything that reads like one, or
- * like a credential, is replaced by this module's own sentence.
+ * The registration route's own sentence for an application it refused with a
+ * 409, or null when it did not send one a page can show.
+ *
+ * Its 409s are sentences it writes for the applicant: the stall name's web
+ * address is taken, the login already has a store, the store was closed, the
+ * link needs support. Those are passed on.
+ *
+ * Its 400s are NOT passed on, although the contract (§10) says to show the
+ * backend's message for both. The same route's catch-all answers 400 with
+ * whatever an internal error said: measured in review, a database host, a
+ * database user and a mail account reached the member that way through a
+ * filter of forbidden patterns. No list of patterns can tell those from a
+ * sentence meant for the applicant, so a 400 gets this module's sentence,
+ * which names the one thing an applicant can get wrong (a stall name with no
+ * Latin letter or digit).
  */
-function applicantMessage(body: unknown): string | null {
+function applicantConflictMessage(body: unknown): string | null {
   if (!isRecord(body) || typeof body.message !== "string") return null
   const text = body.message.replace(/\s+/g, " ").trim()
-  if (!text || text.length > 400) return null
-  const internal =
-    /eyJ[A-Za-z0-9_-]{6,}\.|\bbearer\s+\S|\bselect\b.+\bfrom\b|\binsert\s+into\b|\bupdate\b.+\bset\b|\bdelete\s+from\b|violates|constraint|relation\s+"|column\s+"|\bat\s.+:\d+:\d+|ECONN|errno|\w*(Error|Exception):|\bundefined\b|\bnull\b|is not a function|Cannot\s|[{}<>]/i
-  return internal.test(text) ? null : text
+  return text.length > 0 && text.length <= 400 ? text : null
 }
 
 /**
@@ -652,7 +707,10 @@ function applicantMessage(body: unknown): string | null {
  *   1. reads the context and goes on only if the resolver suggests applying;
  *   2. reads the build, for the four fields an applied build gives an
  *      application (`applied.decision.stall.filing`). With no applied build,
- *      or a buyer's, the application carries none of them;
+ *      or a buyer's, the application carries none of them. An applied build
+ *      whose stall can no longer be read (it names something since retired)
+ *      is not filed without it: the member is asked to apply their build
+ *      again (`build_outdated`);
  *   3. signs in as seller with the context's address and the password, and
  *      requires the token to be the same login's;
  *   4. files `POST /auth/seller/register-request` with that token as the one
@@ -672,8 +730,8 @@ export async function applyToSell(input: {
   const session = await customerSession()
   if (!session.ok) return session
 
-  const storeName = oneLine(input?.storeName, 120)
-  const memberName = oneLine(input?.memberName, 120)
+  const storeName = oneLine(input?.storeName, NAME_MAX)
+  const memberName = oneLine(input?.memberName, NAME_MAX)
   const password = textOrEmpty(input?.password)
   if (!storeName || !memberName || !password) {
     return { ok: false, reason: "invalid_input", message: MESSAGES.invalid_input }
@@ -695,7 +753,16 @@ export async function applyToSell(input: {
   // without it would drop what the member chose without telling them.
   const built = await loadBuild(session)
   if (!built.ok) return built
-  const filing = built.build.applied?.decision.stall?.filing ?? null
+  const applied = built.build.applied
+  const stall = applied?.decision.stall ?? null
+  // What is filed is strict: the four fields with every value in the
+  // vocabulary, or none of them. An applied build whose stall, or whose
+  // filing, had to be left out when it was read (`applied.dropped`) is not
+  // filed as if the member had chosen no stall.
+  if (applied && (applied.dropped.includes("stall") || (stall !== null && stall.filing === null))) {
+    return { ok: false, reason: "build_outdated", message: MESSAGES.build_outdated }
+  }
+  const filing = stall?.filing ?? null
 
   const signIn = await signInSellerForLogin({ email, password, customer: session.claims })
   if (!signIn.ok) {
@@ -734,8 +801,13 @@ export async function applyToSell(input: {
     case 200:
       return { ok: true, created: false, message: MESSAGES.application_received }
     case 409:
+      return {
+        ok: false,
+        reason: "refused",
+        message: applicantConflictMessage(answer.body) ?? MESSAGES.refused,
+      }
     case 400:
-      return { ok: false, reason: "refused", message: applicantMessage(answer.body) ?? MESSAGES.refused }
+      return { ok: false, reason: "refused", message: MESSAGES.refused }
     case 403:
       return { ok: false, reason: "needs_support", message: MESSAGES.needs_support }
     case 429:

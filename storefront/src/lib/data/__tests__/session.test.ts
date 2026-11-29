@@ -6,12 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
  * backend: `lib/data/cookies.ts`, `backend-request.ts` and the claims helpers
  * are the shipped ones.
  *
- * What is pinned: the customer token is renewed only inside its window, only
- * with a since-cookie that is this login's and no later than the token, never
- * past seven days from the sign-in, and only with a token the backend
- * answered for the same login; the keeper never writes the since-cookie; a
+ * What is pinned: the keeper renews the customer token only inside its
+ * window, only with a since-cookie that is this login's and no later than the
+ * token, stops seven days after the sign-in, and stores only a token the
+ * backend answered for the same login; it never writes the since-cookie; a
  * refusal changes nothing on the device; and with the flag off nothing is
  * read or sent at all.
+ *
+ * The seven days is what this keeper does with the cookies as it finds them.
+ * It is not a limit on the session: the since-cookie is unsigned and the
+ * backend renews any valid token (lib/helpers/seller-token.ts).
  */
 const h = await vi.hoisted(async () => {
   const harness = await import("./support/portal-harness")
@@ -25,7 +29,7 @@ vi.mock("@/lib/feature-flags", () => ({ phase1ModuleFlags: h.flags }))
 vi.mock("@/lib/logger", () => ({ logger: h.logger }))
 
 import { refreshCustomerSession, retrieveSellerSessionState } from "@/lib/data/session"
-import { SESSION_ABSOLUTE_CAP_MS } from "@/lib/helpers/seller-token"
+import { KEEPER_RENEWAL_LIMIT_MS } from "@/lib/helpers/seller-token"
 import {
   DAY,
   HOUR,
@@ -177,15 +181,15 @@ describe("refreshCustomerSession", () => {
     })
   })
 
-  describe("the seven-day cap", () => {
+  describe("the keeper stops renewing seven days after the sign-in", () => {
     // Signed in six days ago; the current token was issued 20 hours ago.
     const signedInAt = NOW - 6 * DAY
-    const capAt = signedInAt + SESSION_ABSOLUTE_CAP_MS
+    const renewUntil = signedInAt + KEEPER_RENEWAL_LIMIT_MS
     const lateSession = () => signedIn({ signedInAt, issuedAt: NOW - 20 * HOUR })
 
-    it("the last refresh is the one whose token ends exactly at the cap", async () => {
+    it("the last refresh is the one whose token ends exactly seven days after the sign-in", async () => {
       lateSession()
-      const fresh = minted({ expiresAt: capAt })
+      const fresh = minted({ expiresAt: renewUntil })
       h.backend([{ ...REFRESH, answer: { status: 200, body: { token: fresh } } }])
 
       await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: true })
@@ -196,7 +200,7 @@ describe("refreshCustomerSession", () => {
       const token = lateSession()
       vi.setSystemTime(NOW + SECOND)
 
-      await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: false, reason: "capped" })
+      await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: false, reason: "past_renewal_limit" })
 
       expect(h.calls).toEqual([])
       expect(h.writes).toEqual([])
@@ -210,26 +214,26 @@ describe("refreshCustomerSession", () => {
       const token = lateSession()
       vi.setSystemTime(NOW + 2 * HOUR)
 
-      await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: false, reason: "capped" })
+      await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: false, reason: "past_renewal_limit" })
       expect(h.calls).toEqual([])
       expect(h.jar.get("_medusa_jwt")).toBe(token)
     })
 
-    it("a token the backend issued that would outlive the cap is thrown away, to the second", async () => {
+    it("a token the backend issued that would be valid past seven days is thrown away, to the second", async () => {
       const token = lateSession()
       // The backend now issues longer tokens than the one on the device.
-      h.backend([{ ...REFRESH, answer: { status: 200, body: { token: minted({ expiresAt: capAt + SECOND }) } } }])
+      h.backend([{ ...REFRESH, answer: { status: 200, body: { token: minted({ expiresAt: renewUntil + SECOND }) } } }])
 
-      await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: false, reason: "outlives_cap" })
+      await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: false, reason: "outlives_renewal_limit" })
 
       expect(h.calls).toHaveLength(1)
       expect(h.writes).toEqual([])
       expect(h.jar.get("_medusa_jwt")).toBe(token)
     })
 
-    it("a session past its cap is not refreshed whatever its token says", async () => {
+    it("a session older than seven days is not refreshed whatever its token says", async () => {
       const token = signedIn({ signedInAt: NOW - 8 * DAY, issuedAt: NOW - 20 * HOUR })
-      await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: false, reason: "capped" })
+      await expect(refreshCustomerSession()).resolves.toEqual({ refreshed: false, reason: "past_renewal_limit" })
       expect(h.calls).toEqual([])
       expect(h.jar.get("_medusa_jwt")).toBe(token)
     })

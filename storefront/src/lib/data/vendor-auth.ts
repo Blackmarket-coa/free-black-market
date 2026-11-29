@@ -5,25 +5,21 @@ import { medusaFetch } from "../config"
 import { phase1ModuleFlags } from "../feature-flags"
 import { logger } from "../logger"
 import {
-  getAuthToken,
   getSellerAuthHeaders,
   getSellerSince,
   getSellerToken,
   removeSellerAuthToken,
   removeSellerSince,
   setSellerAuthToken,
-  setSellerSince,
 } from "./cookies"
 import {
   acceptRefreshedToken,
   decideRefresh,
-  formatSessionSince,
   isTokenExpired,
   readSellerClaims,
-  readTokenClaims,
-  sellerSessionState,
+  shouldRefreshToken,
 } from "../helpers/seller-token"
-import { signInSellerForLogin } from "./seller-sign-in"
+import { startSellerSessionClock } from "./seller-step-up"
 
 /**
  * Seller sign-in for the in-app vendor surface.
@@ -90,148 +86,14 @@ export async function sellerLogin(input: {
     }
 
     await setSellerAuthToken(token)
-    await noteSellerSignIn(token)
+    // When this session started, for the keeper's renewal limit. Written
+    // whatever the portal flag says; only the flag-on keeper reads it.
+    await startSellerSessionClock(token)
     return { ok: true }
   } catch (error) {
     logger.warn("[vendor-auth] seller sign-in failed", error)
     return { ok: false, error: "Incorrect email or password." }
   }
-}
-
-/**
- * Start the seller session's clock: the since-cookie the keeper's absolute
- * cap is measured from, written from the token a password has just been
- * answered with. Called only where that has just happened (`sellerLogin`,
- * `sellerStepUp`), never by the keeper. A token that cannot give a start
- * (no `iat`, no login) leaves none, and that session is never refreshed.
- */
-async function noteSellerSignIn(token: string): Promise<void> {
-  const since = formatSessionSince(token)
-  if (since) {
-    await setSellerSince(since)
-  } else {
-    await removeSellerSince()
-  }
-}
-
-export type SellerStepUpResult =
-  | { ok: true }
-  | {
-      ok: false
-      reason:
-        /** The storefront's portal flag is off. */
-        | "feature_disabled"
-        /** No live customer session to step up from. */
-        | "signed_out"
-        | "invalid_input"
-        /** Another login's seller session is on this device; it is signed out first, by its own action. */
-        | "other_seller_session"
-        | "wrong_password"
-        /** The sign-in limit every visitor shares is spent (SD-58). */
-        | "rate_limited"
-        /** The backend answered a token for another login. Not stored. */
-        | "different_login"
-        /** The login is not a seller (its token names no actor). Not stored. */
-        | "not_a_seller"
-        | "unavailable"
-      error: string
-      retryAfterSeconds?: number
-    }
-
-/** Kept apart from the table so that no key naming a credential has a literal beside it (secret scanners read that as one). */
-const TYPED_WRONG = "That password is not right."
-
-const STEP_UP_MESSAGES: Record<
-  Exclude<SellerStepUpResult, { ok: true }>["reason"],
-  string
-> = {
-  feature_disabled: "Stall tools are not available here yet.",
-  signed_out: "Sign in again to open your stall tools.",
-  invalid_input: "Enter your password.",
-  other_seller_session:
-    "Another vendor account is signed in on this device. Sign that account out first.",
-  wrong_password: TYPED_WRONG,
-  rate_limited: "Too many sign-in attempts just now. Wait a minute and try again.",
-  different_login: "That sign-in belongs to a different account, so it was not used.",
-  not_a_seller: "This account does not have an approved stall yet.",
-  unavailable: "We couldn't open your stall tools just now. Please try again.",
-}
-
-/**
- * "Open stall tools": give the signed-in member a seller session for THEIR
- * OWN login, by asking for the password again
- * (docs/contracts/unified-portal-v1.md §10, plan §3).
- *
- * There is no exchange of the customer token for a seller token. The member
- * proves the password, the backend answers a seller token, and it is stored
- * in `_fbm_seller_jwt` only if all of these hold, checked on the token the
- * backend answered, before anything is written:
- *
- *   - it names the same login (`auth_identity_id`) as the customer token on
- *     this device (SD-126: decide from the token before storing it);
- *   - it is a seller token that names an actor. A login that is not a seller
- *     gets a token with none, which is never stored.
- *
- * `email` is the login's own address, which pages get from the portal
- * context through `openStallTools` (lib/data/portal.ts), the action a page
- * should call. Called directly with any other address, the same-login check
- * still decides: a token for another login is dropped.
- *
- * Every call spends one sign-in from the limit all visitors share (SD-58).
- */
-export async function sellerStepUp(input: {
-  email: string
-  password: string
-}): Promise<SellerStepUpResult> {
-  const refused = (
-    reason: Exclude<SellerStepUpResult, { ok: true }>["reason"],
-    retryAfterSeconds?: number | null
-  ): SellerStepUpResult => ({
-    ok: false,
-    reason,
-    error: STEP_UP_MESSAGES[reason],
-    ...(typeof retryAfterSeconds === "number" ? { retryAfterSeconds } : {}),
-  })
-
-  if (!phase1ModuleFlags.unifiedPortal) return refused("feature_disabled")
-
-  const now = Date.now()
-  const customerToken = await getAuthToken()
-  const customer = readTokenClaims(customerToken)
-  if (
-    !customer ||
-    customer.actor_type !== "customer" ||
-    !customer.actor_id ||
-    !customer.auth_identity_id ||
-    (customer.expires_at !== null && now >= customer.expires_at)
-  ) {
-    return refused("signed_out")
-  }
-
-  const typed = (value: unknown): string => (typeof value === "string" ? value : "")
-  const email = typed(input?.email).trim()
-  const password = typed(input?.password)
-  if (!email || !password) return refused("invalid_input")
-
-  // A seller session of ANOTHER login (left by /vendor on a shared device) is
-  // not replaced silently: replacing it would leave that vendor's order
-  // pushes attached to this device. It is signed out by its own action
-  // (`sellerLogout`), which detaches them with its own token.
-  if (sellerSessionState(customerToken, await getSellerToken(), now) === "other_login") {
-    return refused("other_seller_session")
-  }
-
-  const signIn = await signInSellerForLogin({ email, password, customer })
-  if (!signIn.ok) return refused(signIn.reason, signIn.retryAfterSeconds)
-
-  if (!signIn.claims.actor_id) return refused("not_a_seller")
-  if (signIn.claims.expires_at !== null && now >= signIn.claims.expires_at) {
-    return refused("unavailable")
-  }
-
-  await setSellerAuthToken(signIn.token)
-  await noteSellerSignIn(signIn.token)
-  return { ok: true }
 }
 
 /**
@@ -271,17 +133,24 @@ export async function sellerLogout(pushToken?: string): Promise<void> {
  * Medusa seller tokens last a day and nothing renews them, so without
  * this a vendor who taps an order push on day two lands on a login form.
  *
- * Up to an absolute cap: seven days from the password sign-in that started
- * the session (`_fbm_seller_since`, written by `sellerLogin` and
- * `sellerStepUp`). Until this cap a seller token, which reaches
- * payout-capable routes, could be refreshed forever. The cap does not depend
- * on the portal flag (plan §3 and §10 answer 5: "the same cap for the seller
- * keeper"). With no since-cookie the session's start is unknown and it is
- * not refreshed: a seller session that predates the cap ends at its own
- * token's expiry, and the next sign-in starts a capped one.
+ * With the portal flag OFF this is exactly what it was before the member
+ * portal: any live token in its last six hours is renewed, for as long as the
+ * vendor keeps coming back (`refreshSellerSessionAsBefore`).
  *
- * A refreshed token is stored only when it names the same login and a
- * seller, and ends by the cap (`acceptRefreshedToken`).
+ * With the portal flag ON the keeper stops renewing seven days after the
+ * password sign-in that started the session (`_fbm_seller_since`, written by
+ * `sellerLogin` and the portal's step-up), and stores a refreshed token only
+ * when it names the same login and a seller and ends by then
+ * (`acceptRefreshedToken`). That is a rule this keeper follows, not a limit
+ * on the session: the since-cookie is unsigned and the backend renews any
+ * valid token (lib/helpers/seller-token.ts says what it is and is not).
+ *
+ * When the flag is turned on, a seller session with no since-cookie (one
+ * that began before `sellerLogin` wrote it, or more than seven days ago, the
+ * cookie's own life) is not renewed again: it ends at its current token's
+ * expiry, within a day, and the next sign-in starts one that is renewed for
+ * seven days. A session that began under the flag-off code less than seven
+ * days earlier has its cookie and carries on to sign-in plus seven days.
  *
  * IMPORTANT: this writes a cookie, so it must only ever run in a context
  * Next.js allows that in — a server action invoked from the client, or a
@@ -291,6 +160,8 @@ export async function sellerLogout(pushToken?: string): Promise<void> {
  * invokes this from the client.
  */
 export async function refreshSellerSession(): Promise<{ refreshed: boolean }> {
+  if (!phase1ModuleFlags.unifiedPortal) return refreshSellerSessionAsBefore()
+
   const token = await getSellerToken()
   if (!token) return { refreshed: false }
   const now = Date.now()
@@ -321,7 +192,7 @@ export async function refreshSellerSession(): Promise<{ refreshed: boolean }> {
       current: token,
       refreshed,
       actorType: "seller",
-      capAt: decision.cap_at,
+      renewUntil: decision.renew_until,
       now,
     })
     if (refreshed && verdict.accept) {
@@ -332,6 +203,41 @@ export async function refreshSellerSession(): Promise<{ refreshed: boolean }> {
       logger.warn("[vendor-auth] refreshed seller token not stored", {
         reason: verdict.reason,
       })
+    }
+  } catch (error) {
+    // A failed refresh is not a sign-out: the current token stays valid
+    // until its own expiry.
+    logger.warn("[vendor-auth] seller token refresh failed", error)
+  }
+  return { refreshed: false }
+}
+
+/**
+ * The seller keeper as it was before the member portal, kept line for line:
+ * what `refreshSellerSession` does with the portal flag off.
+ */
+async function refreshSellerSessionAsBefore(): Promise<{ refreshed: boolean }> {
+  const token = await getSellerToken()
+  if (!token) return { refreshed: false }
+  if (isTokenExpired(token, Date.now())) {
+    await removeSellerAuthToken()
+    return { refreshed: false }
+  }
+  if (!shouldRefreshToken(token, Date.now())) return { refreshed: false }
+
+  try {
+    const result = await medusaFetch<string | { token?: string }>(
+      "/auth/token/refresh",
+      {
+        method: "POST",
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    )
+    const refreshed = typeof result === "string" ? result : result?.token
+    if (refreshed) {
+      await setSellerAuthToken(refreshed)
+      return { refreshed: true }
     }
   } catch (error) {
     // A failed refresh is not a sign-out: the current token stays valid
