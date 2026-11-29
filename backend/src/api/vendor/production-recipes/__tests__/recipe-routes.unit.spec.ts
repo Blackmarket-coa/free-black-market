@@ -681,6 +681,9 @@ describe("bodies and queries are checked before anything is stored", () => {
     ["allergens that are not a list", { category: "material", label: "x", amount_cents: 1, allergens: "milk" }],
     ["a quantity the store keeps as 0", { category: "material", label: "x", quantity: 0.0001, unit: "kg", amount_cents: 1 }],
     ["a quantity of 11 decimals", { category: "material", label: "x", quantity: 2.99999999996, unit: "kg", unit_amount_cents: 100 }],
+    // 10^6 x 10^8 = 10^14 cents: past the 10^9 an amount_cents may be (PL-5 review).
+    ["a quantity x unit price above what a line may cost", { category: "material", label: "x", quantity: 1_000_000, unit: "kg", unit_amount_cents: 100_000_000 }],
+    ["one cent of it above", { category: "material", label: "x", quantity: 1_000_000, unit: "kg", unit_amount_cents: 1001 }],
   ])("lines: %s", async (_name, line) => {
     const { call, id, lines } = await bakery()
     const res = await call(replaceLines, "mem_owner", { params: { id }, body: { lines: [line] } })
@@ -716,6 +719,21 @@ describe("bodies and queries are checked before anything is stored", () => {
     const costing = await call(readCosting, "mem_owner", { params: { id }, query: { spoilage_percent: "0.0002" } })
     expect(costing.status).toBe(200)
     expect(costing.body.costing.inputs.spoilage_percent).toBe(0.0002)
+  })
+
+  it("a line worked out to exactly the cap is taken, and one given as an amount wins over a product above it", async () => {
+    const { call, id } = await bakery()
+    const res = await call(replaceLines, "mem_owner", {
+      params: { id },
+      body: {
+        lines: [
+          { category: "material", label: "At the cap", quantity: 1_000_000, unit: "kg", unit_amount_cents: 1000 },
+          { category: "material", label: "Priced as a whole", quantity: 1_000_000, unit: "kg", unit_amount_cents: 100_000_000, amount_cents: 5000 },
+        ],
+      },
+    })
+    expect(res.status).toBe(200)
+    expect(res.body.production_recipe.lines.map((l: { amount_cents: number }) => l.amount_cents)).toEqual([1_000_000_000, 5000])
   })
 
   it("an update with a value the store cannot hold is refused and changes nothing", async () => {

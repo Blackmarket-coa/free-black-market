@@ -220,6 +220,16 @@ key:
   99.9999. In the arithmetic a yield is rounded down and a quantity up at the
   sixth decimal (`scaledQuantity`), on the decimal as written, so no rounding
   makes a unit cheaper.
+- **A line costs at most $10,000,000.00** (`MAX_RECIPE_LINE_CENTS`), whether
+  it is sent as `amount_cents` or worked out from `quantity` x
+  `unit_amount_cents`; a product above it is 400 (unless an `amount_cents`
+  is sent, which wins). Before the PL-5 review a computed line could reach
+  10^14 cents and 200 of them passed 2^53, which showed an inexact total and
+  a `unit_cost_unknown_reason` of `total_unknown`. With the cap a recipe's
+  total is at most 2 x 10^11 cents, and `cost.unit_cost_unknown_reason` is
+  one of `no_lines`, `unpriced_lines`, `yield_unknown`,
+  `spoilage_out_of_range`, `fulfilment_out_of_range` and
+  `cost_out_of_range`; never `total_unknown`.
 - **Two saves at once leave one list.** Replacing lines is "delete what is
   there, insert the new list" in one transaction, and the transaction first
   locks the recipe's row (`lockOwnedRecipe_`, `SELECT ... FOR UPDATE` by id

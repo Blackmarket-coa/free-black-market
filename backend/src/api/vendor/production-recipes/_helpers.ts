@@ -4,8 +4,10 @@ import { PRODUCTION_COSTING_MODULE } from "../../../modules/production-costing"
 import type ProductionCostingModuleService from "../../../modules/production-costing/service"
 import {
   MAX_PRICING_ORDER_CENTS,
+  MAX_RECIPE_LINE_CENTS,
   MAX_UNITS_PER_ORDER,
   exactDecimal,
+  recipeLineAmountCents,
 } from "../../../modules/production-costing/costing"
 import {
   CostCategory,
@@ -163,7 +165,7 @@ const LineInput = z
     /** Price of one `unit`, whole cents. */
     unit_amount_cents: wholeCents(100_000_000).nullish(),
     /** The line's cost, whole cents. Wins over quantity x unit price. */
-    amount_cents: wholeCents(MAX_PRICING_ORDER_CENTS).nullish(),
+    amount_cents: wholeCents(MAX_RECIPE_LINE_CENTS).nullish(),
     is_cash_outlay: z.boolean().optional(),
     price_note: z.string().max(500).nullish(),
     on_label: z.boolean().optional(),
@@ -178,6 +180,22 @@ const LineInput = z
     // A unit price with no quantity is not a line cost, and no quantity is
     // assumed for it. Send the quantity, or the line's amount_cents.
     { message: "quantity is required when unit_amount_cents is given", path: ["quantity"] }
+  )
+  .refine(
+    (line) =>
+      (line.amount_cents !== undefined && line.amount_cents !== null) ||
+      line.quantity === undefined ||
+      line.quantity === null ||
+      line.unit_amount_cents === undefined ||
+      line.unit_amount_cents === null ||
+      recipeLineAmountCents(line.quantity, line.unit_amount_cents) !== null,
+    // The same limit as amount_cents: a line worked out from quantity x unit
+    // price may not cost more than one given as an amount, so no total can
+    // pass what is stated exactly (200 lines of 10^14 cents did).
+    {
+      message: `quantity x unit_amount_cents is more than ${MAX_RECIPE_LINE_CENTS} cents, the most a line may cost`,
+      path: ["unit_amount_cents"],
+    }
   )
 
 /** POST /vendor/production-recipes/:id/lines: the whole list, replacing what was there. */

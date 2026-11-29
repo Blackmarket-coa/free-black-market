@@ -114,6 +114,22 @@ export type RecipeTotalUnknownReason =
   /** At least one line has no price. A line with no price is not free. */
   | "unpriced_lines"
 
+/** `cost.unit_cost_unknown_reason`: the total's reason, or the cost's own. */
+export type RecipeUnitCostUnknownReason =
+  | RecipeTotalUnknownReason
+  | Exclude<SoldUnitCostUnknownReason, "total_unknown">
+
+/**
+ * The cost's own reason, as the recipe costing answers it. The costing passes
+ * a total only once it is known, as a sum of whole cents, so a
+ * `total_unknown` here could only be a sum past what is stated exactly, which
+ * the line cap rules out; it would be answered as what it is,
+ * `cost_out_of_range`.
+ */
+function recipeUnitCostReason(reason: SoldUnitCostUnknownReason): Exclude<SoldUnitCostUnknownReason, "total_unknown"> {
+  return reason === "total_unknown" ? "cost_out_of_range" : reason
+}
+
 export interface SuggestedPrice {
   margin_percent: number
   /** The smallest whole-cent price that keeps the margin after fees; null when none does. */
@@ -166,7 +182,13 @@ export interface RecipeCosting<F extends PricingFeeContext = PricingFeeContext> 
     /** Cost of one SOLD unit: after spoilage, plus fulfilment. Rounded up. */
     cost_per_sold_unit_cents: number | null
     cash_cost_per_sold_unit_cents: number | null
-    unit_cost_unknown_reason: RecipeTotalUnknownReason | SoldUnitCostUnknownReason | null
+    /**
+     * Why there is no unit cost: `no_lines`, `unpriced_lines`,
+     * `yield_unknown`, `spoilage_out_of_range`, `fulfilment_out_of_range` or
+     * `cost_out_of_range`. Never `total_unknown` (PL-5 review): a total that
+     * is not known is one of the first two.
+     */
+    unit_cost_unknown_reason: RecipeUnitCostUnknownReason | null
   }
   /** The fees used, as resolved for this seller; null when they could not be. */
   fee_context: F | null
@@ -418,7 +440,7 @@ export function buildRecipeCosting<F extends PricingFeeContext>(
     unit_cash_cost_cents: unitCash?.cents ?? null,
     cost_per_sold_unit_cents: sold?.cents ?? null,
     cash_cost_per_sold_unit_cents: soldCash?.cents ?? null,
-    unit_cost_unknown_reason: totalUnknownReason ?? sold?.reason ?? null,
+    unit_cost_unknown_reason: totalUnknownReason ?? (sold?.reason ? recipeUnitCostReason(sold.reason) : null),
   }
 
   const units = inputs.units_per_order

@@ -209,6 +209,14 @@ export const MAX_PRICING_ORDER_CENTS = 1_000_000_000
 export const MAX_UNITS_PER_ORDER = 10_000
 
 /**
+ * The most one recipe line may cost: the `amount_cents` limit, $10,000,000.00,
+ * for a line given as an amount or worked out from quantity x unit price
+ * alike. With at most 200 lines a recipe's total stays under 2 x 10^11 cents,
+ * far inside what a double states exactly (2^53).
+ */
+export const MAX_RECIPE_LINE_CENTS = MAX_PRICING_ORDER_CENTS
+
+/**
  * How many prices the search will try before it stops and says so.
  *
  * Chosen by time (PL-5 review round, measured over HTTP on Postgres in the
@@ -379,7 +387,10 @@ function ceilDiv(a: number, b: number): number {
  * 110 and not the 111 a float product rounds up to.
  *
  * Null when either figure is missing or unusable: a line with no price has no
- * known cost. It is not free.
+ * known cost. It is not free. Null too above `MAX_RECIPE_LINE_CENTS`: the
+ * routes refuse such a line (400) before it is costed, so no stored line, and
+ * no total, is ever beyond it. (A quantity of 1,000,000 at 100,000,000 cents a
+ * unit is 10^14 cents, and 200 of them passed 2^53 before the PL-5 review.)
  */
 export function recipeLineAmountCents(
   quantity: number | string | null | undefined,
@@ -390,7 +401,7 @@ export function recipeLineAmountCents(
   if (q === null || unit === null) return null
   if (!Number.isSafeInteger(unit) || unit < 0) return null
   const cents = ceilDivBig(q * BigInt(unit), BigInt(QUANTITY_SCALE))
-  return cents > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(cents)
+  return cents > BigInt(MAX_RECIPE_LINE_CENTS) ? null : Number(cents)
 }
 
 /**
@@ -411,7 +422,11 @@ export function unitCostUpCents(
 }
 
 export type SoldUnitCostUnknownReason =
-  /** The total cost is not known (no lines, or a line with no price). */
+  /**
+   * The total given is not a known, whole, non-negative number of cents.
+   * The recipe costing never answers it: it passes a total only once it is
+   * known, and says why it is not (`no_lines`, `unpriced_lines`) otherwise.
+   */
   | "total_unknown"
   /** The recipe does not say how many units it makes. */
   | "yield_unknown"
@@ -449,9 +464,11 @@ export function resolveCostPerSoldUnit(input: {
   fulfilment_cents_per_unit?: number | string | null
 }): SoldUnitCost {
   const total = input.total_cents
-  if (total === null || total === undefined || !Number.isSafeInteger(total) || total < 0) {
+  if (total === null || total === undefined || !Number.isInteger(total) || total < 0) {
     return { cents: null, reason: "total_unknown" }
   }
+  // A whole number of cents too large to state exactly.
+  if (!Number.isSafeInteger(total)) return { cents: null, reason: "cost_out_of_range" }
   const yieldScaled = scaledQuantity(input.yield_qty, "down")
   if (yieldScaled === null) return { cents: null, reason: "yield_unknown" }
 

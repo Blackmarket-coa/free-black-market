@@ -4,6 +4,7 @@ import {
 } from "../../payout-breakdown/fee-first"
 import {
   MAX_PRICING_ORDER_CENTS,
+  MAX_RECIPE_LINE_CENTS,
   PRICE_SEARCH_MAX_STEPS,
   costPerSoldUnitCents,
   feeCeilingMarginPercent,
@@ -17,6 +18,7 @@ import {
   unitCostUpCents,
   type PricingFees,
 } from "../costing"
+import { buildRecipeCosting, type RecipeDTO, type RecipeLineDTO } from "../recipe-costing"
 
 /**
  * The recipe pricing arithmetic (Plates Phase 5, PL-5), without a database.
@@ -772,6 +774,29 @@ describe("cost per sold unit: spoilage, fulfilment and unknowns", () => {
     expect(
       resolveCostPerSoldUnit({ total_cents: Number.MAX_SAFE_INTEGER, yield_qty: 0.000001, spoilage_percent: 99.99 })
     ).toEqual({ cents: null, reason: "cost_out_of_range" })
+    // A total past 2^53 is not stated exactly even where the unit cost would fit.
+    expect(resolveCostPerSoldUnit({ total_cents: 2 ** 53 + 2, yield_qty: 1_000_000 })).toEqual({ cents: null, reason: "cost_out_of_range" })
+  })
+
+  it("the recipe costing never answers total_unknown: a sum past 2^53 is cost_out_of_range", () => {
+    const recipe: RecipeDTO = {
+      id: "prec_1", seller_id: "sel_1", name: "Huge", product_id: null, jurisdiction_code: null, suggestion_key: null,
+      yield_qty: 1, yield_unit_label: null, spoilage_percent: 0, fulfilment_cents_per_unit: 0, units_per_order: 1,
+      target_margin_percent: null, currency_code: "usd", notes: null, created_at: null, updated_at: null,
+    }
+    const line = (i: number, amount: number): RecipeLineDTO => ({
+      id: `l${i}`, recipe_id: "prec_1", position: i, category: "material", source: "purchased", label: `L${i}`,
+      quantity: null, unit: "each", unit_amount_cents: null, amount_cents: amount, is_cash_outlay: true,
+      price_note: null, on_label: false, allergens: null,
+    })
+    // Rows the routes would never have stored: two of 2^52 + 1 cents.
+    const huge = buildRecipeCosting(recipe, [line(0, 2 ** 52 + 1), line(1, 2 ** 52 + 1)], FEE_FIRST)
+    expect(huge.cost.unit_cost_unknown_reason).toBe("cost_out_of_range")
+    expect(huge.prices.available).toBe(false)
+    // 200 lines at the cap: the largest recipe the routes take, costed exactly.
+    const capped = buildRecipeCosting(recipe, Array.from({ length: 200 }, (_, i) => line(i, MAX_RECIPE_LINE_CENTS)), FEE_FIRST)
+    expect(capped.cost).toMatchObject({ total_cents: 200_000_000_000, unit_cost_cents: 200_000_000_000, unit_cost_unknown_reason: null })
+    expect(capped.prices.break_even?.full_cost.unreachable_reason).toBe("price_above_maximum")
   })
 })
 
@@ -785,6 +810,15 @@ describe("recipeLineAmountCents", () => {
     expect(recipeLineAmountCents(1.1, 100)).toBe(110)
     expect(recipeLineAmountCents("2.5", "1250")).toBe(3125)
     expect(recipeLineAmountCents(3, 0)).toBe(0)
+  })
+
+  it("costs no line above MAX_RECIPE_LINE_CENTS, the amount_cents limit, so no total passes 2^53", () => {
+    expect(MAX_RECIPE_LINE_CENTS).toBe(1_000_000_000)
+    expect(recipeLineAmountCents(1_000_000, 1000)).toBe(1_000_000_000)
+    expect(recipeLineAmountCents(1_000_000, 1001)).toBeNull()
+    // The review's case: 10^6 x 10^8 = 10^14 cents a line; 200 of them passed 2^53.
+    expect(recipeLineAmountCents(1_000_000, 100_000_000)).toBeNull()
+    expect(200 * MAX_RECIPE_LINE_CENTS).toBeLessThan(Number.MAX_SAFE_INTEGER)
   })
 
   it("takes the quantity as written, and rounds one finer than a millionth up", () => {
