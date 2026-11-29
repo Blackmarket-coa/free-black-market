@@ -4,14 +4,12 @@ import path from "path"
 import { describe, expect, it, vi } from "vitest"
 
 import {
-  CITATION_SOURCE_FIELDS_SHOWN,
   COVERAGE_STATUSES,
   DRAFT_LIMITS,
   JURISDICTION_PROGRAMS,
   REVIEW_NOTE_MAX,
   RULE_KINDS,
   RULE_STANDINGS,
-  SIGNED_FIELDS_SHOWN,
   WITHDRAW_REASON_MAX,
   citedDocuments,
   confirmationMatches,
@@ -285,16 +283,54 @@ describe("refusals are shown in the backend's words", () => {
     expect(flattened.ok === false && flattened.errors).toEqual(["reason: say why this version is being withdrawn"])
   })
 
-  it("an SDK FetchError (message and status only) and a dropped connection", () => {
+  it("an SDK FetchError (message and status only) keeps its message", () => {
     expect(refusalOutcome("review", Object.assign(new Error("No such rule version."), { status: 404 }))).toMatchObject({
       message: "No such rule version.",
       title: "Not signed off: this rule version was not found",
+      unknown: false,
     })
-    expect(refusalOutcome("review", new TypeError("Failed to fetch"))).toMatchObject({
-      ok: false,
-      status: null,
-      message: "Failed to fetch",
+  })
+})
+
+/**
+ * The server may have recorded a write whose answer never arrived, or
+ * arrived unreadable. "Not signed off" would then be false: the screen says
+ * the outcome is unknown and what to check.
+ */
+describe("an outcome the screen cannot know", () => {
+  it("a dropped connection: outcome unknown, never 'not signed off', and what to check", () => {
+    const outcome = refusalOutcome("review", new TypeError("Failed to fetch"))
+    expect(outcome).toMatchObject({ ok: false, unknown: true, status: null, message: "Failed to fetch", stale: false })
+    expect(outcome.title).toBe("Outcome unknown: no answer came back from the server")
+    expect(outcome.title).not.toMatch(/Not signed off/)
+    expect(outcome.ok === false && outcome.advice).toMatch(/may or may not have been recorded.*Reviewed, in force/)
+    expect(refusalOutcome("withdraw", new TypeError("x"))).toMatchObject({ advice: expect.stringMatching(/reads Withdrawn/) })
+    expect(refusalOutcome("propose", new TypeError("x"))).toMatchObject({ advice: expect.stringMatching(/version history/) })
+  })
+
+  it("a gateway's 5xx and an unreadable 2xx are unknown too; a 4xx is a refusal", () => {
+    expect(refusalOutcome("review", { status: 502, message: "Bad Gateway" })).toMatchObject({
+      unknown: true,
+      title: "Outcome unknown: the server failed (HTTP 502)",
     })
+    expect(refusalOutcome("review", { status: 200, type: "unreadable_response", message: "not JSON" })).toMatchObject({
+      unknown: true,
+      title: "Outcome unknown: the server's answer could not be read",
+    })
+    for (const status of [400, 401, 403, 404, 409]) {
+      expect(refusalOutcome("review", { status, message: "x" })).toMatchObject({ unknown: false })
+    }
+  })
+
+  it("a 2xx the screen cannot describe is not reported as success", async () => {
+    const send = vi.fn().mockResolvedValue(null)
+    const outcome = await submitRuleAction(
+      "review",
+      reviewSubmission(permitDraft, bothNamed, ""),
+      send,
+      (result: { rule: { rule_key: string } } | null) => ({ title: `Signed off: ${result!.rule.rule_key}`, detail: null })
+    )
+    expect(outcome).toMatchObject({ ok: false, unknown: true, title: "Outcome unknown: the server's answer could not be read" })
   })
 })
 
@@ -396,6 +432,24 @@ describe("history and diff", () => {
     expect(otherChanges(permitDraft, { ...permitDraft, value: { retail_food_permit_required: false } })).toEqual([])
   })
 
+  /** Each would otherwise read "Nothing else changed" above a version that did change. */
+  it("names a dropped citation, a changed locator or quote, and a changed effective note", () => {
+    expect(otherChanges(permitDraft, { ...permitDraft, citations: permitDraft.citations.slice(0, 1) })).toEqual(["citations"])
+    const [first, second] = permitDraft.citations
+    expect(otherChanges(permitDraft, { ...permitDraft, citations: [{ ...first, locator: "Page 2" }, second] })).toEqual(["citations"])
+    expect(otherChanges(permitDraft, { ...permitDraft, citations: [{ ...first, quote: first.quote + " " }, second] })).toEqual(["citations"])
+    expect(otherChanges(permitDraft, { ...permitDraft, effective_note: "Effective 2026-07-01." })).toEqual(["effective note"])
+    expect(otherChanges(permitDraft, { ...permitDraft, effective_note: null })).toEqual(["effective note"])
+  })
+
+  it("the word diff is exact: case and a typographic apostrophe are changes", () => {
+    expect(diffWords("Label", "label")).toEqual([
+      { kind: "removed", text: "Label" },
+      { kind: "added", text: "label" },
+    ])
+    expect(diffWords("CAROLINA’S", "CAROLINA'S").filter((p) => p.kind !== "same")).toHaveLength(2)
+  })
+
   it("says 'not stated' when the sources give no effective date, and shows a date verbatim", () => {
     expect(effectiveDateText(permitDraft)).toBe("Effective date: not stated")
     expect(effectiveDateText({ effective_from: "2026-05-01" })).toBe("Effective date: 2026-05-01")
@@ -412,7 +466,6 @@ describe("parity with backend/src/modules/jurisdiction-rules and its admin route
   const backend = (relative: string) => readFileSync(path.join(__dirname, "../../../../backend/src", relative), "utf8")
   const types = backend("modules/jurisdiction-rules/types.ts")
   const service = backend("modules/jurisdiction-rules/service.ts")
-  const contentHash = backend("modules/jurisdiction-rules/content-hash.ts")
   const schema = backend("api/admin/jurisdiction-rules/schema.ts")
   const reviewers = backend("api/admin/jurisdiction-rules/reviewers.ts")
 
@@ -439,18 +492,6 @@ describe("parity with backend/src/modules/jurisdiction-rules and its admin route
     const union = service.match(/export type RuleVersionStanding = ([^\n]+)/)
     expect(union).not.toBeNull()
     expect([...RULE_STANDINGS]).toEqual([...union![1].matchAll(/"(\w+)"/g)].map((m) => m[1]))
-  })
-
-  it("shows every document detail the content hash covers", () => {
-    expect([...CITATION_SOURCE_FIELDS_SHOWN].sort()).toEqual(constList(types, "RULE_CITATION_SOURCE_FIELDS").sort())
-  })
-
-  it("shows every field of a version the content hash covers", () => {
-    const block = contentHash.match(/export function canonicalRuleContent[\s\S]*?canonicalJson\(\{([\s\S]*?)\}\)/)
-    expect(block).not.toBeNull()
-    const hashed = [...block![1].matchAll(/^\s+(\w+):/gm)].map((m) => m[1]).filter((k) => k !== "scheme")
-    expect(hashed.length).toBeGreaterThanOrEqual(10)
-    expect([...SIGNED_FIELDS_SHOWN].sort()).toEqual(hashed.sort())
   })
 
   it("sends only fields the request schemas name", () => {

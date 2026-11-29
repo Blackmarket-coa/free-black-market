@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
 import { backendUrl, sdk } from "@lib/client"
 import { queryKeysFactory } from "@lib/query-key-factory"
@@ -27,10 +27,16 @@ import type {
  * every rule off before the flag is turned on for sellers.
  *
  * Reads go through the panel's SDK client, as `disputes.tsx` does, and refetch
- * whenever their screen mounts (`refetchOnMount: "always"`, overriding the
+ * when their screen mounts (`refetchOnMount: "always"`, overriding the
  * panel-wide `false` in lib/query-client.ts): two admins can be working on the
- * same rules, and a sign-off offered from a cached page is what the content
- * hash exists to refuse.
+ * same rules. That covers opening a screen, not moving between versions
+ * inside the detail screen: following a history link changes only `:id`, the
+ * screen stays mounted, and with the panel's 90-second `staleTime` a version
+ * seen in the last 90 seconds was shown from cache with no request. The
+ * detail query therefore has `staleTime: 0`, so every version shown is asked
+ * for again, and the screen does not offer a sign-off while that request is
+ * in flight (`rule-detail.tsx`). The content hash still refuses a sign-off
+ * of text that moved on; this keeps the page from offering one.
  *
  * The three writes do not go through `sdk.client.fetch`. Its `FetchError`
  * keeps only `message` and `status` and drops the rest of the refusal body
@@ -89,13 +95,21 @@ export async function postRuleAction<T>(path: string, body: unknown): Promise<T>
     credentials: "omit",
     body: JSON.stringify(body),
   })
-  const payload: unknown = await response.json().catch(() => null)
+  const payload: unknown = await response.json().catch(() => undefined)
   if (!response.ok) {
     throw new RuleRequestError(
       response.status,
       payload && typeof payload === "object" ? (payload as AdminJurisdictionRuleErrorBody) : null,
       response.statusText
     )
+  }
+  // A 2xx that is not a JSON object (a proxy's or a static host's page) says
+  // nothing about whether the write landed. Not a success to report.
+  if (!payload || typeof payload !== "object") {
+    throw new RuleRequestError(response.status, {
+      type: "unreadable_response",
+      message: `The server answered HTTP ${response.status}, but its reply was not the JSON this screen expects.`,
+    })
   }
 
   return payload as T
@@ -104,36 +118,54 @@ export async function postRuleAction<T>(path: string, body: unknown): Promise<T>
 const rulePath = (id: string, action?: "review" | "withdraw") =>
   `/admin/jurisdiction-rules/${encodeURIComponent(id)}${action ? `/${action}` : ""}`
 
-export const useJurisdictionRules = (params?: AdminJurisdictionRuleListParams) => {
-  const { data, ...rest } = useQuery({
+/**
+ * The read options, as builders the hooks use and the specs drive through a
+ * `QueryObserver`, so what "refetch on mount" and "stale at once" mean is
+ * pinned without a DOM.
+ */
+export const ruleListQuery = (params?: AdminJurisdictionRuleListParams) =>
+  queryOptions({
     queryKey: jurisdictionRuleQueryKeys.list(params),
     queryFn: () =>
       sdk.client.fetch<AdminJurisdictionRuleListResponse>("/admin/jurisdiction-rules", { query: params }),
     refetchOnMount: "always",
   })
 
-  return { ...rest, rules: data?.rules, count: data?.count }
-}
-
-export const useJurisdictionRule = (id: string) => {
-  const { data, ...rest } = useQuery({
+export const ruleDetailQuery = (id: string) =>
+  queryOptions({
     queryKey: jurisdictionRuleQueryKeys.detail(id),
     queryFn: () => sdk.client.fetch<AdminJurisdictionRuleResponse>(rulePath(id)),
     enabled: !!id,
     refetchOnMount: "always",
+    // Stale at once: moving to another version inside the screen (only `:id`
+    // changes, nothing remounts) asks for it again instead of showing a copy
+    // up to 90 seconds old.
+    staleTime: 0,
   })
+
+export const coverageQuery = (program: JurisdictionProgram = "home_based_food") =>
+  queryOptions({
+    queryKey: jurisdictionCoverageQueryKeys.list({ program }),
+    queryFn: () =>
+      sdk.client.fetch<AdminJurisdictionCoverageResponse>("/admin/jurisdiction-coverage", { query: { program } }),
+    refetchOnMount: "always",
+  })
+
+export const useJurisdictionRules = (params?: AdminJurisdictionRuleListParams) => {
+  const { data, ...rest } = useQuery(ruleListQuery(params))
+
+  return { ...rest, rules: data?.rules, count: data?.count }
+}
+
+export const useJurisdictionRule = (id: string) => {
+  const { data, ...rest } = useQuery(ruleDetailQuery(id))
 
   return { ...rest, rule: data?.rule, history: data?.history, sources: data?.sources }
 }
 
 /** Every state and DC with its coverage for one program (the backend's default is `home_based_food`). */
 export const useJurisdictionCoverage = (program: JurisdictionProgram = "home_based_food") => {
-  const { data, ...rest } = useQuery({
-    queryKey: jurisdictionCoverageQueryKeys.list({ program }),
-    queryFn: () =>
-      sdk.client.fetch<AdminJurisdictionCoverageResponse>("/admin/jurisdiction-coverage", { query: { program } }),
-    refetchOnMount: "always",
-  })
+  const { data, ...rest } = useQuery(coverageQuery(program))
 
   return { ...rest, jurisdictions: data?.jurisdictions }
 }

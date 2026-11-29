@@ -44,9 +44,10 @@ import {
 
 /**
  * The screens as they render, server-side (`react-dom/server`): this panel's
- * test runner has no DOM, so nothing here clicks or types. What a click does
- * is pinned in `rule-review.spec.ts` and `hooks/api/jurisdiction-rules.spec.ts`;
- * this pins what each state shows and which controls are enabled.
+ * test runner has no DOM, so nothing here clicks or types. This pins what
+ * each state shows and which controls are enabled. What a click does is
+ * pinned in a real browser by `e2e/tests/admin-jurisdiction-rules.spec.ts`,
+ * and its parts by `rule-review.spec.ts` and `hooks/api/jurisdiction-rules.spec.ts`.
  */
 
 vi.mock("@lib/client", () => ({
@@ -70,9 +71,12 @@ const seeded = () => {
   return client
 }
 
-const render = (location: string, element?: ReactElement) =>
-  renderToStaticMarkup(
-    <QueryClientProvider client={seeded()}>
+const render = (location: string, element?: ReactElement, extra?: (client: QueryClient) => void) => {
+  const client = seeded()
+  extra?.(client)
+
+  return renderToStaticMarkup(
+    <QueryClientProvider client={client}>
       <StaticRouter location={location}>
         {element ?? (
           <Routes>
@@ -83,6 +87,7 @@ const render = (location: string, element?: ReactElement) =>
       </StaticRouter>
     </QueryClientProvider>
   )
+}
 
 const detail = (rule: AdminJurisdictionRule) => render(`/jurisdiction-rules/${rule.id}`)
 
@@ -259,7 +264,7 @@ describe("the detail, by standing", () => {
 })
 
 describe("Mark reviewed", () => {
-  const props = (rule: AdminJurisdictionRule, typed: Record<string, string>, pending = false) => {
+  const props = (rule: AdminJurisdictionRule, typed: Record<string, string>, pending = false, refreshing = false) => {
     const submission = reviewSubmission(rule, typed, "")
 
     return {
@@ -272,6 +277,7 @@ describe("Mark reviewed", () => {
       problems: submission.problems,
       canSubmit: submission.body !== null,
       pending,
+      refreshing,
       onSubmit: () => {},
     }
   }
@@ -290,6 +296,12 @@ describe("Mark reviewed", () => {
     ).toBe(true)
     expect(isDisabled(renderToStaticMarkup(<ReviewForm {...props(permitDraft, named)} />), "mark-reviewed")).toBe(false)
     expect(isDisabled(renderToStaticMarkup(<ReviewForm {...props(permitDraft, named, true)} />), "mark-reviewed")).toBe(true)
+  })
+
+  it("is not offered while the rule is being fetched again, even fully confirmed", () => {
+    const html = renderToStaticMarkup(<ReviewForm {...props(permitDraft, named, false, true)} />)
+    expect(isDisabled(html, "mark-reviewed")).toBe(true)
+    expect(textOf(html)).toContain("Checking the rule with the server before it can be signed off")
   })
 
   it("names each document to type, and the hash being signed", () => {
@@ -340,6 +352,142 @@ describe("what a refusal shows", () => {
     expect(text).toContain("Draft not saved: the server refused the request")
     expect(text).toContain("This is not a usable rule draft.")
     expect(text).toContain("citations[0].quote is required: the source's own words, verbatim")
+  })
+})
+
+describe("what an unknown outcome shows", () => {
+  it("a lost answer: 'outcome unknown' and what to check, never 'not signed off'", () => {
+    const html = renderToStaticMarkup(<ActionNotice outcome={refusalOutcome("review", new TypeError("Failed to fetch"))} />)
+    expect(html).toContain('data-outcome="unknown"')
+    expect(html).not.toContain('role="status"')
+    const text = textOf(html)
+    expect(text).toContain("Outcome unknown: no answer came back from the server")
+    expect(text).not.toContain("Not signed off")
+    expect(text).toContain("Failed to fetch")
+    expect(text).toContain("check whether it reads Reviewed, in force")
+    expect(text).toContain("No response from the server")
+  })
+})
+
+/**
+ * Everything the content hash covers is on the page, field by field. A
+ * version whose every hashed field carries its own sentinel is rendered, and
+ * each sentinel must appear. The fields come from the backend's own lists of
+ * what is hashed (`canonicalRuleContent`, `canonicalCitation`,
+ * `RULE_CITATION_SOURCE_FIELDS`): a field the backend starts hashing that the
+ * table below does not name fails here, as does one the page stops showing,
+ * shortens or reformats.
+ */
+describe("every field the content hash covers is on the page", () => {
+  const backend = (relative: string) => readFileSync(path.join(__dirname, "../../../../backend/src", relative), "utf8")
+  const contentHash = backend("modules/jurisdiction-rules/content-hash.ts")
+  const types = backend("modules/jurisdiction-rules/types.ts")
+  const keysOf = (block: RegExpMatchArray | null, what: string) => {
+    if (!block) throw new Error(`Could not find ${what} in the backend`)
+
+    return [...block[1].matchAll(/^\s+(\w+):/gm)].map((m) => m[1]).filter((k) => k !== "scheme").sort()
+  }
+  const ruleFields = keysOf(contentHash.match(/export function canonicalRuleContent[\s\S]*?canonicalJson\(\{([\s\S]*?)\}\)/), "canonicalRuleContent")
+  const citationFields = keysOf(contentHash.match(/const canonicalCitation = \(citation: RuleCitation\) => \(\{([\s\S]*?)\}\)/), "canonicalCitation")
+  const sourceBlock = types.match(/export const RULE_CITATION_SOURCE_FIELDS = \[([\s\S]*?)\]/)
+  if (!sourceBlock) throw new Error("Could not find RULE_CITATION_SOURCE_FIELDS")
+  const sourceFields = [...sourceBlock[1].matchAll(/"(\w+)"/g)].map((m) => m[1]).sort()
+
+  const quoteOf = (n: number) => `S-QUOTE-${n} ${"word ".repeat(60)}S-QUOTE-END-${n}`
+  const sourceOf = (n: number) => ({
+    issuer: `S-ISSUER-${n}`,
+    title: `S-TITLE-${n}`,
+    url: `https://s-url-${n}.example.test/doc.pdf`,
+    document_id: `S-DOCID-${n}`,
+    document_date: `2031-0${n}-1${n}`,
+    document_date_note: `S-DATE-NOTE-${n}`,
+    retrieved_at: `2031-0${n}-2${n}`,
+    archive_ref: `docs/sources/S-ARCHIVE-${n}.pdf`,
+    notes: `S-NOTES-${n}`,
+  })
+  const citationOf = (n: number) => ({
+    source_id: `jsrc_sentinel_${n}`,
+    source_sha256: (n === 1 ? "a1" : "b2").repeat(32),
+    source: sourceOf(n),
+    locator: `S-LOCATOR-${n}`,
+    quote: quoteOf(n),
+  })
+  const sentinel: AdminJurisdictionRule = {
+    ...statementV2,
+    id: "jrule_sentinel",
+    jurisdiction_code: "US-ZZ",
+    program: "sentinel_program",
+    rule_key: "sentinel.rule_key",
+    version: 7,
+    kind: "prohibition",
+    value: { sentinel: "S-VALUE" },
+    display_text: "S-DISPLAY: SOUTH CAROLINA’S label, verbatim",
+    citations: [citationOf(1), citationOf(2)],
+    effective_from: "2031-03-04",
+    effective_note: "S-EFFECTIVE-NOTE",
+    content_sha256: "c3".repeat(32),
+    standing: "reviewed_in_force",
+  }
+
+  /** What the page must show for each hashed field. `citations` and `source` are covered field by field below. */
+  const shownForRule: Record<string, string[]> = {
+    jurisdiction_code: ["US-ZZ"],
+    program: ["sentinel_program"],
+    rule_key: ["sentinel.rule_key · version 7"],
+    version: ["sentinel.rule_key · version 7"],
+    kind: ["KindProhibition"],
+    value: ['"sentinel": "S-VALUE"'],
+    display_text: [sentinel.display_text],
+    citations: [],
+    effective_from: ["Effective date: 2031-03-04"],
+    effective_note: ["S-EFFECTIVE-NOTE"],
+  }
+  const shownForCitation = (n: number): Record<string, string[]> => ({
+    source_id: [`Source record${citationOf(n).source_id}`],
+    source_sha256: [`File SHA-256${citationOf(n).source_sha256}`],
+    source: [],
+    locator: [`Citation ${n} · S-LOCATOR-${n}`],
+    quote: [quoteOf(n)],
+  })
+  const shownForSource = (n: number): Record<string, string[]> => {
+    const s = sourceOf(n)
+
+    return {
+      issuer: [`Issuer${s.issuer}`],
+      title: [`Source${s.title}`],
+      url: [`Address${s.url}`],
+      document_id: [`Document id${s.document_id}`],
+      document_date: [`Document date${s.document_date}`],
+      document_date_note: [s.document_date_note],
+      retrieved_at: [`retrieved ${s.retrieved_at}`],
+      archive_ref: [s.archive_ref],
+      notes: [`Notes on the source${s.notes}`],
+    }
+  }
+
+  it("names every field the backend hashes, and no other", () => {
+    expect(ruleFields).toHaveLength(10)
+    expect(Object.keys(shownForRule).sort()).toEqual(ruleFields)
+    expect(Object.keys(shownForCitation(1)).sort()).toEqual(citationFields)
+    expect(Object.keys(shownForSource(1)).sort()).toEqual(sourceFields)
+  })
+
+  it("shows each one, for each citation, as stored", () => {
+    const html = render(`/jurisdiction-rules/${sentinel.id}`, undefined, (client) => {
+      client.setQueryData(jurisdictionRuleQueryKeys.detail(sentinel.id), { rule: sentinel, history: [sentinel], sources: [] })
+    })
+    const text = textOf(html)
+    const missing: string[] = []
+    for (const [field, wanted] of Object.entries(shownForRule)) {
+      for (const w of wanted) if (!text.includes(w)) missing.push(`${field}: ${w}`)
+    }
+    for (const n of [1, 2]) {
+      for (const [field, wanted] of [...Object.entries(shownForCitation(n)), ...Object.entries(shownForSource(n))]) {
+        for (const w of wanted) if (!text.includes(w)) missing.push(`citations[${n - 1}].${field}: ${w}`)
+      }
+    }
+    expect(missing).toEqual([])
+    expect(html).toContain(`href="${sourceOf(2).url}"`)
   })
 })
 

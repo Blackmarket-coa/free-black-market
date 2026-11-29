@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { Badge, Text } from "@medusajs/ui"
 
@@ -9,6 +9,7 @@ import {
   COVERAGE_LABELS,
   STANDING_COLORS,
   STANDING_LABELS,
+  UNREADABLE_RESPONSE,
   singleFlight,
 } from "@routes/jurisdiction-rules/rule-review"
 import type { RuleActionOutcome } from "@routes/jurisdiction-rules/rule-review"
@@ -49,10 +50,26 @@ export const Problems = ({ problems, id }: { problems: string[]; id?: string }) 
   )
 
 /**
+ * A ref that scrolls its element into view whenever `key` changes. A notice
+ * that answers a click must be seen where the click was, not above the fold
+ * it was clicked from.
+ */
+export function useScrollIntoView<T extends HTMLElement = HTMLDivElement>(key: unknown) {
+  const ref = useRef<T>(null)
+  useEffect(() => {
+    ref.current?.scrollIntoView?.({ block: "center" })
+  }, [key])
+
+  return ref
+}
+
+/**
  * What the last action on this page did. A refusal shows the backend's own
  * message, verbatim, with any reasons it listed; it never reads as success.
+ * An outcome the screen cannot know says so, and what to check.
  */
 export const ActionNotice = ({ outcome, onDismiss }: { outcome: RuleActionOutcome; onDismiss?: () => void }) => {
+  const ref = useScrollIntoView(outcome)
   const dismiss = onDismiss ? (
     <button type="button" className={`${linkClass} txt-small mt-2`} onClick={onDismiss}>
       Dismiss
@@ -61,7 +78,7 @@ export const ActionNotice = ({ outcome, onDismiss }: { outcome: RuleActionOutcom
 
   if (outcome.ok) {
     return (
-      <div role="status" className="border-ui-tag-green-border bg-ui-tag-green-bg rounded-md border px-4 py-3">
+      <div ref={ref} role="status" className="border-ui-tag-green-border bg-ui-tag-green-bg rounded-md border px-4 py-3">
         <Text size="small" weight="plus" className="text-ui-tag-green-text">
           {outcome.title}
         </Text>
@@ -76,8 +93,17 @@ export const ActionNotice = ({ outcome, onDismiss }: { outcome: RuleActionOutcom
   }
 
   return (
-    <div role="alert" className="border-ui-tag-red-border bg-ui-tag-red-bg rounded-md border px-4 py-3">
-      <Text size="small" weight="plus" className="text-ui-fg-error">
+    <div
+      ref={ref}
+      role="alert"
+      data-outcome={outcome.unknown ? "unknown" : "refused"}
+      className={
+        outcome.unknown
+          ? "border-ui-tag-orange-border bg-ui-tag-orange-bg rounded-md border px-4 py-3"
+          : "border-ui-tag-red-border bg-ui-tag-red-bg rounded-md border px-4 py-3"
+      }
+    >
+      <Text size="small" weight="plus" className={outcome.unknown ? "text-ui-tag-orange-text" : "text-ui-fg-error"}>
         {outcome.title}
       </Text>
       <Text size="small" className="text-ui-fg-base mt-1 whitespace-pre-wrap" data-testid="refusal-message">
@@ -96,7 +122,11 @@ export const ActionNotice = ({ outcome, onDismiss }: { outcome: RuleActionOutcom
         </Text>
       )}
       <Text size="xsmall" className="text-ui-fg-subtle mt-1">
-        {outcome.status ? `HTTP ${outcome.status}` : "No response from the server"}
+        {outcome.status
+          ? `HTTP ${outcome.status}`
+          : outcome.type === UNREADABLE_RESPONSE
+            ? "An answer came back that could not be read"
+            : "No response from the server"}
         {outcome.type ? ` · ${outcome.type}` : ""}
       </Text>
       {dismiss}

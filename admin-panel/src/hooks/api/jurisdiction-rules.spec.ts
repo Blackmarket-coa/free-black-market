@@ -1,15 +1,19 @@
-import { MutationObserver, QueryClient } from "@tanstack/react-query"
+import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/react-query"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { queryClient as panelQueryClient } from "@lib/query-client"
 import type { AdminJurisdictionRuleResponse, AdminJurisdictionRuleReviewBody } from "@custom-types/jurisdiction-rule"
 import {
   RuleRequestError,
+  coverageQuery,
   jurisdictionCoverageQueryKeys,
   jurisdictionRuleQueryKeys,
   postRuleAction,
   proposeRuleMutation,
   reviewRuleMutation,
+  ruleApiUrl,
+  ruleDetailQuery,
+  ruleListQuery,
   withdrawRuleMutation,
 } from "@hooks/api/jurisdiction-rules"
 import {
@@ -22,17 +26,27 @@ import {
 import { FACT_SHEET_ID, FAQ_ID, historyOf, permitDraft } from "@routes/jurisdiction-rules/__fixtures__/rules"
 
 const mocks = vi.hoisted(() => ({
+  backendUrl: "https://api.example.test",
   getToken: vi.fn<() => Promise<string | null>>(),
   sdkFetch: vi.fn<(path: string, init?: unknown) => Promise<unknown>>(),
 }))
 
 vi.mock("@lib/client", () => ({
-  backendUrl: "https://api.example.test",
+  get backendUrl() {
+    return mocks.backendUrl
+  },
   sdk: { client: { getToken: () => mocks.getToken(), fetch: (path: string, init?: unknown) => mocks.sdkFetch(path, init) } },
 }))
 
 /** Every network call, in order: the SDK's reads and the writes' own fetch. */
-let calls: Array<{ via: "sdk" | "fetch"; method: string; url: string; body?: unknown; headers?: Record<string, string> }>
+let calls: Array<{
+  via: "sdk" | "fetch"
+  method: string
+  url: string
+  body?: unknown
+  headers?: Record<string, string>
+  credentials?: RequestCredentials
+}>
 let respond: (url: string, init: RequestInit) => Response
 
 const json = (status: number, body: unknown) =>
@@ -56,6 +70,7 @@ beforeEach(() => {
         url: String(url),
         body: init.body ? JSON.parse(String(init.body)) : undefined,
         headers: init.headers as Record<string, string>,
+        credentials: init.credentials,
       })
 
       return respond(String(url), init)
@@ -66,6 +81,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.clearAllMocks()
+  mocks.backendUrl = "https://api.example.test"
 })
 
 /** A client with the panel's own defaults, which retry a failed mutation once unless told not to. */
@@ -84,8 +100,36 @@ describe("postRuleAction", () => {
         url: "https://api.example.test/admin/jurisdiction-rules/jrule_1/review",
         body: { a: 1 },
         headers: { "content-type": "application/json", accept: "application/json", authorization: "Bearer jwt-token" },
+        // As the SDK sends a token-authenticated request: no cookies.
+        credentials: "omit",
       },
     ])
+  })
+
+  it("with no token stored, sends no Authorization header at all", async () => {
+    mocks.getToken.mockResolvedValue(null)
+    await postRuleAction("/admin/jurisdiction-rules", {})
+    expect(calls[0].headers).toEqual({ "content-type": "application/json", accept: "application/json" })
+  })
+
+  it("addresses the backend as the SDK does: the page's origin when the URL is empty or '/', and a base path kept", () => {
+    vi.stubGlobal("window", { location: { origin: "https://admin.example.test" } })
+    for (const empty of ["", "/"]) {
+      mocks.backendUrl = empty
+      expect(ruleApiUrl("/admin/jurisdiction-rules")).toBe("https://admin.example.test/admin/jurisdiction-rules")
+    }
+    mocks.backendUrl = "https://api.example.test/medusa/"
+    expect(ruleApiUrl("/admin/jurisdiction-rules/jrule_1/review")).toBe(
+      "https://api.example.test/medusa/admin/jurisdiction-rules/jrule_1/review"
+    )
+  })
+
+  it("a 2xx whose body is not JSON is not a success: it throws, typed as unreadable", async () => {
+    respond = () => new Response("<html>ok</html>", { status: 200, headers: { "content-type": "text/html" } })
+    await expect(postRuleAction("/admin/jurisdiction-rules/jrule_1/review", {})).rejects.toMatchObject({
+      status: 200,
+      type: "unreadable_response",
+    })
   })
 
   it("keeps the refusal's type, message and errors, which the SDK's FetchError drops", async () => {
@@ -205,6 +249,52 @@ describe("Mark reviewed, through the mutation", () => {
   })
 })
 
+/**
+ * What the screens read is asked for again when a screen mounts, and the
+ * detail of a version is asked for again whenever it is shown, so a version
+ * reached by a history link is not the copy cached up to 90 seconds earlier.
+ */
+describe("reads", () => {
+  const observe = async (client: QueryClient, options: object) => {
+    const observer = new QueryObserver(client, options as never)
+    const unsubscribe = observer.subscribe(() => {})
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    return { observer, unsubscribe }
+  }
+  const seed = (client: QueryClient) => {
+    client.setQueryData(ruleListQuery().queryKey, { rules: [], count: 0 })
+    client.setQueryData(coverageQuery().queryKey, { program: "home_based_food", jurisdictions: [], count: 0 })
+    client.setQueryData(ruleDetailQuery("jrule_a").queryKey, { rule: permitDraft, history: [], sources: [] })
+    client.setQueryData(ruleDetailQuery("jrule_b").queryKey, { rule: permitDraft, history: [], sources: [] })
+  }
+
+  it("the list, the coverage and the detail refetch when their screen mounts, even with fresh data cached", async () => {
+    const client = newClient()
+    seed(client)
+    for (const options of [ruleListQuery(), coverageQuery(), ruleDetailQuery("jrule_a")]) {
+      const { unsubscribe } = await observe(client, options)
+      unsubscribe()
+    }
+    expect(calls.map((c) => `${c.via} ${c.url}`)).toEqual([
+      "sdk /admin/jurisdiction-rules",
+      "sdk /admin/jurisdiction-coverage",
+      "sdk /admin/jurisdiction-rules/jrule_a",
+    ])
+  })
+
+  it("moving to another cached version inside the screen asks the server again", async () => {
+    const client = newClient()
+    seed(client)
+    const { observer, unsubscribe } = await observe(client, ruleDetailQuery("jrule_a"))
+    calls = []
+    observer.setOptions(ruleDetailQuery("jrule_b") as never)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    unsubscribe()
+    expect(calls.map((c) => c.url)).toEqual(["/admin/jurisdiction-rules/jrule_b"])
+  })
+})
+
 describe("after a write, the list, the details and coverage are refetched", () => {
   const expectInvalidated = (spy: { mock: { calls: unknown[][] } }) => {
     const keys = spy.mock.calls.map((call) => (call[0] as { queryKey: unknown[] }).queryKey)
@@ -234,6 +324,20 @@ describe("after a write, the list, the details and coverage are refetched", () =
         expectInvalidated(spy)
       }
     }
+  })
+
+  /** Its button stays disabled until the page shows what the write changed. */
+  it("a write stays pending until the refetch it starts has finished", async () => {
+    const client = newClient()
+    let finished = false
+    client.setQueryDefaults(jurisdictionRuleQueryKeys.lists(), {
+      queryFn: () => new Promise((resolve) => setTimeout(() => ((finished = true), resolve({ rules: [], count: 0 })), 30)),
+    })
+    client.setQueryData(jurisdictionRuleQueryKeys.list(undefined), { rules: [], count: 0 })
+    respond = () => json(200, { rule: permitDraft, superseded_rule_id: null, coverage: {} })
+    const observer = new MutationObserver(client, reviewRuleMutation(client, permitDraft.id))
+    await observer.mutate({ expected_content_sha256: permitDraft.content_sha256 })
+    expect(finished).toBe(true)
   })
 
   it("the lists and coverage refetch even when no screen shows them", async () => {

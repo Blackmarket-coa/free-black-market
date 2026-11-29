@@ -25,6 +25,7 @@ import {
   Problems,
   StandingBadge,
   linkClass,
+  useScrollIntoView,
   useSingleFlight,
 } from "@routes/jurisdiction-rules/rule-parts"
 import {
@@ -123,6 +124,9 @@ const SourceDetails = ({ citation }: { citation: RuleCitation }) => {
   return (
     <div>
       <Field label="Source">{s.title}</Field>
+      <Field label="Source record">
+        <span className="font-mono text-xs break-all">{citation.source_id}</span>
+      </Field>
       <Field label="Issuer">{s.issuer}</Field>
       <Field label="Address">
         {s.url ? (
@@ -306,6 +310,8 @@ export type ReviewFormProps = {
   problems: string[]
   canSubmit: boolean
   pending: boolean
+  /** The rule is being fetched again: what is on screen may be about to change. */
+  refreshing: boolean
   onSubmit: () => void
 }
 
@@ -319,17 +325,18 @@ export const ReviewForm = ({
   problems,
   canSubmit,
   pending,
+  refreshing,
   onSubmit,
 }: ReviewFormProps) => (
   <Container className="px-6 py-4">
     <Heading level="h2">Mark reviewed</Heading>
     <Text size="small" className="text-ui-fg-subtle mt-1">
       You are signing off version {rule.version} of <span className="font-mono">{rule.rule_key}</span>: the text, the
-      structured value and the {rule.citations.length === 1 ? "citation" : `${rule.citations.length} citations`} on
-      this page, exactly as it loaded them (content hash{" "}
-      <span className="font-mono">{rule.content_sha256.slice(0, 12)}…</span>). If the rule has changed since, the server
-      refuses and nothing is recorded. The sign-off is recorded under your own admin login; only logins on the
-      operator&apos;s reviewer list can sign off.
+      structured value and the {rule.citations.length === 1 ? "citation" : `${rule.citations.length} citations`} shown
+      on this page (content hash <span className="font-mono">{rule.content_sha256.slice(0, 12)}…</span>). If that text
+      changes while the page is open, what you typed here is cleared and you are asked to read it again; if the rule
+      has moved on at the server, the server refuses and nothing is recorded. The sign-off is recorded under your own
+      admin login; only logins on the operator&apos;s reviewer list can sign off.
     </Text>
     <div className="mt-3 flex flex-col gap-3">
       <Text size="small" weight="plus">
@@ -369,11 +376,16 @@ export const ReviewForm = ({
         />
       </div>
       <Problems problems={problems} />
+      {refreshing && !pending && (
+        <Text size="small" className="text-ui-fg-subtle">
+          Checking the rule with the server before it can be signed off…
+        </Text>
+      )}
       <div>
         <Button
           size="small"
           data-testid="mark-reviewed"
-          disabled={!canSubmit || pending}
+          disabled={!canSubmit || pending || refreshing}
           isLoading={pending}
           onClick={onSubmit}
         >
@@ -384,18 +396,33 @@ export const ReviewForm = ({
   </Container>
 )
 
-export const ReviewPanel = ({ rule, onOutcome }: { rule: AdminJurisdictionRule; onOutcome: (o: RuleActionOutcome) => void }) => {
+/**
+ * The sign-off. Mounted by the page keyed by version id and content hash
+ * (`RulePage`), so what is typed here belongs to exactly one text: another
+ * version, or the same version coming back with different text, starts from
+ * an empty confirmation.
+ */
+export const ReviewPanel = ({
+  rule,
+  onOutcome,
+  refreshing = false,
+}: {
+  rule: AdminJurisdictionRule
+  onOutcome: (o: RuleActionOutcome) => void
+  refreshing?: boolean
+}) => {
   const review = useReviewJurisdictionRule(rule.id)
   const [typed, setTyped] = useState<Record<string, string>>({})
   const [note, setNote] = useState("")
   const documents = citedDocuments(rule)
-  // Built from `rule`, the version this page loaded and shows. The hash is
-  // that row's own, sent as loaded: never recomputed, never fetched again.
+  // Built from `rule`, the version on screen. The hash is that row's own, as
+  // the server sent it with the text shown: never recomputed, and not fetched
+  // again at click time.
   const submission = reviewSubmission(rule, typed, note)
 
   const submit = useSingleFlight(async () => {
     const outcome = await submitRuleAction("review", submission, review.mutateAsync, (result) => ({
-      title: "Signed off",
+      title: `Signed off: ${result.rule.rule_key}, version ${result.rule.version}`,
       detail:
         `Version ${result.rule.version} of ${result.rule.rule_key} is reviewed and in force.` +
         (result.superseded_rule_id ? " The version reviewed before it is superseded." : "") +
@@ -418,6 +445,7 @@ export const ReviewPanel = ({ rule, onOutcome }: { rule: AdminJurisdictionRule; 
       problems={submission.problems}
       canSubmit={submission.body !== null}
       pending={review.isPending}
+      refreshing={refreshing}
       onSubmit={submit}
     />
   )
@@ -492,7 +520,7 @@ export const WithdrawPanel = ({
 
   const submit = useSingleFlight(async () => {
     const outcome = await submitRuleAction("withdraw", submission, withdraw.mutateAsync, (result) => ({
-      title: "Withdrawn",
+      title: `Withdrawn: ${result.rule.rule_key}, version ${result.rule.version}`,
       detail: `Version ${result.rule.version} of ${result.rule.rule_key} is withdrawn. Coverage for ${result.coverage.jurisdiction_code} reads ${COVERAGE_LABELS[result.coverage.status].toLowerCase()}.`,
     }))
     if (!outcome) return
@@ -556,7 +584,7 @@ export const CorrectionPanel = ({
 
   const submit = useSingleFlight(async () => {
     const outcome = await submitRuleAction("propose", submission, propose.mutateAsync, (result) => ({
-      title: `Draft saved as version ${result.rule.version}`,
+      title: `Draft saved: ${result.rule.rule_key}, version ${result.rule.version}`,
       detail: result.superseded_draft_id ? "It replaces the draft that was waiting for review." : null,
       ruleId: result.rule.id,
     }))
@@ -754,17 +782,49 @@ export const CorrectionPanel = ({
 
 type OpenPanel = "correct" | "withdraw" | null
 
+/**
+ * Shown when the version on screen comes back from the server with a
+ * different content hash than the one this page first showed. The backend
+ * never rewrites a version's content, so this takes a row altered in the
+ * database; the page does not let a confirmation typed against the old text
+ * sign the new one (`ReviewPanel` is keyed by the hash and starts empty).
+ */
+export const TextChangedNotice = ({ from, to, onRead }: { from: string; to: string; onRead: () => void }) => {
+  const ref = useScrollIntoView(to)
+
+  return (
+    <div ref={ref} role="alert" data-testid="text-changed" className="border-ui-tag-orange-border bg-ui-tag-orange-bg rounded-md border px-4 py-3">
+      <Text size="small" weight="plus" className="text-ui-tag-orange-text">
+        The text of this version changed while this page was open
+      </Text>
+      <Text size="small" className="text-ui-fg-base mt-1">
+        The server now returns content hash <span className="font-mono">{to.slice(0, 12)}…</span> for it, not{" "}
+        <span className="font-mono">{from.slice(0, 12)}…</span>. Anything typed in the sign-off was cleared. Read the
+        rule again, against its sources, before signing it off.
+      </Text>
+      <button type="button" className={`${linkClass} txt-small mt-2`} onClick={onRead}>
+        Dismiss
+      </button>
+    </div>
+  )
+}
+
 const RulePage = ({
   rule,
   history,
   sources,
+  refreshing,
 }: {
   rule: AdminJurisdictionRule
   history: AdminJurisdictionRule[]
   sources: AdminJurisdictionSource[]
+  refreshing: boolean
 }) => {
   const [outcome, setOutcome] = useState<RuleActionOutcome | null>(null)
   const [open, setOpen] = useState<OpenPanel>(null)
+  // The hash this page first showed for this version, until the admin says
+  // they have read a changed text.
+  const [shownHash, setShownHash] = useState(rule.content_sha256)
   const { jurisdictions } = useJurisdictionCoverage()
   const coverage =
     jurisdictions?.find((j) => j.jurisdiction_code === rule.jurisdiction_code && j.program === rule.program) ?? null
@@ -798,13 +858,22 @@ const RulePage = ({
         )}
       </Container>
 
-      {outcome && <ActionNotice outcome={outcome} onDismiss={() => setOutcome(null)} />}
-
       <SignedText rule={rule} />
       <Citations rule={rule} />
       <VersionRecord rule={rule} history={history} />
 
-      {rule.standing === "pending_draft" && <ReviewPanel rule={rule} onOutcome={setOutcome} />}
+      {rule.content_sha256 !== shownHash && (
+        <TextChangedNotice from={shownHash} to={rule.content_sha256} onRead={() => setShownHash(rule.content_sha256)} />
+      )}
+      {rule.standing === "pending_draft" && (
+        // Keyed by version and hash: a confirmation belongs to one text.
+        <ReviewPanel
+          key={`${rule.id}:${rule.content_sha256}`}
+          rule={rule}
+          onOutcome={setOutcome}
+          refreshing={refreshing}
+        />
+      )}
 
       {current && (
         <Container className="flex flex-wrap items-center gap-2 px-6 py-4">
@@ -837,6 +906,9 @@ const RulePage = ({
         <WithdrawPanel rule={rule} onOutcome={setOutcome} onClose={() => setOpen(null)} />
       )}
 
+      {/* Below the actions, where the click was, and scrolled into view. */}
+      {outcome && <ActionNotice outcome={outcome} onDismiss={() => setOutcome(null)} />}
+
       <HistoryAndDiff rule={rule} history={history} />
     </>
   )
@@ -845,7 +917,7 @@ const RulePage = ({
 export const RuleDetail = () => {
   const { id = "" } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { rule, history, sources, isLoading, error } = useJurisdictionRule(id)
+  const { rule, history, sources, isLoading, isFetching, error } = useJurisdictionRule(id)
 
   const back = (
     <div>
@@ -879,7 +951,7 @@ export const RuleDetail = () => {
     <div className="flex flex-col gap-y-3">
       {back}
       {/* Keyed by version, so a notice or a half-typed confirmation never carries over to another version. */}
-      <RulePage key={rule.id} rule={rule} history={history ?? []} sources={sources ?? []} />
+      <RulePage key={rule.id} rule={rule} history={history ?? []} sources={sources ?? []} refreshing={isFetching} />
     </div>
   )
 }

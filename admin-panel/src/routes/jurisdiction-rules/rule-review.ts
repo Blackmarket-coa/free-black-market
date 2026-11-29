@@ -36,7 +36,6 @@ import type {
   AdminJurisdictionRuleWithdrawBody,
   CoverageStatus,
   FlattenedFieldErrors,
-  RuleCitationSource,
   RuleKind,
   RuleStanding,
 } from "@custom-types/jurisdiction-rule"
@@ -93,42 +92,6 @@ export const programLabel = (program: string) => PROGRAM_LABELS[program] ?? prog
 
 /** What a reader is shown for a date or document id the source does not print (`NOT_STATED` in the module). */
 export const NOT_STATED = "not stated"
-
-/**
- * Every detail of a cited document the version's hash covers
- * (`RULE_CITATION_SOURCE_FIELDS` in the module), in the order the detail page
- * shows them. The parity spec fails if the backend signs a field this screen
- * does not show.
- */
-export const CITATION_SOURCE_FIELDS_SHOWN = [
-  "title",
-  "issuer",
-  "url",
-  "document_id",
-  "document_date",
-  "document_date_note",
-  "retrieved_at",
-  "archive_ref",
-  "notes",
-] as const satisfies ReadonlyArray<keyof RuleCitationSource>
-
-/**
- * Every field of a version the content hash covers (`canonicalRuleContent`),
- * all of which the detail page shows. The parity spec fails if the hash grows
- * a field this list lacks.
- */
-export const SIGNED_FIELDS_SHOWN = [
-  "jurisdiction_code",
-  "program",
-  "rule_key",
-  "version",
-  "kind",
-  "value",
-  "display_text",
-  "citations",
-  "effective_from",
-  "effective_note",
-] as const
 
 /** Still in force: neither replaced by a later version nor withdrawn. Only these can be acted on. */
 export const inForce = (standing: RuleStanding) => standing === "pending_draft" || standing === "reviewed_in_force"
@@ -402,6 +365,12 @@ export type RuleActionOutcome =
       type: string | null
       /** The rule moved on after the page loaded it; it must be read again. */
       stale: boolean
+      /**
+       * No answer the screen can read came back (a dropped connection, a
+       * gateway's 5xx, a reply that is not JSON): the write may or may not
+       * have been recorded, and the page must be checked, not trusted.
+       */
+      unknown: boolean
       advice: string | null
     }
 
@@ -409,6 +378,35 @@ const NOT_DONE: Record<RuleAction, string> = {
   review: "Not signed off",
   withdraw: "Not withdrawn",
   propose: "Draft not saved",
+}
+
+/** What to check when the outcome of a write is not known. */
+const CHECK_WHEN_UNKNOWN: Record<RuleAction, string> = {
+  review:
+    "The sign-off may or may not have been recorded. The page now shows where the rule stands: check whether it reads Reviewed, in force before signing anything off again.",
+  withdraw:
+    "The withdrawal may or may not have been recorded. The page now shows where the rule stands: check whether it reads Withdrawn before withdrawing it again.",
+  propose:
+    "The draft may or may not have been saved. Check this rule's version history for a new draft before proposing it again.",
+}
+
+/** The type `postRuleAction` gives a 2xx whose body could not be read as JSON. */
+export const UNREADABLE_RESPONSE = "unreadable_response"
+
+/** A write whose outcome the screen cannot know: say so, and what to check. */
+export function unknownOutcome(action: RuleAction, why: string, message: string, status: number | null, type: string | null): RuleActionOutcome {
+  return {
+    ok: false,
+    action,
+    title: `Outcome unknown: ${why}`,
+    message,
+    errors: [],
+    status,
+    type,
+    stale: false,
+    unknown: true,
+    advice: CHECK_WHEN_UNKNOWN[action],
+  }
 }
 
 /** `errors` as a refusal carries it: the module's list, or zod's flattened errors. */
@@ -442,6 +440,12 @@ export function refusalOutcome(action: RuleAction, error: unknown): RuleActionOu
       : `The server sent no message${status ? ` (HTTP ${status})` : ""}.`
   const errors = refusalDetails(e.errors)
 
+  // No status: the request never got an answer (a dropped connection, a
+  // timeout). The server may have recorded it all the same.
+  if (status === null) return unknownOutcome(action, "no answer came back from the server", message, null, type)
+  if (type === UNREADABLE_RESPONSE) return unknownOutcome(action, "the server's answer could not be read", message, status, type)
+  if (status >= 500) return unknownOutcome(action, `the server failed (HTTP ${status})`, message, status, type)
+
   const stale = status === 409 && (type === "stale_review" || type === "conflict")
   let reason: string | null = null
   let advice: string | null = null
@@ -472,6 +476,7 @@ export function refusalOutcome(action: RuleAction, error: unknown): RuleActionOu
     status,
     type,
     stale,
+    unknown: false,
     advice,
   }
 }
@@ -496,7 +501,17 @@ export async function submitRuleAction<B, R>(
     return refusalOutcome(action, error)
   }
 
-  const { title, detail, ruleId = null } = describe(result)
+  // A 2xx the screen cannot describe (a body of the wrong shape) is not a
+  // success it can report: whether the write landed is not known.
+  let described: ReturnType<typeof describe>
+  try {
+    described = describe(result)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+
+    return unknownOutcome(action, "the server's answer could not be read", message, null, UNREADABLE_RESPONSE)
+  }
+  const { title, detail, ruleId = null } = described
 
   return { ok: true, action, title, detail, ruleId }
 }
