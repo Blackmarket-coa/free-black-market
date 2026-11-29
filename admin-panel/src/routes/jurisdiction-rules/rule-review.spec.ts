@@ -137,6 +137,9 @@ describe("Mark reviewed: the typed confirmation", () => {
   it("is about the name, not its case or spacing", () => {
     expect(confirmationMatches("  cpd   form #2210 ", "CPD Form #2210")).toBe(true)
     expect(confirmationMatches("CPD Form 2210", "CPD Form #2210")).toBe(false)
+    // Runs of spaces collapse; the spaces between words are still part of the name.
+    expect(confirmationMatches("cpdform#2210", "CPD Form #2210")).toBe(false)
+    expect(confirmationMatches("Areyouinterestedinsellingfoodoutofyourhome?", FAQ.title)).toBe(false)
     expect(confirmationMatches("", "CPD Form #2210")).toBe(false)
     expect(confirmationMatches(undefined, "CPD Form #2210")).toBe(false)
     expect(confirmationMatches("", "")).toBe(false)
