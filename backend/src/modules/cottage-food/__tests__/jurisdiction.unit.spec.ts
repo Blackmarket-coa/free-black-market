@@ -93,7 +93,6 @@ describe("deriveJurisdictionCode", () => {
     ["SCX"],
     ["S C A"],
     ["29401"],
-    ["SC\u0000"],
     // Nothing.
     [""],
     ["   "],
@@ -108,6 +107,9 @@ describe("deriveJurisdictionCode", () => {
     for (const value of [null, undefined, 0, 29, NaN, true, false, {}, { state: "SC" }, ["SC"], circular, () => "SC", Symbol("SC"), 10n]) {
       expect(deriveJurisdictionCode(value)).toBeNull()
     }
+    // A control character is not part of a state's name. (Not in the table
+    // above: a NUL in a test title turns the run's log into a binary file.)
+    expect(deriveJurisdictionCode("SC\u0000")).toBeNull()
     // The route keeps up to 2,000 characters of the seller's text.
     expect(deriveJurisdictionCode("South Carolina ".repeat(134).slice(0, 2000))).toBeNull()
     expect(deriveJurisdictionCode("x".repeat(100_000))).toBeNull()

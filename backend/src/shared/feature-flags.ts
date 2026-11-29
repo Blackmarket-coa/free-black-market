@@ -324,6 +324,12 @@ export const PHASE0_FEATURE_FLAGS = {
   // have a reviewer sign off all sixteen South Carolina rules so coverage
   // reads `covered`. The vendor-panel twin VITE_FF_PLATES_V1 arrives with the
   // panel phases; set the backend flag first.
+  // Phase 4: it also decides whether the vendor cottage-food profile,
+  // onboarding and compliance answers carry the profile's `jurisdiction_code`
+  // (the seller's state as a code, derived from what they typed). Off, the
+  // key is left out and those answers are what they were before the column;
+  // the code is derived and stored either way, and nothing reads it to allow
+  // or refuse anything.
   PLATES_V1: "FF_PLATES_V1",
   // The unified member portal's first release (R1) in the storefront's
   // `/user`: GET /store/portal/context, GET/PUT /store/portal/build and
