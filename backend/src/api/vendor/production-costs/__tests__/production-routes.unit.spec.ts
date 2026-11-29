@@ -1,10 +1,18 @@
 import { readFileSync, readdirSync, statSync } from "fs"
 import { join } from "path"
 import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
+import { ENTITLEMENT_MODULE } from "../../../../modules/entitlement"
+import { PAYOUT_BREAKDOWN_MODULE } from "../../../../modules/payout-breakdown"
+import { makeBreakdownService } from "../../../../modules/payout-breakdown/__tests__/fee-first-harness"
+import { computeFeeFirstSplit, legacyPlatformFeeCents } from "../../../../modules/payout-breakdown/fee-first"
 import { PRODUCTION_COSTING_MODULE } from "../../../../modules/production-costing"
 import ProductionCostingModuleService from "../../../../modules/production-costing/service"
 import { PRODUCTION_LEDGER_MODULE } from "../../../../modules/production-ledger"
 import ProductionLedgerModuleService from "../../../../modules/production-ledger/service"
+import { TENANCY_MODULE } from "../../../../modules/tenancy"
+import { VENDOR_PLAN_MODULE } from "../../../../modules/vendor-plan"
+import { PHASE0_FEATURE_FLAGS } from "../../../../shared/feature-flags"
+import { clearPlanFeatureCache } from "../../../../shared/plan-entitlement-cache"
 import { DELETE as deleteBatch } from "../../production-batches/[id]/route"
 import { GET as listBatches, POST as createBatch } from "../../production-batches/route"
 import { DELETE as deleteCost } from "../[id]/route"
@@ -43,9 +51,11 @@ const MEMBERS: Record<string, string> = {
 const matches = (row: Row, filter: Record<string, unknown>) =>
   Object.entries(filter).every(([k, v]) => row[k] === v)
 
-function makeWorld() {
+function makeWorld(payoutOptions: Parameters<typeof makeBreakdownService>[0] = {}) {
   const batches: Row[] = []
   const costs: Row[] = []
+  // A real payout service (stubbed CRUD) behind the rollup's fee context.
+  const payouts = makeBreakdownService(payoutOptions).svc
 
   const ledger = Object.create(ProductionLedgerModuleService.prototype) as Record<string, unknown>
   ledger.listProductionBatches = async (filter: Record<string, unknown> = {}) =>
@@ -95,6 +105,14 @@ function makeWorld() {
       if (key === PRODUCTION_LEDGER_MODULE) return ledger
       if (key === PRODUCTION_COSTING_MODULE) return costing
       if (key === ContainerRegistrationKeys.PG_CONNECTION) return pg
+      // The rollup's fee context: the payout service, and the plan the
+      // seller's rate is read from (free: 3%).
+      if (key === PAYOUT_BREAKDOWN_MODULE) return payouts
+      if (key === VENDOR_PLAN_MODULE) {
+        return { ensureAssignment: async () => ({ plan_code: "free" }), getEntitledFeatureKeys: async () => [] }
+      }
+      if (key === ENTITLEMENT_MODULE) return { listActiveFeatureKeysForSeller: async () => [] }
+      if (key === TENANCY_MODULE) return { resolveSellerTier: async () => "tier0_public" }
       throw new Error(`unexpected resolve: ${key}`)
     },
   }
@@ -146,8 +164,8 @@ const typesOf = (entry: Record<string, unknown>) => ({
 const ALL_NUMBERS = { quantity: "number", unit_amount_cents: "number", amount_cents: "number" }
 
 /** A batch of store A's with one fractional cost line, both made by the owner. */
-async function bakery() {
-  const world = makeWorld()
+async function bakery(payoutOptions: Parameters<typeof makeBreakdownService>[0] = {}) {
+  const world = makeWorld(payoutOptions)
   const batch = await world.call(createBatch, "mem_owner", {
     body: { item_label: "Sourdough", qty_started: 12, yield_qty: 10 },
   })
@@ -251,6 +269,133 @@ describe("cost entries are answered with numbers", () => {
       unit_cost_cents: 313,
       margin_percent_at_price: ((625 - 313) / 625) * 100,
     })
+  })
+})
+
+describe("the rollup's suggested prices are after fees (PL-5)", () => {
+  const FEE_FIRST_ENV = PHASE0_FEATURE_FLAGS.FEE_FIRST_SPLIT_V1
+  const withFeeFirst = async <T,>(on: boolean, run: () => Promise<T>): Promise<T> => {
+    const before = process.env[FEE_FIRST_ENV]
+    if (on) process.env[FEE_FIRST_ENV] = "true"
+    else delete process.env[FEE_FIRST_ENV]
+    try {
+      return await run()
+    } finally {
+      if (before === undefined) delete process.env[FEE_FIRST_ENV]
+      else process.env[FEE_FIRST_ENV] = before
+    }
+  }
+  beforeEach(() => clearPlanFeatureCache())
+
+  /** What the settlement pays the seller on a one-unit order at `price`. */
+  const settledNet = (price: number, model: "fee_first" | "absorbed") =>
+    model === "fee_first"
+      ? computeFeeFirstSplit({
+          sellers: [{ sellerId: "s", subtotalCents: price, feePercent: 3 }],
+          processingPercent: 2.9,
+          processingFixedCents: 30,
+        }).sellers[0].sellerNetCents
+      : price - legacyPlatformFeeCents(price, 3)
+
+  it.each([
+    ["fee_first", true],
+    ["absorbed", false],
+  ] as const)("%s: fee_context, the after-fees prices, and the old numbers kept beside them", async (model, flagOn) => {
+    const { call, batchId } = await bakery()
+    const rollup = await withFeeFirst(flagOn, () =>
+      call(readRollup, "mem_owner", { query: { production_batch_id: batchId, price_cents: "625" } })
+    )
+    expect(rollup.status).toBe(200)
+    const c = rollup.body.costing
+
+    expect(c.fee_context).toMatchObject({
+      model,
+      commission_percent: 3,
+      commission_source: "plan",
+      plan_code: "free",
+      processing_borne_by: model === "fee_first" ? "seller" : "platform",
+    })
+    // 3125 / 10 = 312.5: the display figure is 313, and so is the cost
+    // rounded up that the floor is built on.
+    expect(c.unit_cost_cents).toBe(313)
+    expect(c.suggested_prices_before_fees).toEqual([
+      { margin_percent: 20, price_cents: 392 },
+      { margin_percent: 30, price_cents: 448 },
+      { margin_percent: 40, price_cents: 522 },
+      { margin_percent: 50, price_cents: 626 },
+    ])
+    expect(c.suggested_prices_unavailable_reason).toBeNull()
+    expect(c.suggested_prices.map((s: { margin_percent: number }) => s.margin_percent)).toEqual([20, 30, 40, 50])
+    c.suggested_prices.forEach((s: { margin_percent: number; price_cents: number; unreachable_reason: null }, i: number) => {
+      expect(s.unreachable_reason).toBeNull()
+      expect((settledNet(s.price_cents, model) - 313) * 100).toBeGreaterThanOrEqual(s.margin_percent * s.price_cents)
+      expect((settledNet(s.price_cents - 1, model) - 313) * 100).toBeLessThan(s.margin_percent * (s.price_cents - 1))
+      expect(s.price_cents).toBeGreaterThan(c.suggested_prices_before_fees[i].price_cents)
+    })
+
+    // The same price, before and after fees.
+    expect(c.margin_percent_at_price).toBe(((625 - 313) / 625) * 100) // 49.92
+    const after = Math.floor(((settledNet(625, model) - 313) * 10_000) / 625) / 100
+    expect(c.margin_percent_at_price_after_fees).toBe(after)
+    expect(c.margin_percent_at_price_after_fees).toBeLessThan(c.margin_percent_at_price)
+  })
+
+  it("the two fee models give different prices for the same batch", async () => {
+    const { call, batchId } = await bakery()
+    const query = { production_batch_id: batchId }
+    const on = await withFeeFirst(true, () => call(readRollup, "mem_owner", { query }))
+    const off = await withFeeFirst(false, () => call(readRollup, "mem_owner", { query }))
+    const prices = (r: typeof on) => r.body.costing.suggested_prices.map((s: { price_cents: number }) => s.price_cents)
+    expect(prices(on)).toEqual([462, 533, 630, 774])
+    expect(prices(off)).toEqual([407, 468, 549, 666])
+    expect(on.body.costing.suggested_prices_before_fees).toEqual(off.body.costing.suggested_prices_before_fees)
+  })
+
+  it("fees that cannot be read: the costs and the before-fees numbers are answered, and no after-fees price", async () => {
+    const { call, batchId } = await bakery({ configThrowsFrom: 1 })
+    const rollup = await withFeeFirst(true, () =>
+      call(readRollup, "mem_owner", { query: { production_batch_id: batchId, price_cents: "625" } })
+    )
+    expect(rollup.status).toBe(200)
+    expect(rollup.body.costing).toMatchObject({
+      total_cents: 3125,
+      unit_cost_cents: 313,
+      fee_context: null,
+      suggested_prices: [],
+      suggested_prices_unavailable_reason: "fee_context_unavailable",
+      margin_percent_at_price: ((625 - 313) / 625) * 100,
+      margin_percent_at_price_after_fees: null,
+    })
+    expect(rollup.body.costing.suggested_prices_before_fees).toHaveLength(4)
+  })
+
+  it("a batch with no yield has no price of either kind", async () => {
+    const world = makeWorld()
+    const batch = await world.call(createBatch, "mem_owner", { body: { item_label: "Starter", qty_started: 1 } })
+    const batchId = batch.body.production_batch.id as string
+    await world.call(createCost, "mem_owner", {
+      body: { production_batch_id: batchId, category: "material", label: "Flour", amount_cents: 500 },
+    })
+    const rollup = await world.call(readRollup, "mem_owner", { query: { production_batch_id: batchId, price_cents: "625" } })
+    expect(rollup.body.costing).toMatchObject({
+      total_cents: 500,
+      yield_qty: null,
+      unit_cost_cents: null,
+      suggested_prices: [],
+      suggested_prices_before_fees: [],
+      suggested_prices_unavailable_reason: "yield_unknown",
+      margin_percent_at_price: null,
+      margin_percent_at_price_after_fees: null,
+    })
+  })
+
+  it("a price that is not a whole number of cents from 1 has no after-fees margin", async () => {
+    const { call, batchId } = await bakery()
+    for (const price of ["0", "-5", "4.5"]) {
+      const rollup = await call(readRollup, "mem_owner", { query: { production_batch_id: batchId, price_cents: price } })
+      expect(rollup.status).toBe(200)
+      expect(rollup.body.costing.margin_percent_at_price_after_fees).toBeNull()
+    }
   })
 })
 

@@ -11,11 +11,14 @@ import {
   resolveIsCashOutlay,
   rollupCosts,
   unitCostCents,
+  unitCostUpCents,
   type CostRollup,
+  type MarginUnreachableReason,
 } from "./costing"
 import {
   DEFAULT_TARGET_MARGINS,
   buildRecipeCosting,
+  suggestedPricesFor,
   type PricingFeeContext,
   type RecipeCosting,
   type RecipeCostingOverrides,
@@ -185,16 +188,39 @@ export function toRecipeLineDTO(row: Record<string, unknown>): RecipeLineDTO {
   }
 }
 
-export interface BatchCosting extends CostRollup {
+export interface BatchCosting<F extends PricingFeeContext = PricingFeeContext> extends CostRollup {
   production_batch_id: string
   currency_code: string
   yield_qty: number | null
-  /** Full economic cost per sellable unit; null until yield is reported. */
+  /** Full economic cost per sellable unit, to the nearest cent; null until yield is reported. */
   unit_cost_cents: number | null
-  /** Cash-only cost per unit — what the seller must recover to break even. */
+  /** Cash-only cost per unit, what the seller must recover to break even. */
   unit_cash_cost_cents: number | null
-  /** Suggested prices at DEFAULT_TARGET_MARGINS, from the full unit cost. */
-  suggested_prices: Array<{ margin_percent: number; price_cents: number }>
+  /**
+   * The least each unit can sell for and keep the margin AFTER FBM's fees, as
+   * the settlement takes them, at `DEFAULT_TARGET_MARGINS` (PL-5). One unit
+   * to an order; the cost is the batch's total over its yield, rounded up.
+   *
+   * Until PL-5 this field held `cost / (1 - margin)` with no fee in it; those
+   * numbers are now `suggested_prices_before_fees`. A margin the fees put
+   * out of reach has `price_cents` null and the reason. Empty when the yield
+   * is unknown or the fees could not be read
+   * (`suggested_prices_unavailable_reason` says which).
+   */
+  suggested_prices: Array<{
+    margin_percent: number
+    price_cents: number | null
+    unreachable_reason: MarginUnreachableReason | null
+  }>
+  suggested_prices_unavailable_reason: "yield_unknown" | "fee_context_unavailable" | null
+  /**
+   * `cost / (1 - margin)` on the rounded unit cost, rounded up: what
+   * `suggested_prices` held before PL-5. No card processing and no platform
+   * fee is in it, so a seller who charges it keeps less than the margin.
+   */
+  suggested_prices_before_fees: Array<{ margin_percent: number; price_cents: number }>
+  /** The fees `suggested_prices` was worked out with; null when they could not be read. */
+  fee_context: F | null
 }
 
 /**
@@ -253,19 +279,27 @@ class ProductionCostingModuleService extends MedusaService({
    * Full costing for one batch. `yieldQty` comes from the caller (normally the
    * production ledger's `yield_qty`); pass null when it is not yet known and the
    * per-unit figures come back null rather than guessed.
+   *
+   * `feeContext` is resolved by the caller too (`shared/platform-fee.ts`
+   * `sellerFeeContextOrNull`): the module reads no other module. It is not
+   * optional. `suggested_prices` means "after fees", so a caller with no fees
+   * to give passes null and gets no suggested price, never the before-fees
+   * numbers under the after-fees name.
    */
-  async getBatchCosting(
+  async getBatchCosting<F extends PricingFeeContext>(
     sellerId: string,
     productionBatchId: string,
-    yieldQty: number | null
-  ): Promise<BatchCosting> {
+    yieldQty: number | null,
+    feeContext: F | null
+  ): Promise<BatchCosting<F>> {
     const entries = await this.listForBatch(sellerId, productionBatchId)
     const rollup = rollupCosts(entries)
+    const currency_code = entries[0]?.currency_code ?? "usd"
 
     const unit_cost_cents = unitCostCents(rollup.total_cents, yieldQty)
     const unit_cash_cost_cents = unitCostCents(rollup.cash_outlay_cents, yieldQty)
 
-    const suggested_prices =
+    const suggested_prices_before_fees =
       unit_cost_cents === null
         ? []
         : DEFAULT_TARGET_MARGINS.flatMap((margin_percent) => {
@@ -273,20 +307,38 @@ class ProductionCostingModuleService extends MedusaService({
             return price_cents === null ? [] : [{ margin_percent, price_cents }]
           })
 
+    // The floor is built on the cost rounded UP (`unitCostUpCents`), not on
+    // the display figure above, which rounds to the nearest cent and can sit
+    // half a cent under the true cost.
+    const costUp = unitCostUpCents(rollup.total_cents, yieldQty)
+    const suggested_prices =
+      costUp === null || !feeContext
+        ? []
+        : suggestedPricesFor(costUp, 1, feeContext, currency_code).map((s) => ({
+            margin_percent: s.margin_percent,
+            price_cents: s.price_cents,
+            unreachable_reason: s.unreachable_reason,
+          }))
+
     return {
       ...rollup,
       production_batch_id: productionBatchId,
-      currency_code: entries[0]?.currency_code ?? "usd",
+      currency_code,
       yield_qty: yieldQty,
       unit_cost_cents,
       unit_cash_cost_cents,
       suggested_prices,
+      suggested_prices_unavailable_reason:
+        costUp === null ? "yield_unknown" : !feeContext ? "fee_context_unavailable" : null,
+      suggested_prices_before_fees,
+      fee_context: feeContext,
     }
   }
 
   /**
-   * Margin a given sale price would realize against a batch's unit cost. Null
-   * when the batch has no yield reported or the price is not positive.
+   * Margin a given sale price would realize against a batch's unit cost,
+   * BEFORE fees. Null when the batch has no yield reported or the price is
+   * not positive.
    */
   async getMarginAtPrice(
     sellerId: string,
@@ -294,7 +346,7 @@ class ProductionCostingModuleService extends MedusaService({
     yieldQty: number | null,
     priceCents: number
   ): Promise<number | null> {
-    const costing = await this.getBatchCosting(sellerId, productionBatchId, yieldQty)
+    const costing = await this.getBatchCosting(sellerId, productionBatchId, yieldQty, null)
     if (costing.unit_cost_cents === null) return null
     return marginPercentAtPrice(costing.unit_cost_cents, priceCents)
   }

@@ -67,19 +67,35 @@ moduleIntegrationTestRunner<ProductionCostingModuleService>({
           amount_cents: 1000,
         })
 
-        const costing = await service.getBatchCosting(sellerId, "pb_2", 10)
+        const fees = {
+          model: "fee_first" as const,
+          commission_percent: 3,
+          processing_percent: 2.9,
+          processing_fixed_cents: 30,
+        }
+        const costing = await service.getBatchCosting(sellerId, "pb_2", 10, fees)
         expect(costing.entry_count).toBe(2)
         expect(costing.total_cents).toBe(4000)
         expect(costing.cash_outlay_cents).toBe(3000)
         expect(costing.in_kind_cents).toBe(1000)
         expect(costing.unit_cost_cents).toBe(400)
         expect(costing.unit_cash_cost_cents).toBe(300)
-        expect(costing.suggested_prices).toEqual([
+        // What `suggested_prices` held before PL-5: no fee in it.
+        expect(costing.suggested_prices_before_fees).toEqual([
           { margin_percent: 20, price_cents: 500 },
           { margin_percent: 30, price_cents: 572 },
           { margin_percent: 40, price_cents: 667 },
           { margin_percent: 50, price_cents: 800 },
         ])
+        // After 2.9% + 30c processing and a 3% platform fee (the unit specs
+        // prove each is the least price that keeps its margin).
+        expect(costing.suggested_prices).toEqual([
+          { margin_percent: 20, price_cents: 579, unreachable_reason: null },
+          { margin_percent: 30, price_cents: 669, unreachable_reason: null },
+          { margin_percent: 40, price_cents: 792, unreachable_reason: null },
+          { margin_percent: 50, price_cents: 970, unreachable_reason: null },
+        ])
+        expect(costing.fee_context).toEqual(fees)
       })
 
       it("scopes reads by seller so one vendor never sees another's costs", async () => {
@@ -93,7 +109,7 @@ moduleIntegrationTestRunner<ProductionCostingModuleService>({
           amount_cents: 9999,
         })
 
-        const forB = await service.getBatchCosting(b, "pb_shared", 1)
+        const forB = await service.getBatchCosting(b, "pb_shared", 1, null)
         expect(forB.entry_count).toBe(0)
         expect(forB.total_cents).toBe(0)
       })
