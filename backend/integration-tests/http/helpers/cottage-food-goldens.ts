@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { createSellerWorkflow } from "@mercurjs/b2c-core/workflows"
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
@@ -96,7 +97,7 @@ export function makeNormaliser(start: Date) {
 /** A seller with an active store and a seller token, made without the rate-limited auth routes. */
 export async function goldenSeller(container: Container, storeName: string) {
   const auth = container.resolve(Modules.AUTH)
-  const unique = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`
+  const unique = `${Date.now().toString(36)}${randomUUID().slice(0, 8)}`
   const email = `cottage-golden+${unique}@example.com`
   const [identity] = await auth.createAuthIdentities([
     { provider_identities: [{ provider: "emailpass", entity_id: email }] },

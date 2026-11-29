@@ -1,7 +1,8 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
-import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
+import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
+import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import type { Configuration } from "@mikro-orm/core"
 import type { AbstractSqlDriver } from "@mikro-orm/knex"
 import { Migration20261130AddCottageFoodRuleColumns } from "../../src/modules/cottage-food/migrations/Migration20261130AddCottageFoodRuleColumns"
@@ -49,6 +50,14 @@ medusaIntegrationTestRunner({
     const FLAG = PHASE0_FEATURE_FLAGS.PLATES_V1
     const GOLDENS = path.join(__dirname, "fixtures", "cottage-food-flag-off-goldens.json")
     const CAPTURE = process.env.CAPTURE_COTTAGE_FOOD_GOLDENS === "1"
+    /** The goldens captured at aaecebf2. One read, which fails the test with the reason when the file is missing or unreadable. */
+    const readGoldens = <T>(): T => {
+      try {
+        return JSON.parse(readFileSync(GOLDENS, "utf8")) as T
+      } catch (error) {
+        throw new Error(`the flag-off goldens (${GOLDENS}) could not be read: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
 
     const container = () => getContainer() as { resolve: <T = unknown>(key: string) => T }
     const rules = () => container().resolve<JurisdictionRulesModuleService>(JURISDICTION_RULES_MODULE)
@@ -133,8 +142,7 @@ medusaIntegrationTestRunner({
             return
           }
 
-          expect(existsSync(GOLDENS)).toBe(true)
-          const goldens = JSON.parse(readFileSync(GOLDENS, "utf8")) as Goldens
+          const goldens = readGoldens<Goldens>()
           expect(goldens.captured_at).toBe("aaecebf2")
           expect(run.compared.map((a) => a.name)).toEqual(goldens.compared.map((a) => a.name))
           for (const [i, answer] of run.compared.entries()) {
@@ -151,7 +159,7 @@ medusaIntegrationTestRunner({
 
     describe("FF_PLATES_V1 off: what Phase 6 changes whatever the flag says, against what aaecebf2 answered", () => {
       it("a blank timezone saves the rest of the edit (500 before); a foreign, missing or non-string product id is 404 (201 before)", async () => {
-        const goldens = JSON.parse(readFileSync(GOLDENS, "utf8")) as { today_only: GoldenAnswer[] }
+        const goldens = readGoldens<{ today_only: GoldenAnswer[] }>()
         const before = Object.fromEntries(goldens.today_only.map((a) => [a.name, a]))
         expect(before["sc:profile, blank timezone"].status).toBe(500)
         expect(before["sc:label create, another store's product"].status).toBe(201)
@@ -171,6 +179,11 @@ medusaIntegrationTestRunner({
         const blank = await seller.post("/vendor/cottage-food/profile", { timezone: "", permit_number: "SC-HB-0043" })
         expect(blank.status).toBe(200)
         expect(blank.data.profile).toEqual(expect.objectContaining({ timezone: "America/New_York", permit_number: "SC-HB-0043" }))
+        for (const timezone of [null, "   "]) {
+          const res = await seller.patch("/vendor/cottage-food/profile", { timezone, permit_number: "SC-HB-0044" })
+          expect(res.status).toBe(200)
+          expect(res.data.profile).toEqual(expect.objectContaining({ timezone: "America/New_York", permit_number: "SC-HB-0044" }))
+        }
 
         for (const product_id of [theirs.id, "prod_01JZZZZZZZZZZZZZZZZZZZZZZZ", 42]) {
           const res = await seller.post(LABELS, { product_name: "Borrowed", product_id })
@@ -225,11 +238,26 @@ medusaIntegrationTestRunner({
         expect(stored.rule_snapshot.rules).toHaveLength(16)
         expect(stored.rule_snapshot.rules.every((r: Row) => r.review_status === "reviewed")).toBe(true)
 
-        // The seller chooses the ID: a refreshed label prints it in place of the address.
+        // Only a refresh rewrites: plain edits, with the profile changed under them, leave every snapshot column as Postgres held it.
+        const SNAPSHOT_COLUMNS = `"rule_snapshot"::text AS rule_snapshot, "registration_id_snapshot", "jurisdiction_code_snapshot", "disclosure_text_snapshot", "business_name_snapshot", "address_snapshot", "permit_number_snapshot"`
+        const snapshotRow = async () => (await rows(`SELECT ${SNAPSHOT_COLUMNS} FROM cottage_food_label WHERE id = ?`, [created.data.label.id]))[0]
+        const asMade = await snapshotRow()
         await seller.post("/vendor/cottage-food/profile", { label_identity: "registration_id" })
+        for (const body of [{ product_name: "Pecan Pralines, renamed" }, { reviewed: true }, { net_weight_text: "9 oz" }, { allergens: ["tree_nuts"] }]) {
+          expect((await seller.patch(`${LABELS}/${created.data.label.id}`, body)).status).toBe(200)
+          expect(await snapshotRow()).toEqual(asMade)
+        }
+        // The profile edit is not a rule change, and a refresh would print it.
+        const drifted = await seller.get(`${LABELS}/${created.data.label.id}`)
+        expect(drifted.data.drift).toEqual(expect.objectContaining({ changed: false, printed_text_would_change: true }))
+        expect(drifted.data.text).toContain("12 King St, Charleston SC")
+
+        // The seller chose the ID: a refreshed label prints it in place of the address.
         const refreshed = await seller.patch(`${LABELS}/${created.data.label.id}`, { refresh_profile_snapshot: true })
         expect(refreshed.status).toBe(200)
         expect(refreshed.data.text.split("\n").slice(4)).toEqual(["Lowcountry Pantry", "SCDA Home-based Food ID number: HBF-1234", US_SC_LABEL_STATEMENT])
+        expect(await snapshotRow()).not.toEqual(asMade)
+        expect(refreshed.data.drift.printed_text_would_change).toBe(false)
       })
 
       it("the checklist, the compliance view and expiry follow the rules and the seller's timezone", async () => {
@@ -299,10 +327,13 @@ medusaIntegrationTestRunner({
         await sc("drafts")
         process.env[FLAG] = "true"
         const seller = await asSeller("Draft Carolina")
-        await seller.post("/vendor/cottage-food/profile", { ...SC_PROFILE })
+        await seller.post("/vendor/cottage-food/profile", { ...SC_PROFILE, registration_id: "HBF-SECRET", label_identity: "registration_id" })
         const created = await seller.post(LABELS, { ...PRALINES })
         expect(created.status).toBe(201)
         expect(created.data.text).not.toContain(US_SC_LABEL_STATEMENT)
+        // A draft identity rule never offers the ID line: the address prints, as declared.
+        expect(created.data.text).not.toContain("HBF-SECRET")
+        expect(created.data.text).toContain("12 King St, Charleston SC")
         // Drafts decide nothing that prints: the permit line stays as declared.
         expect(created.data.text).toContain("Permit #SC-HB-0042")
         expect(created.data.statement).toEqual(
@@ -429,6 +460,17 @@ medusaIntegrationTestRunner({
         expect((await seller.patch(`${LABELS}/${id}`, { product_id: null })).data.label.product_id).toBeNull()
         expect((await seller.patch(`${LABELS}/${id}`, { product_id: mine.id })).data.label.product_id).toBe(mine.id)
 
+        // The product leaves the store (its link is removed): an editor sending the label back with its current product is no change.
+        await container()
+          .resolve<{ dismiss: (link: Row) => Promise<unknown> }>(ContainerRegistrationKeys.LINK)
+          .dismiss({ [SELLER_MODULE]: { seller_id: seller.id }, [Modules.PRODUCT]: { product_id: mine.id } })
+        const resent = await seller.patch(`${LABELS}/${id}`, { product_id: mine.id, net_weight_text: "2 lb" })
+        expect(resent.status).toBe(200)
+        expect(resent.data.label).toEqual(expect.objectContaining({ product_id: mine.id, net_weight_text: "2 lb" }))
+        // Linking it again is checked, now that it is not the store's.
+        expect((await seller.patch(`${LABELS}/${id}`, { product_id: null })).status).toBe(200)
+        expect((await seller.patch(`${LABELS}/${id}`, { product_id: mine.id })).status).toBe(404)
+
         // The other seller cannot reach this label at all.
         expect((await other.patch(`${LABELS}/${id}`, { product_id: theirs.id })).status).toBe(404)
       })
@@ -438,7 +480,7 @@ medusaIntegrationTestRunner({
       it("labels print what they printed before; the answers add jurisdiction not_covered and softer checklist copy", async () => {
         await sc("reviewed")
         process.env[FLAG] = "true"
-        const goldens = JSON.parse(readFileSync(GOLDENS, "utf8")) as { compared: GoldenAnswer[] }
+        const goldens = readGoldens<{ compared: GoldenAnswer[] }>()
         const flagOff = JSON.parse(goldens.compared.find((a) => a.name === "ga:label create")!.body)
 
         const seller = await asSeller("Rules Georgia")
