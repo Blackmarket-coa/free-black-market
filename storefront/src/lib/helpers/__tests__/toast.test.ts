@@ -22,9 +22,14 @@ import { toast } from "../toast"
  * assumed: `@medusajs/ui`'s Toaster renders sonner's, and the copy whose
  * `Toaster` that is holds the list. Then each toast sent here has to be in
  * that list, and in no other.
+ *
+ * What it cannot see is whether the toast is drawn: that is a browser's to
+ * say. So the two things that decide it here are pinned as they are, the
+ * layout's mount of the Toaster, exactly, and how long and where each toast
+ * asks to be shown.
  */
 
-type SonnerToast = { jsx?: ReactElement<Record<string, unknown>> }
+type SonnerToast = { jsx?: ReactElement<Record<string, unknown>>; duration?: number; position?: string }
 type SonnerModule = { Toaster: unknown; toast: { getHistory: () => SonnerToast[] } }
 
 const SRC = path.resolve(__dirname, "../../..")
@@ -53,6 +58,9 @@ describe("toast", () => {
   it("is mounted once, and it is @medusajs/ui's Toaster", () => {
     const layout = readFileSync(path.join(SRC, "app/layout.tsx"), "utf8")
     expect(layout).toMatch(/import \{[^}]*\bToaster\b[^}]*\} from "@medusajs\/ui"/)
+    // Mounted on a line of its own, as it is: not behind a condition, and
+    // with no prop that hides what it draws (visibleToasts, say).
+    expect(layout).toMatch(/^\s*<Toaster position="top-right" \/>\s*$/m)
 
     const mounts: string[] = []
     const walk = (dir: string) => {
@@ -71,10 +79,12 @@ describe("toast", () => {
   })
 
   it.each([
-    ["info", "Country changed"],
-    ["success", "Pledge recorded"],
-    ["error", "Bug report failed"],
-  ] as const)("%s reaches the layout's Toaster, with its title and description, and nothing else", (variant, title) => {
+    ["info", "Country changed", undefined],
+    ["success", "Pledge recorded", undefined],
+    // Eight seconds, written out: a test that read the constant would follow
+    // it anywhere.
+    ["error", "Bug report failed", 8000],
+  ] as const)("%s reaches the layout's Toaster, with its title and description, and nothing else", (variant, title, duration) => {
     const description = `Said under "${title}".`
     const drawn = layoutSonner.toast.getHistory().length
     const elsewhere = storefrontSonner.toast.getHistory().length
@@ -83,7 +93,12 @@ describe("toast", () => {
 
     const history = layoutSonner.toast.getHistory()
     expect(history).toHaveLength(drawn + 1)
-    expect(history[history.length - 1].jsx?.props).toMatchObject({ title, description, variant })
+    const sent = history[history.length - 1]
+    expect(sent.jsx?.props).toMatchObject({ title, description, variant })
+    // How long: errors 8 seconds, the others the Toaster's default. Where:
+    // the Toaster's own position, never one of the toast's.
+    expect(sent.duration).toBe(duration)
+    expect(sent.position).toBeUndefined()
     // Not also sent to the storefront's own copy: no second list to draw it from.
     if (storefrontSonner.toast !== layoutSonner.toast) {
       expect(storefrontSonner.toast.getHistory()).toHaveLength(elsewhere)
