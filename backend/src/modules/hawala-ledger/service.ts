@@ -46,7 +46,7 @@ import {
   totalOwedMajorUnits,
 } from "./org-advance"
 import { splitConsignmentCents } from "../../lib/consignment"
-import { randomUUID } from "crypto"
+import { randomInt, randomUUID } from "crypto"
 import {
   CARD_PROCESSING_ACCOUNT_TYPE,
   CARD_PROCESSING_LEG,
@@ -134,6 +134,14 @@ export class PayoutHeldError extends Error {
   }
 }
 
+/**
+ * The random tail of a ledger account number: four base-36 characters.
+ * `randomInt` draws below the exclusive bound, so every tail is in
+ * 0000 … ZZZZ once padded.
+ */
+const ACCOUNT_NUMBER_SUFFIX_LENGTH = 4
+const ACCOUNT_NUMBER_SUFFIX_SPACE = 36 ** ACCOUNT_NUMBER_SUFFIX_LENGTH
+
 class HawalaLedgerModuleService extends MedusaService({
   LedgerAccount,
   LedgerEntry,
@@ -215,8 +223,15 @@ class HawalaLedgerModuleService extends MedusaService({
     }[accountType] || "GEN"
     
     const timestamp = Date.now().toString(36).toUpperCase()
-    const random = Math.random().toString(36).substring(2, 6).toUpperCase()
-    
+    // Four base-36 characters from the OS random source. The number is a
+    // label, not a credential (nothing authorises by it), but it names a
+    // money account, and `Math.random()` is predictable and could return
+    // fewer than four characters.
+    const random = randomInt(ACCOUNT_NUMBER_SUFFIX_SPACE)
+      .toString(36)
+      .toUpperCase()
+      .padStart(ACCOUNT_NUMBER_SUFFIX_LENGTH, "0")
+
     return `${prefix}-${timestamp}-${random}`
   }
 
