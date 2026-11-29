@@ -459,6 +459,8 @@ medusaIntegrationTestRunner({
         const seller = await asSeller()
         const withCode = [...PROFILE_KEYS_BEFORE_PHASE_4]
         withCode.splice(withCode.indexOf("state_code") + 1, 0, "jurisdiction_code")
+        // Plates Phase 6 adds three profile columns, shown (like the code) only with the flag on.
+        withCode.splice(withCode.indexOf("public_disclosure_opt_in") + 1, 0, "registration_id", "label_identity", "show_registration_id_publicly")
 
         const answers = async () => [
           await seller.post(ONBOARDING, { state_code: "South Carolina" }),
@@ -506,12 +508,18 @@ medusaIntegrationTestRunner({
         process.env[FLAG] = "1"
         expect(Object.keys((await seller.get(PROFILE)).data.profile as Row)).toEqual(PROFILE_KEYS_BEFORE_PHASE_4)
 
-        // A seller with no profile is answered as before, either way.
+        // A seller with no profile is answered as before with the flag off; with
+        // it on, Plates Phase 6 adds the state as FBM reads it (none) and, on the
+        // profile, the statement on file (none).
         const nobody = await asSeller()
-        for (const flag of ["", "true"]) {
+        const noState = { jurisdiction: { code: null, name: null, coverage: "not_covered" } }
+        for (const [flag, profile, onboarding] of [
+          ["", { profile: null }, { needs_setup: true, profile: null, checklist: [] }],
+          ["true", { profile: null, ...noState, statement: null }, { needs_setup: true, profile: null, checklist: [], ...noState }],
+        ] as const) {
           process.env[FLAG] = flag
-          expect((await nobody.get(PROFILE)).data).toEqual({ profile: null })
-          expect((await nobody.get(ONBOARDING)).data).toEqual({ needs_setup: true, profile: null, checklist: [] })
+          expect((await nobody.get(PROFILE)).data).toEqual(profile)
+          expect((await nobody.get(ONBOARDING)).data).toEqual(onboarding)
           expect((await nobody.get(COMPLIANCE)).data.profile).toBeNull()
         }
       })
