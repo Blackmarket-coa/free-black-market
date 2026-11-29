@@ -10,10 +10,11 @@ import type CreatorAttributionService from "../modules/creator-attribution/servi
 import { emitBlackoutEvent } from "../lib/blackout-emit"
 import { feeFirstSplitEnabled, resolveSellerPlatformFee } from "../shared/platform-fee"
 import {
-  DEFAULT_PROCESSING_FIXED_CENTS,
-  DEFAULT_PROCESSING_PERCENT,
   computeFeeFirstSplit,
+  documentedDefaultProcessingEstimate,
+  processingEstimateFromConfig,
   type FeeFirstSplit,
+  type ProcessingEstimate,
 } from "../modules/payout-breakdown/fee-first"
 import { resolveSellerPluginPayees } from "../shared/plugin-payees"
 import { disbursePluginDeveloperShare } from "../shared/plugin-revenue-payout"
@@ -885,21 +886,17 @@ async function orderFeeFirstSplit(
  * settlement — with the flag off a config failure only drops the breakdown —
  * so it falls back to the documented default (2.9% + 30¢, what
  * `getDefaultConfig` seeds) and the processing leg is stamped
- * `config_fallback: true`, so a later true-up can find it.
+ * `config_fallback: true`, so a later true-up can find it. Which figures are
+ * usable is `processingEstimateFromConfig` (`payout-breakdown/fee-first.ts`),
+ * the one rule the recipe costing's fee context applies too.
  */
 async function readProcessingEstimate(
   payoutService: PayoutBreakdownService
-): Promise<{ percent: number; fixedCents: number; configFallback: boolean }> {
+): Promise<ProcessingEstimate> {
   try {
     const config = await payoutService.getDefaultConfig()
-    const percent = Number(config.payment_processing_percent)
-    const fixedCents = Number(config.payment_processing_fixed)
-    if (
-      Number.isFinite(percent) && percent >= 0 && percent <= 100 &&
-      Number.isSafeInteger(fixedCents) && fixedCents >= 0
-    ) {
-      return { percent, fixedCents, configFallback: false }
-    }
+    const estimate = processingEstimateFromConfig(config)
+    if (!estimate.configFallback) return estimate
     log.warn(
       `[Hawala] payout_config processing estimate unusable (${config.payment_processing_percent} / ` +
         `${config.payment_processing_fixed}); using the documented default`
@@ -907,11 +904,7 @@ async function readProcessingEstimate(
   } catch (error) {
     log.warn("[Hawala] Could not read payout_config for the processing estimate; using the documented default:", error)
   }
-  return {
-    percent: DEFAULT_PROCESSING_PERCENT,
-    fixedCents: DEFAULT_PROCESSING_FIXED_CENTS,
-    configFallback: true,
-  }
+  return documentedDefaultProcessingEstimate()
 }
 
 /** Provenance stamped on the processing leg: what the estimate was built from. */

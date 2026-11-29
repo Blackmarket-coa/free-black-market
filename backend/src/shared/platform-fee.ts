@@ -12,8 +12,9 @@ import {
   type ResolvedPlatformFee,
 } from "../modules/payout-breakdown/fee-resolution"
 import {
-  DEFAULT_PROCESSING_FIXED_CENTS,
-  DEFAULT_PROCESSING_PERCENT,
+  documentedDefaultProcessingEstimate,
+  processingEstimateFromConfig,
+  type ProcessingEstimate,
 } from "../modules/payout-breakdown/fee-first"
 
 const log = createLogger("shared/platform-fee")
@@ -184,9 +185,10 @@ export function feeFirstSplitEnabled(): boolean {
  * - **commission**: `resolveSellerPlatformFee`, the call the settlement makes
  *   (kind `sale`; override, then plan, then platform default).
  * - **processing** (`fee_first` only): payout_config's
- *   `payment_processing_percent` / `payment_processing_fixed`, accepted under
- *   the rule the settlement's `readProcessingEstimate` applies (a percentage
- *   in 0..100 and a whole, non-negative number of cents). A failed read or
+ *   `payment_processing_percent` / `payment_processing_fixed`, accepted by
+ *   `processingEstimateFromConfig`, the function the settlement's
+ *   `readProcessingEstimate` calls (a percentage in 0..100 and a whole,
+ *   non-negative number of cents). A failed read or
  *   unusable figures fall back to the documented default
  *   (`DEFAULT_PROCESSING_*`, 2.9% + 30 cents) exactly as the settlement does,
  *   and `processing_config_fallback` says so. `absorbed`: the seller is not
@@ -220,24 +222,19 @@ export type SellerFeeContext = {
  * failed read or a row without usable figures gives the documented default
  * and `configFallback: true`.
  *
- * The acceptance rule is copied from `readProcessingEstimate` in
- * `subscribers/hawala-order-payment.ts`, which this must keep matching;
- * `__tests__/seller-fee-context.unit.spec.ts` holds the two together.
+ * Which figures are usable is `processingEstimateFromConfig`
+ * (`payout-breakdown/fee-first.ts`), the one function the settlement's
+ * `readProcessingEstimate` calls too, so the two cannot read the same row
+ * two ways. (Until the PL-5 review this file kept a copy of the rule.)
  */
 export async function readSettlementProcessingEstimate(
   container: MedusaContainer
-): Promise<{ percent: number; fixedCents: number; configFallback: boolean }> {
+): Promise<ProcessingEstimate> {
   try {
     const payouts = container.resolve<PayoutBreakdownService>(PAYOUT_BREAKDOWN_MODULE)
     const config = await payouts.getDefaultConfig()
-    const percent = Number(config.payment_processing_percent)
-    const fixedCents = Number(config.payment_processing_fixed)
-    if (
-      Number.isFinite(percent) && percent >= 0 && percent <= 100 &&
-      Number.isSafeInteger(fixedCents) && fixedCents >= 0
-    ) {
-      return { percent, fixedCents, configFallback: false }
-    }
+    const estimate = processingEstimateFromConfig(config)
+    if (!estimate.configFallback) return estimate
     log.warn(
       `[platform-fee] payout_config processing estimate unusable (${config.payment_processing_percent} / ` +
         `${config.payment_processing_fixed}); using the documented default`
@@ -248,11 +245,7 @@ export async function readSettlementProcessingEstimate(
       error
     )
   }
-  return {
-    percent: DEFAULT_PROCESSING_PERCENT,
-    fixedCents: DEFAULT_PROCESSING_FIXED_CENTS,
-    configFallback: true,
-  }
+  return documentedDefaultProcessingEstimate()
 }
 
 /**

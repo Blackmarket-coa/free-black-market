@@ -259,27 +259,42 @@ describe("resolveSellerFeeContext", () => {
 })
 
 describe("the settlement's own reading of the processing estimate", () => {
-  // `readSettlementProcessingEstimate` copies the acceptance rule of
-  // `readProcessingEstimate` in the order.placed subscriber, which is private
-  // to that file. If the settlement's rule changes, this fails, and the copy
-  // in shared/platform-fee.ts has to change with it.
+  // One rule, `processingEstimateFromConfig` (payout-breakdown/fee-first.ts),
+  // which the order.placed subscriber and this file both call. Until the PL-5
+  // review this file kept a copy of the subscriber's private rule and a spec
+  // compared the two as source text; the review's mutants R2 and R3 changed
+  // one and the spec still passed. What the subscriber posts for each shape
+  // is pinned in subscribers/__tests__/hawala-order-payment-processing-config.unit.spec.ts;
+  // here, the costing's side reads every shape the same way.
   const subscriber = readFileSync(
     join(__dirname, "..", "..", "subscribers", "hawala-order-payment.ts"),
     "utf8"
   )
   const shared = readFileSync(join(__dirname, "..", "platform-fee.ts"), "utf8")
-  const RULE =
-    "Number.isFinite(percent) && percent >= 0 && percent <= 100 &&\n      Number.isSafeInteger(fixedCents) && fixedCents >= 0"
 
-  it("accepts the same figures in both places", () => {
-    expect(subscriber).toContain(RULE)
-    expect(shared).toContain(RULE)
+  it("both call the one rule, and neither keeps a rule of its own", () => {
     for (const source of [subscriber, shared]) {
-      expect(source).toContain("const percent = Number(config.payment_processing_percent)")
-      expect(source).toContain("const fixedCents = Number(config.payment_processing_fixed)")
-      expect(source).toContain("percent: DEFAULT_PROCESSING_PERCENT,")
-      expect(source).toContain("fixedCents: DEFAULT_PROCESSING_FIXED_CENTS,")
+      expect(source).toContain("processingEstimateFromConfig(config)")
+      expect(source).not.toContain("Number.isSafeInteger(fixedCents)")
+      expect(source).not.toContain("Number(config.payment_processing_percent)")
     }
+  })
+
+  const DEFAULT = { percent: 2.9, fixedCents: 30, configFallback: true }
+  it.each([
+    ["both missing", { processingUnusable: true }, DEFAULT],
+    ["text that is not a number", { processingPercent: "abc" as never }, DEFAULT],
+    ["an infinite percentage", { processingPercent: Number.POSITIVE_INFINITY }, DEFAULT],
+    ["a percentage over 100", { processingPercent: 100.0001 }, DEFAULT],
+    ["a fixed part past 2^53", { processingFixed: 2 ** 53 }, DEFAULT],
+    ["a hundred percent", { processingPercent: 100, processingFixed: 0 }, { percent: 100, fixedCents: 0, configFallback: false }],
+    ["text that reads as numbers", { processingPercent: "3.5" as never, processingFixed: "49" as never }, { percent: 3.5, fixedCents: 49, configFallback: false }],
+    ["empty text, read as 0", { processingPercent: "" as never, processingFixed: "" as never }, { percent: 0, fixedCents: 0, configFallback: false }],
+    ["60% and 31 cents (the review's R2 and R3)", { processingPercent: 60, processingFixed: 31 }, { percent: 60, fixedCents: 31, configFallback: false }],
+    ["9999 cents, more than most orders", { processingFixed: 9999 }, { percent: 2.9, fixedCents: 9999, configFallback: false }],
+  ])("%s", async (_name, opts, expected) => {
+    const { container } = makeContainer(opts as HarnessOptions)
+    expect(await readSettlementProcessingEstimate(container)).toEqual(expected)
   })
 
   it("the settlement still splits with computeFeeFirstSplit on the fee base and the charge", () => {
