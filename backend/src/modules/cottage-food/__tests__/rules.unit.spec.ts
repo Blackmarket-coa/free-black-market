@@ -91,12 +91,12 @@ describe("labels for a state FBM has not read: what they printed before", () => 
         view,
         NOW
       )) as Row
-      const rendered = await svc.renderLabel(label.id, view, NOW)
+      const rendered: Row = await svc.renderLabel(label.id, view, NOW)
       expect(rendered.text.split("\n")).toEqual(before)
       expect(rendered.missing).toEqual([])
 
       const bare = (await svc.createLabelForSeller("sel_sc", { product_name: "Plum Jam" }, view, NOW)) as Row
-      const bareRendered = await svc.renderLabel(bare.id, view, NOW)
+      const bareRendered: Row = await svc.renderLabel(bare.id, view, NOW)
       expect(bareRendered.missing).toEqual(["ingredients", "net weight"])
       expect(bareRendered.text).toBe("Plum Jam\nRuth's Kitchen\n12 Elm St, Austin TX\nPermit #CF-4482\nMade in a home kitchen that is not inspected by the Department of State Health Services.")
     }
@@ -120,7 +120,7 @@ describe("South Carolina with every rule reviewed", () => {
     const { svc, labels } = service([scProfile({ permit_number: "SC-HB-0042" })])
     const view = scView("all")
     const label = (await svc.createLabelForSeller("sel_sc", { ...PRALINES }, view, NOW)) as Row
-    const rendered = await svc.renderLabel(label.id, view, NOW)
+    const rendered: Row = await svc.renderLabel(label.id, view, NOW)
 
     expect(rendered.text.split("\n")).toEqual([
       "Pecan Pralines",
@@ -150,7 +150,7 @@ describe("South Carolina with every rule reviewed", () => {
     const { svc } = service([scProfile({ registration_id: "HBF-1234", label_identity: "registration_id" })])
     const view = scView("all")
     const label = (await svc.createLabelForSeller("sel_sc", { ...PRALINES }, view, NOW)) as Row
-    const rendered = await svc.renderLabel(label.id, view, NOW)
+    const rendered: Row = await svc.renderLabel(label.id, view, NOW)
     expect(rendered.text.split("\n").slice(4)).toEqual(["Lowcountry Pantry", "SCDA Home-based Food ID number: HBF-1234", STATEMENT])
     expect(rendered.text).not.toContain("King St")
   })
@@ -159,7 +159,7 @@ describe("South Carolina with every rule reviewed", () => {
     const { svc } = service([scProfile({ label_address: null })])
     const view = scView("all")
     const label = (await svc.createLabelForSeller("sel_sc", { product_name: "Pralines", allergens: ["tree_nuts"] }, view, NOW)) as Row
-    const rendered = await svc.renderLabel(label.id, view, NOW)
+    const rendered: Row = await svc.renderLabel(label.id, view, NOW)
     expect(rendered.missing).toEqual([
       "name and address, or SCDA Home-based Food ID number",
       "ingredients, in descending order of predominance by weight",
@@ -183,7 +183,7 @@ describe("South Carolina with every rule reviewed", () => {
       NOW
     )) as Row
     expect(labels).toHaveLength(1)
-    const rendered = await svc.renderLabel(label.id, scView("all"), NOW)
+    const rendered: Row = await svc.renderLabel(label.id, scView("all"), NOW)
     expect(rendered.text).toContain("CONTAINS: Crustacean shellfish, Fish.")
     for (const verdict of ["blocked", "allowed", "can_sell", "status", "compliant"]) expect(rendered).not.toHaveProperty(verdict)
   })
@@ -194,7 +194,7 @@ describe("South Carolina with the statement still a draft", () => {
     const view = scView("none")
     const { svc, labels } = service([scProfile()])
     const label = (await svc.createLabelForSeller("sel_sc", { ...PRALINES }, view, NOW)) as Row
-    const rendered = await svc.renderLabel(label.id, view, NOW)
+    const rendered: Row = await svc.renderLabel(label.id, view, NOW)
     expect(rendered.text).not.toContain(STATEMENT)
     expect(labels[0].rule_snapshot.statement).toBeNull()
     // Drafts decide nothing that prints: the permit line and the address stay as declared.
@@ -217,7 +217,7 @@ describe("South Carolina with the statement still a draft", () => {
   it("a reviewed statement and a seller's identical wording print once", async () => {
     const { svc } = service([scProfile({ label_disclosure_text: `  ${STATEMENT} ` })])
     const label = (await svc.createLabelForSeller("sel_sc", { ...PRALINES }, scView("all"), NOW)) as Row
-    const rendered = await svc.renderLabel(label.id, scView("all"), NOW)
+    const rendered: Row = await svc.renderLabel(label.id, scView("all"), NOW)
     expect(rendered.text.split("\n").filter((line: string) => line.trim() === STATEMENT)).toHaveLength(1)
   })
 })
@@ -236,7 +236,7 @@ describe("a printed label keeps reading as printed", () => {
     const printed = (await svc.renderLabel(label.id, scView("all"), NOW)).text
 
     const v2 = withStatement(scRule("label.statement", true, 2, { value: { text: V2, all_capitals: true, contrasting_color: true } }))
-    const later = await svc.renderLabel(label.id, v2, NOW)
+    const later: Row = await svc.renderLabel(label.id, v2, NOW)
     expect(later.text).toBe(printed)
     expect(later.text).toContain(STATEMENT)
     expect(later.text).not.toContain(V2)
@@ -261,7 +261,7 @@ describe("a printed label keeps reading as printed", () => {
     const label = (await svc.createLabelForSeller("sel_sc", { ...PRALINES }, scView("all"), NOW)) as Row
     const printed = (await svc.renderLabel(label.id, scView("all"), NOW)).text
 
-    const withdrawn = await svc.renderLabel(label.id, withStatement(null), NOW)
+    const withdrawn: Row = await svc.renderLabel(label.id, withStatement(null), NOW)
     expect(withdrawn.text).toBe(printed)
     expect(withdrawn.drift.changes).toEqual([
       expect.objectContaining({ rule_key: "label.statement", now: null, change: "no_longer_shown" }),
@@ -273,7 +273,7 @@ describe("a printed label keeps reading as printed", () => {
     const { svc } = service([scProfile()])
     const label = (await svc.createLabelForSeller("sel_sc", { ...PRALINES }, scView("all"), NOW)) as Row
     const printed = (await svc.renderLabel(label.id, scView("all"), NOW)).text
-    const off = await svc.renderLabel(label.id, undefined, NOW)
+    const off: Row = await svc.renderLabel(label.id, undefined, NOW)
     expect(off.text).toBe(printed)
     expect(Object.keys(off)).toEqual(["label", "ingredients", "allergens", "text", "missing"])
   })
@@ -296,7 +296,7 @@ describe("a printed label keeps reading as printed", () => {
     const { svc } = service([scProfile({ permit_number: "9" })], [
       { id: "old", seller_id: "sel_sc", product_name: "Old Jam", business_name_snapshot: "Lowcountry Pantry", permit_number_snapshot: "9", rule_snapshot: null },
     ])
-    const rendered = await svc.renderLabel("old", scView("all"), NOW)
+    const rendered: Row = await svc.renderLabel("old", scView("all"), NOW)
     expect(rendered.text).toBe("Old Jam\nLowcountry Pantry\nPermit #9")
     expect(rendered.drift.made_under).toBeNull()
     expect(rendered.drift.changes).toHaveLength(16)

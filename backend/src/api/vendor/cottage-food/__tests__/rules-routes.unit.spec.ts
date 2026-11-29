@@ -99,8 +99,6 @@ function storeView(reviewed: "all" | "none", includeDrafts: boolean) {
   }
 }
 
-type World = ReturnType<typeof world>
-
 function world(opts: { profile?: Row | null; rules?: "all" | "none" | "throws"; owned?: Record<string, string> } = {}) {
   const profiles: Row[] = opts.profile === null ? [] : [{
     id: "prof_1",
@@ -385,11 +383,9 @@ describe("product_id: a product of the caller's store, or 404", () => {
   })
 
   it("ownedProductId asks the seller–product link with the caller's store", async () => {
-    const w = world()
     const scope = { resolve: () => ({ graph: async () => ({ data: [{ product_id: "prod_x", seller_id: "sel_1" }] }) }) } as never
     expect(await ownedProductId(scope, "sel_1", " prod_x ")).toEqual({ ok: true, value: "prod_x" })
     expect(await ownedProductId(scope, "sel_2", "prod_x")).toEqual({ ok: false })
-    void w
   })
 })
 
