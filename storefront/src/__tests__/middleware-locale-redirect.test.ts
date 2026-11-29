@@ -38,12 +38,12 @@ async function loadMiddleware() {
   vi.stubEnv("MEDUSA_BACKEND_URL", "http://backend.test")
   vi.stubEnv("NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY", standInPublishableKey())
   vi.stubEnv("NEXT_PUBLIC_DEFAULT_REGION", "us")
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => new Response(JSON.stringify(REGIONS), { status: 200, headers: { "content-type": "application/json" } }))
+  const fetchRegions = vi.fn(
+    async () => new Response(JSON.stringify(REGIONS), { status: 200, headers: { "content-type": "application/json" } })
   )
+  vi.stubGlobal("fetch", fetchRegions)
   const mod = await import("../middleware")
-  return mod.middleware
+  return { middleware: mod.middleware, fetchRegions }
 }
 
 /** A request for `path` on the storefront, without the cache cookie, so the fast path is not taken. */
@@ -52,10 +52,11 @@ function requestFor(path: string) {
 }
 
 describe("the locale redirect", () => {
-  let middleware: Awaited<ReturnType<typeof loadMiddleware>>
+  let middleware: Awaited<ReturnType<typeof loadMiddleware>>["middleware"]
+  let fetchRegions: Awaited<ReturnType<typeof loadMiddleware>>["fetchRegions"]
 
   beforeEach(async () => {
-    middleware = await loadMiddleware()
+    ;({ middleware, fetchRegions } = await loadMiddleware())
   })
 
   afterEach(() => {
@@ -84,11 +85,15 @@ describe("the locale redirect", () => {
 
   it.each(["/us", "/us/user", "/us/user/orders"])("%s already carries the visitor's country code and is served", async (path) => {
     const response = await middleware(requestFor(path))
+    // The region list was read: a middleware that never loads regions also
+    // serves every path unredirected, so this case would prove nothing.
+    expect(fetchRegions).toHaveBeenCalledTimes(1)
     expect(response.headers.get("location")).toBeNull()
   })
 
   it("another region's code in the URL is that region, and is served", async () => {
     const response = await middleware(requestFor("/ca/user"))
+    expect(fetchRegions).toHaveBeenCalledTimes(1)
     expect(response.headers.get("location")).toBeNull()
   })
 
