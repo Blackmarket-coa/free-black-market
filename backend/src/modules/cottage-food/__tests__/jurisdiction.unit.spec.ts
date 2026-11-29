@@ -123,6 +123,51 @@ describe("deriveJurisdictionCode", () => {
     expect(deriveJurisdictionCode("IN")).toBe("US-IN")
   })
 
+  it("reads these as states too: known readings of a field labelled State, pinned so that changing one is deliberate", () => {
+    // Found by the phase's review. None is a bug in what the function was
+    // written to do; each is a reading a person could dispute. They are pinned
+    // here, not changed: the Plates routes read states with the same function.
+    //
+    // Two-letter English words are postal codes, in any case.
+    const words: Record<string, string> = {
+      in: "US-IN",
+      or: "US-OR",
+      me: "US-ME",
+      ok: "US-OK",
+      hi: "US-HI",
+      la: "US-LA",
+      id: "US-ID",
+      ms: "US-MS",
+      co: "US-CO",
+      ma: "US-MA",
+      pa: "US-PA",
+      al: "US-AL",
+      de: "US-DE",
+      oh: "US-OH",
+      mo: "US-MO",
+    }
+    for (const [word, code] of Object.entries(words)) {
+      for (const typed of [word, word.toUpperCase(), word.charAt(0).toUpperCase() + word.charAt(1), ` ${word} `]) {
+        expect(deriveJurisdictionCode(typed)).toBe(code)
+      }
+    }
+    // "LA" is Louisiana, not Los Angeles. "Georgia" is the state, not the
+    // country. "Washington" is the state, never the District, which has to be
+    // said: "DC", "Washington DC", "District of Columbia".
+    expect(deriveJurisdictionCode("LA")).toBe("US-LA")
+    expect(deriveJurisdictionCode("Georgia")).toBe("US-GA")
+    expect(deriveJurisdictionCode("Washington")).toBe("US-WA")
+    expect(deriveJurisdictionCode("washington")).toBe("US-WA")
+    expect(deriveJurisdictionCode("Washington DC")).toBe("US-DC")
+    // None of them reads as South Carolina, the one state with rules on file.
+    const codes = new Set([...Object.values(words), "US-GA", "US-WA"])
+    expect(codes.has("US-SC")).toBe(false)
+    // A longer word that merely contains or starts with a code is not one.
+    for (const typed of ["ink", "ore", "men", "okay", "hill", "lab", "idea", "Los Angeles", "Arkansas City"]) {
+      expect(deriveJurisdictionCode(typed)).toBeNull()
+    }
+  })
+
   it("reads every state and DC back from its code, postal code and name, and gives nothing else", () => {
     expect(US_JURISDICTIONS).toHaveLength(51)
     for (const j of US_JURISDICTIONS) {
