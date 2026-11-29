@@ -678,3 +678,43 @@ describe("after review", () => {
     }
   })
 })
+
+describe("after review, three readings the Postgres specs held and the unit specs did not", () => {
+  beforeEach(() => {
+    process.env[FLAG] = "true"
+  })
+
+  it("disclosures for sellers in two states: each seller is shown its own state's rules", async () => {
+    const w = world()
+    w.profiles.push({ ...w.profiles[0], id: "prof_2", seller_id: "sel_2", state_code: "GA", jurisdiction_code: "US-GA", label_business_name: "Peach Jar" })
+    const res = await w.call(getDisclosures, {}, {}, { product_ids: "prod_theirs,prod_mine" })
+    expect(res.body!.sellers.sel_1.jurisdiction).toEqual({ code: "US-SC", name: "South Carolina", coverage: "covered" })
+    expect(res.body!.sellers.sel_1.statement?.text).toBe(US_SC_LABEL_STATEMENT)
+    expect(res.body!.sellers.sel_2.jurisdiction).toEqual({ code: "US-GA", name: null, coverage: "not_covered" })
+    expect(res.body!.sellers.sel_2.statement).toBeNull()
+    expect(w.calls.ruleViews.map((v) => v.code).sort()).toEqual(["US-GA", "US-SC"])
+  })
+
+  it("the producer disclosure drops the permit lines for every operation type once the permit rule is reviewed, and for none while it is a draft", async () => {
+    for (const operation_type of ["SHELF_STABLE", "HOME_KITCHEN", "BOTH"]) {
+      for (const [rules, expected] of [
+        ["all", [null, null]],
+        ["none", ["SC-1", "Home-based"]],
+      ] as const) {
+        const w = world({ rules, profile: { operation_type, permit_number: "SC-1", permit_type_label: "Home-based" } })
+        const disclosure = (await w.call(getProducerDisclosure, {}, { handle: "lowcountry" })).body!.disclosure
+        expect([disclosure.permit_number, disclosure.permit_type_label]).toEqual(expected)
+      }
+    }
+  })
+
+  it("a label prints the ID line only when the seller chose it, not merely because an ID is on the profile", async () => {
+    const w = world({ profile: { registration_id: "HBF-1", label_identity: null } })
+    const created = await w.call(createLabel, { product_name: "Pralines" })
+    expect(created.body!.text).not.toContain("HBF-1")
+    expect(created.body!.text).toContain("12 King St")
+    expect(w.labels[0].rule_snapshot.identity.printed).toBe("name_address")
+    const chose = world({ profile: { registration_id: "HBF-1", label_identity: "registration_id" } })
+    expect((await chose.call(createLabel, { product_name: "Pralines" })).body!.text).toContain("SCDA Home-based Food ID number: HBF-1")
+  })
+})
