@@ -5,8 +5,13 @@ import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { DELIVERY_MODULE } from "../../src/modules/delivery"
 import { RESTAURANT_MODULE } from "../../src/modules/restaurant"
 import { DELIVERY_WORKFLOW_RUN_REFUSAL, STORE_DELIVERIES_REFUSAL } from "../../src/shared/store-deliveries"
-import { createDeliveryWorkflowId } from "../../src/workflows/delivery/workflows/create-delivery"
-import { handleDeliveryWorkflowId } from "../../src/workflows/delivery/workflows/handle-delivery"
+import { awaitDriverClaimStepId } from "../../src/workflows/delivery/steps/await-driver-claim"
+import { DELIVERY_ORDER_REFUSAL } from "../../src/workflows/delivery/steps/create-order"
+import { notifyRestaurantStepId } from "../../src/workflows/delivery/steps/notify-restaurant"
+import { claimDeliveryWorkflow } from "../../src/workflows/delivery/workflows/claim-delivery"
+import { createDeliveryWorkflow, createDeliveryWorkflowId } from "../../src/workflows/delivery/workflows/create-delivery"
+import { handleDeliveryWorkflow, handleDeliveryWorkflowId } from "../../src/workflows/delivery/workflows/handle-delivery"
+import { updateDeliveryWorkflow } from "../../src/workflows/delivery/workflows/update-delivery"
 import { cardOrderFixtures } from "./helpers/card-orders"
 import { trackSubscribers } from "./helpers/drain-subscribers"
 import { clearStalledWorkflows } from "./helpers/stalled-workflows"
@@ -16,9 +21,12 @@ import { createPublishableKeyToken } from "./_publishable-key"
 jest.setTimeout(240 * 1000)
 
 /**
- * SD-148: `POST /store/deliveries` is refused for every caller, on a real
- * migrated database, with the real route, middlewares and workflows; only
- * Stripe is stubbed.
+ * SD-148: restaurant delivery orders are refused, on a real migrated
+ * database, with the real route, middlewares and workflows; only Stripe is
+ * stubbed. `POST /store/deliveries` answers 403 to a signed-in customer (401
+ * to anyone the community write gate turns away), Medusa's admin runner
+ * refuses `handle-delivery-workflow`, and `create-order-step` refuses for a
+ * run already in flight.
  *
  * Measured here before the refusal, with the same fixture (a signed-in
  * customer's own cart: two lines at $5, a $3 shipping method, shipping and
@@ -31,7 +39,10 @@ jest.setTimeout(240 * 1000)
  * orders for one cart, one of them unpaid. Each test below drives the same
  * sequence (start, the restaurant's accept, a driver's claim, on whatever
  * delivery the cart has) and then looks at what the cart became, so with the
- * refusal taken out each fails on that unpaid order.
+ * refusal taken out each fails on that unpaid order. The last two start the
+ * run in process, as the old route did, which is the run a deploy would find
+ * in flight, and then finish it the ways the SD-148 review did: over HTTP as
+ * the restaurant and a driver, and as an admin alone.
  *
  * The restaurant's admin and the driver are made through their modules and
  * carry tokens signed as Medusa signs them: `POST /users`, the only route
@@ -255,10 +266,99 @@ medusaIntegrationTestRunner({
       })
       return {
         restaurantId: restaurant.id as string,
+        driverId: driver.id as string,
         asRestaurant: bearer("restaurant", admin.id),
         asDriver: bearer("driver", driver.id),
       }
     }
+
+    /** A customer made through its module: for the cases where the customer itself calls nothing. */
+    async function moduleCustomer() {
+      const [customer] = await container().resolve(Modules.CUSTOMER).createCustomers([{ email: `delivery-${uid()}@example.com` }])
+      return customer as { id: string; email: string }
+    }
+
+    /** The cart as a write would change it: its row's `updated_at`, its email and metadata, and its lines. */
+    async function cartSnapshot(cartId: string) {
+      const cart = await container().resolve(Modules.CART).retrieveCart(cartId, { relations: ["items"] })
+      return {
+        updated_at: new Date(cart.updated_at).toISOString(),
+        email: cart.email ?? null,
+        metadata: cart.metadata ?? null,
+        completed_at: cart.completed_at ?? null,
+        items: (cart.items ?? []).map((i: { id: string; variant_id?: string | null; quantity: unknown; unit_price: unknown; metadata?: unknown; updated_at: unknown }) => ({
+          id: i.id,
+          variant_id: i.variant_id ?? null,
+          quantity: Number(i.quantity),
+          unit_price: Number(i.unit_price),
+          metadata: i.metadata ?? null,
+          updated_at: new Date(i.updated_at as string).toISOString(),
+        })),
+      }
+    }
+
+    /** What the pre-SD-148 route did after its ownership check, in process: the run a deploy would find in flight. */
+    async function startRunAsTheOldRouteDid(cartId: string, restaurantId: string) {
+      const { result: delivery } = await createDeliveryWorkflow(container()).run({ input: { cart_id: cartId, restaurant_id: restaurantId } })
+      const { transaction } = await handleDeliveryWorkflow(container()).run({ input: { delivery_id: delivery.id } })
+      return { deliveryId: delivery.id as string, transactionId: transaction.transactionId as string }
+    }
+
+    async function runStates(transactionId: string): Promise<string[]> {
+      const { rows } = await container()
+        .resolve(ContainerRegistrationKeys.PG_CONNECTION)
+        .raw(`SELECT state FROM workflow_execution WHERE deleted_at IS NULL AND workflow_id = ? AND transaction_id = ?`, [
+          handleDeliveryWorkflowId,
+          transactionId,
+        ])
+      return rows.map((r: { state: string }) => r.state)
+    }
+
+    /** The delivery row and what it is linked to. */
+    async function deliveryState(deliveryId: string) {
+      const {
+        data: [row],
+      } = await container()
+        .resolve(ContainerRegistrationKeys.QUERY)
+        .graph({ entity: "delivery", fields: ["id", "delivery_status", "driver_id", "transaction_id", "cart.id", "order.id", "restaurant.id"], filters: { id: deliveryId } })
+      const d = row as {
+        delivery_status: string
+        driver_id?: string | null
+        transaction_id?: string | null
+        cart?: { id: string } | null
+        order?: { id: string } | null
+        restaurant?: { id: string } | null
+      }
+      return {
+        delivery_status: d.delivery_status,
+        driver_id: d.driver_id ?? null,
+        transaction_id: d.transaction_id ?? null,
+        cart: d.cart?.id ?? null,
+        order: d.order?.id ?? null,
+        restaurant: d.restaurant?.id ?? null,
+      }
+    }
+
+    /**
+     * What a run in flight left once its resuming call was refused: no order,
+     * the run reverted, the cart exactly as it was, and the delivery's own row
+     * and links (made by create-delivery-workflow in a run of its own) with no
+     * order linked.
+     */
+    async function whatTheRunLeft(
+      made: Awaited<ReturnType<typeof makeCart>>,
+      customerId: string,
+      run: { deliveryId: string; transactionId: string }
+    ) {
+      return {
+        orders: await ordersOf(customerId),
+        card_authorized: stripe.authorizePayment.mock.calls.length,
+        run: await runStates(run.transactionId),
+        cart: await cartSnapshot(made.cart.id),
+        delivery: await deliveryState(run.deliveryId),
+      }
+    }
+    const REFUSED_BY_THE_STEP = [400, { type: "not_allowed", message: DELIVERY_ORDER_REFUSAL }]
 
     async function deliveriesOf(cartId: string): Promise<Array<{ id: string; delivery_status: string }>> {
       const { data } = await container()
@@ -347,14 +447,27 @@ medusaIntegrationTestRunner({
         const customer = await signedInCustomer(pak)
         const made = await makeCart(customer)
         const staff = await makeRestaurantAndDriver()
+        const before = await cartSnapshot(made.cart.id)
+        const body = { cart_id: made.cart.id, restaurant_id: staff.restaurantId }
 
-        const response = await call(
-          api.post("/store/deliveries", { cart_id: made.cart.id, restaurant_id: staff.restaurantId }, customer.headers)
-        )
+        const response = await call(api.post("/store/deliveries", body, customer.headers))
+        // Nobody else reaches the handler: the community write gate answers a
+        // signed-out caller, and a restaurant-admin token, with 401.
+        const turnedAway = [
+          await call(api.post("/store/deliveries", body, { headers: { "x-publishable-api-key": pak } })),
+          await call(
+            api.post("/store/deliveries", body, {
+              headers: { ...staff.asRestaurant.headers, "x-publishable-api-key": pak },
+            })
+          ),
+        ]
         await acceptAndClaim(made.cart.id, staff)
 
         expect({ status: response.status, ...(await whatTheCartBecame(made.cart.id, customer.id)) }).toEqual({ status: 403, ...NOTHING })
         expect(response.data).toEqual(STORE_DELIVERIES_REFUSAL)
+        expect(turnedAway.map((r) => r.status)).toEqual([401, 401])
+        // The refusal wrote nothing to the cart: not its row, its email, its metadata or its lines.
+        expect(await cartSnapshot(made.cart.id)).toEqual(before)
         await expectCompletesAtMainCheckout(made, customer.id, pak)
       })
 
@@ -391,6 +504,101 @@ medusaIntegrationTestRunner({
           deliveries: [delivery.id],
         })
         await expectCompletesAtMainCheckout(made, customer.id, pak)
+      })
+
+      it("a run already in flight (started in process, as the old route did) is not finished into an order: the restaurant's accept answers 200, the driver's claim 400 with the step's refusal; no order, the run reverted, the cart untouched, and the cart completes at the main checkout into one paid order", async () => {
+        const pak = await createPublishableKeyToken(getContainer)
+        const customer = await moduleCustomer()
+        const made = await makeCart(customer)
+        const staff = await makeRestaurantAndDriver()
+        const before = await cartSnapshot(made.cart.id)
+        const run = await startRunAsTheOldRouteDid(made.cart.id, staff.restaurantId)
+        expect(await runStates(run.transactionId)).toEqual(["invoking"])
+
+        const accepted = await call(api.post(`/deliveries/${run.deliveryId}/accept`, {}, staff.asRestaurant))
+        const claimed = await call(api.post(`/deliveries/${run.deliveryId}/claim`, {}, staff.asDriver))
+        const left = await whatTheRunLeft(made, customer.id, run)
+
+        // Measured on this run, and kept as it is: the claim workflow's own
+        // compensation restores the row it read, so the delivery reads
+        // "restaurant_accepted", with no driver and the reverted run's id.
+        expect({ accepted: accepted.status, claimed: claimed.status, ...left }).toEqual({
+          accepted: 200,
+          claimed: 400,
+          orders: [],
+          card_authorized: 0,
+          run: ["reverted"],
+          cart: before,
+          delivery: {
+            delivery_status: "restaurant_accepted",
+            driver_id: null,
+            transaction_id: run.transactionId,
+            cart: made.cart.id,
+            order: null,
+            restaurant: staff.restaurantId,
+          },
+        })
+
+        expect(claimed.data).toEqual(REFUSED_BY_THE_STEP[1])
+
+        // Nothing is left to resume: a second claim makes nothing either.
+        const again = await call(api.post(`/deliveries/${run.deliveryId}/claim`, {}, staff.asDriver))
+        expect(again.status).not.toBe(200)
+        expect(await ordersOf(customer.id)).toEqual([])
+        expect(await runStates(run.transactionId)).toEqual(["reverted"])
+
+        await expectCompletesAtMainCheckout(made, customer.id, pak)
+      })
+
+      it("a run already in flight is not finished into an order by an admin alone either: Medusa's steps/success, or the runner with update-delivery-workflow and claim-delivery-workflow, are each refused at the order step", async () => {
+        const admin = await asAdmin()
+        const workflows = "/admin/workflows-executions"
+
+        // Medusa's steps/success, on each waiting step in turn.
+        const viaSteps = { customer: await moduleCustomer(), staff: await makeRestaurantAndDriver() }
+        const stepsCart = await makeCart(viaSteps.customer)
+        const stepsBefore = await cartSnapshot(stepsCart.cart.id)
+        const stepsRun = await startRunAsTheOldRouteDid(stepsCart.cart.id, viaSteps.staff.restaurantId)
+        const success = (stepId: string) =>
+          call(api.post(`${workflows}/${handleDeliveryWorkflowId}/steps/success`, { transaction_id: stepsRun.transactionId, step_id: stepId }, admin))
+        const restaurantStep = await success(notifyRestaurantStepId)
+        const claimStep = await success(awaitDriverClaimStepId)
+
+        // The runner, as the accept and claim routes run their workflows.
+        const viaRunner = { customer: await moduleCustomer(), staff: await makeRestaurantAndDriver() }
+        const runnerCart = await makeCart(viaRunner.customer)
+        const runnerBefore = await cartSnapshot(runnerCart.cart.id)
+        const runnerRun = await startRunAsTheOldRouteDid(runnerCart.cart.id, viaRunner.staff.restaurantId)
+        const update = await call(
+          api.post(
+            `${workflows}/${updateDeliveryWorkflow.getName()}/run`,
+            { input: { data: { id: runnerRun.deliveryId, delivery_status: "restaurant_accepted" }, stepIdToSucceed: notifyRestaurantStepId } },
+            admin
+          )
+        )
+        const claim = await call(
+          api.post(
+            `${workflows}/${claimDeliveryWorkflow.getName()}/run`,
+            { input: { delivery_id: runnerRun.deliveryId, driver_id: viaRunner.staff.driverId } },
+            admin
+          )
+        )
+
+        const viaStepsLeft = await whatTheRunLeft(stepsCart, viaSteps.customer.id, stepsRun)
+        const viaRunnerLeft = await whatTheRunLeft(runnerCart, viaRunner.customer.id, runnerRun)
+        expect({
+          steps: [restaurantStep.status, claimStep.status, claimStep.data],
+          runner: [update.status, claim.status, claim.data],
+          steps_left: { orders: viaStepsLeft.orders, run: viaStepsLeft.run, cart: viaStepsLeft.cart, order: viaStepsLeft.delivery.order },
+          runner_left: { orders: viaRunnerLeft.orders, run: viaRunnerLeft.run, cart: viaRunnerLeft.cart, order: viaRunnerLeft.delivery.order },
+          card_authorized: stripe.authorizePayment.mock.calls.length,
+        }).toEqual({
+          steps: [200, ...REFUSED_BY_THE_STEP],
+          runner: [200, ...REFUSED_BY_THE_STEP],
+          steps_left: { orders: [], run: ["reverted"], cart: stepsBefore, order: null },
+          runner_left: { orders: [], run: ["reverted"], cart: runnerBefore, order: null },
+          card_authorized: 0,
+        })
       })
     })
   },
