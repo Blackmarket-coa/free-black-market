@@ -42,6 +42,14 @@ const CottageFoodProfile = model.define("cottage_food_profile", {
   // the county level, so a state code alone can't express the jurisdiction.
   jurisdiction_label: model.text().nullable(), // "Riverside County, CA"
   state_code: model.text().nullable(),
+  /**
+   * The state above as an ISO 3166-2 code ("US-SC"), or null when the seller's
+   * text does not read as one of the fifty states or DC (Plates pilot, Phase
+   * 4). Derived by the module service on every write that names a state
+   * (`../jurisdiction.ts`); never taken from a caller, and never a reason to
+   * refuse anything. `state_code` stays exactly as the seller typed it.
+   */
+  jurisdiction_code: model.text().nullable(),
 
   // Permit / certification. Numbers are recorded as given; FBM does not verify
   // them (the vendor-verification module handles document verification).
@@ -104,6 +112,7 @@ const CottageFoodProfile = model.define("cottage_food_profile", {
 }).indexes([
   { on: ["seller_id"], name: "IDX_cottage_food_profile_seller_id" },
   { on: ["operation_type"], name: "IDX_cottage_food_profile_operation_type" },
+  { on: ["jurisdiction_code"], name: "IDX_cottage_food_profile_jurisdiction_code" },
 ])
 
 export default CottageFoodProfile
