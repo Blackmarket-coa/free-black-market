@@ -9,6 +9,7 @@ import { LISTING_TYPE_MODULE } from "../../src/modules/listing-type"
 import { TICKET_BOOKING_MODULE } from "../../src/modules/ticket-booking"
 import { linkUnownedInventoryItems } from "../../src/scripts/link-unowned-inventory-items"
 import { assignSellerPlan, ensureStoreInfra } from "./helpers/seller-auth"
+import { allowManualPaymentCheckout } from "./helpers/manual-payment"
 import { newTestPassword } from "./helpers/test-password"
 import { trackSubscribers } from "./helpers/drain-subscribers"
 import { createPublishableKeyToken, pakHeaders } from "./_publishable-key"
@@ -586,9 +587,24 @@ medusaIntegrationTestRunner({
         await link().create({ [Modules.CART]: { cart_id: cart.id }, [Modules.PAYMENT]: { payment_collection_id: collection.id } })
         await payments.createPaymentSession(collection.id, { provider_id: "pp_system_default", amount: 5, currency_code: "usd", data: {} })
         const { completeCartWorkflow } = require("@medusajs/medusa/core-flows")
-        const completed = await completeCartWorkflow(container()).run({ input: { id: cart.id }, throwOnError: false })
+        // This cart pays on Medusa's manual provider on purpose, which FBM
+        // refuses at completion unless the spec says so (SD-165).
+        const refuseManualPaymentAgain = allowManualPaymentCheckout()
+        let completed: { result?: { id?: string }; errors?: Array<{ error?: { message?: string } }> }
+        try {
+          completed = await completeCartWorkflow(container()).run({ input: { id: cart.id }, throwOnError: false })
+        } finally {
+          refuseManualPaymentAgain()
+        }
         const onlineOrderId: string | undefined = completed.result?.id
-        if (!onlineOrderId) throw new Error("The completion handed back no order id (the SD-53 engine stall, not this check). Re-run the spec.")
+        if (!onlineOrderId) {
+          const reasons = (completed.errors ?? []).map((e) => e.error?.message).filter(Boolean)
+          throw new Error(
+            reasons.length > 0
+              ? `The completion made no order: ${reasons.join("; ")}`
+              : "The completion handed back no order id and no error (the SD-53 engine stall). Re-run the spec."
+          )
+        }
         // completeCartWorkflow copied the stamp, and linked the order to its cart.
         const { data: onlineOrder } = await query().graph({ entity: "order", fields: ["metadata"], filters: { id: onlineOrderId } })
         expect(onlineOrder[0].metadata?.order_channel).toBe("pos")
