@@ -167,11 +167,24 @@ each method answers what it did before Phase 6, field for field
   and `jurisdiction_code_snapshot`. Rendering composes from the label alone,
   never from the rules as they stand now, so a label keeps reading as printed
   through a new version, a withdrawal and the flag going off again. `drift`
-  reports what has moved since and whether a refresh would change the text;
-  only the seller's `refresh_profile_snapshot` re-takes it.
-- **Compliance.** With a view, expiry is a date: calendar days from today in
-  the seller's timezone to the date entered (0 on the day, expired the day
-  after; a zone `Intl` cannot read is UTC). Advisories add, as plain strings,
+  reports which rules have moved since (`changed`, `changes`) and whether a
+  refresh would change the text (`printed_text_would_change`, which also
+  counts a profile edit a refresh would copy: the name, the address, the ID
+  or the choice to print it, the seller's own wording). Only the seller's
+  `refresh_profile_snapshot` re-takes it; every other edit leaves the
+  snapshot alone. A stored snapshot that is not the shape the service writes
+  is read as none, never an error.
+- **What FBM prints, and what a seller may.** FBM never prints a draft. A
+  seller may copy draft wording into their own sentence
+  (`label_disclosure_text`), which then prints as theirs and reaches buyers
+  as `seller_wording`, labelled as the maker's words.
+- **Compliance.** With the flag on, expiry is a date: calendar days from
+  today in the seller's timezone to the date entered (0 on the day, expired
+  the day after; a zone `Intl` cannot read is UTC). That is the
+  `expiryAsDate` option, apart from the rule view, and every caller of
+  `getComplianceSnapshot` passes the flag in it (this dashboard, the botanical
+  compliance overview, the vendor-quest substrate behind the quest packet),
+  so they all count one way. With a view, advisories add, as plain strings,
   what the sources say about cooked meals, the out-of-state toggle, fish or
   shellfish on a label and a permit number entered. `rule_notes` carries the
   annual cap and food-handler rows ("Not stated by FBM's South Carolina
@@ -184,10 +197,26 @@ each method answers what it did before Phase 6, field for field
   only, the address and the ID only when published, no meter or ledger
   figure, a label counted for a product only when its seller owns it.
 
-Two fixes apply whatever the flag says: a blank timezone is dropped instead of
-failing the save with a 500 (the column is NOT NULL), and a label's
-`product_id` must be a product of the caller's store (`sellerOwnsProduct`;
-404 otherwise).
+What changes whatever the flag says (measured against `aaecebf2`, all of them
+requests no client sends: the panel never sends `product_id`, and no
+storefront, mobile or portal code calls these routes):
+
+- **Timezone.** A blank, whitespace-only or null timezone is dropped instead of
+  failing the save with a 500 (the column is NOT NULL), on a first save and
+  on an update; the rest of the edit saves.
+- **A label's `product_id`** must be a product of the caller's store
+  (`sellerOwnsProduct`). Another store's product, a product that does not
+  exist, and a non-string (a number, `0`, `true`, `false`, an object, an
+  array) answered 201 and are now 404 with nothing written. A whitespace-only
+  id was stored as typed and is now no product (null); an own id sent with
+  spaces around it was stored with them and is now trimmed.
+- `GET /store/cottage-food/disclosures` was Express's HTML 404 and is now the
+  flag's JSON 404.
+
+With the flag on, a PATCH that sends back the label's current `product_id` is
+no change and is not checked again (an editor sending the whole label back,
+after the product left the store, is not refused for it); a different id is
+checked.
 
 ### Why manual sales entry matters
 
