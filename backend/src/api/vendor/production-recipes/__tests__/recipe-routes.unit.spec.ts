@@ -499,6 +499,14 @@ describe("the service refuses another store by itself, whatever a route did firs
     expect(await service.retrieveRecipeForSeller(STORE_A, id)).not.toBeNull()
   })
 
+  it("a recipe is created under the store given, whatever the input carries", async () => {
+    const { service, recipes } = await bakery()
+    const made = await service.createRecipe(STORE_A, { name: "Smuggled", ...({ seller_id: STORE_B, id: "prec_chosen" } as object) })
+    expect(made.seller_id).toBe(STORE_A)
+    expect(recipes.map((r) => r.seller_id)).toEqual([STORE_A, STORE_A])
+    expect(recipes.map((r) => r.id)).not.toContain("prec_chosen")
+  })
+
   it("lines are written under the recipe's store and id, whatever a line carries", async () => {
     const { service, id, lines } = await bakery()
     await service.replaceRecipeLinesForSeller(STORE_A, id, [

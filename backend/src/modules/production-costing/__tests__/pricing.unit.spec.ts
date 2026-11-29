@@ -396,6 +396,19 @@ describe("minimumPriceForMarginCents is the true minimum", () => {
     expect(orderNetCents(136, FEE_FIRST).net_cents).toBeLessThan(100)
   })
 
+  it("a target is never eased by float noise: 0.57% is 0.57%, not 0.5699%", () => {
+    const free: PricingFees = { model: "absorbed", commission_percent: 0, processing_percent: 0, processing_fixed_cents: 0 }
+    // 0.57 x 10,000 is 5699.999999999999 in floating point. Read as 5699 the
+    // target would be met at 1,000,000; at 0.57% it takes 1,000,002.
+    expect(0.57 * 10_000).toBeLessThan(5700)
+    expect(search(994_301, 0.57, free)).toEqual({ price_cents: 1_000_002, reason: null })
+    expect(referenceMeets(1_000_002, 994_301, 1, 5700, free)).toBe(true)
+    expect(referenceMeets(1_000_001, 994_301, 1, 5700, free)).toBe(false)
+    expect(referenceMeets(1_000_000, 994_301, 1, 5699, free)).toBe(true)
+    // More decimals than are kept round UP: the target asked for is the least it holds to.
+    expect(search(994_301, 0.56991, free)).toEqual({ price_cents: 1_000_002, reason: null })
+  })
+
   it("is not fooled by a net that stands still: the test passes at 150, fails at 151, passes at 152", () => {
     // Why the search scans and does not bisect. Cost 53, margin 40%.
     const at = (price: number) => referenceMeets(price, 53, 1, 400_000, FEE_FIRST)
