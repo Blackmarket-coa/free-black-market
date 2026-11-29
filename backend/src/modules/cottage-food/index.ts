@@ -44,3 +44,9 @@ export type {
   ExpiryStatus,
   RecordSaleInput,
 } from "./service"
+export { deriveJurisdictionCode } from "./jurisdiction"
+export type {
+  JurisdictionBackfillSummary,
+  JurisdictionCodeChange,
+  ProfileJurisdictionCode,
+} from "./jurisdiction"

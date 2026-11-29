@@ -32,8 +32,11 @@ function walk(dir: string): string[] {
 const rel = (file: string) => path.relative(SRC, file).split(path.sep).join("/")
 const isTest = (file: string) => file.includes(`${path.sep}__tests__${path.sep}`)
 
-/** Anything that reaches the module: its directory in an import, or its registration key. */
-const NAMES_THE_MODULE = /modules\/jurisdiction-rules|JURISDICTION_RULES_MODULE|jurisdictionRulesModuleService/
+/**
+ * Anything that reaches the module: its directory in an import (from a sibling
+ * module that is `../jurisdiction-rules`), or its registration key.
+ */
+const NAMES_THE_MODULE = /(modules|\.\.)\/jurisdiction-rules|JURISDICTION_RULES_MODULE|jurisdictionRulesModuleService/
 
 describe("jurisdiction rules never block a sale", () => {
   const sources = walk(SRC).filter((file) => !isTest(file))
@@ -59,8 +62,19 @@ describe("jurisdiction rules never block a sale", () => {
       "api/vendor/plates/_shared.ts",
       "api/vendor/plates/jurisdictions/[code]/route.ts",
       "api/vendor/plates/jurisdictions/route.ts",
+      // Plates Phase 4. Imports `us-jurisdictions.ts` and nothing else: the
+      // table of state names and codes, a pure function, to turn the state a
+      // seller typed into a code on their cottage-food profile. It never
+      // resolves the rule store, and what it derives refuses nothing
+      // (`cottage-food/__tests__/jurisdiction-information-only.unit.spec.ts`).
+      "modules/cottage-food/jurisdiction.ts",
       "scripts/seed-jurisdiction-rules.ts",
     ])
+
+    // That one import, exactly: the pure table, not the module's index (which
+    // loads the service) and not the store.
+    const cottageFood = readFileSync(path.join(SRC, "modules/cottage-food/jurisdiction.ts"), "utf8")
+    expect(cottageFood.match(/from "[^"]*jurisdiction-rules[^"]*"/g)).toEqual([`from "../jurisdiction-rules/us-jurisdictions"`])
   })
 
   it("is not reached from anything on the cart, checkout or order path", () => {

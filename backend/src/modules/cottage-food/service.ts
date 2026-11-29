@@ -1,4 +1,5 @@
-import { MedusaService } from "@medusajs/framework/utils"
+import type { Context } from "@medusajs/framework/types"
+import { InjectTransactionManager, MedusaContext, MedusaService } from "@medusajs/framework/utils"
 import {
   CottageFoodProfile,
   CottageFoodSalesEntry,
@@ -7,6 +8,15 @@ import {
   type MajorAllergen,
   type SalesEntrySource,
 } from "./models"
+import {
+  planJurisdictionBackfill,
+  profileCreateInput,
+  profileIdsNamingState,
+  profileUpdateInput,
+  type JurisdictionBackfillSummary,
+  type JurisdictionCodeChange,
+  type ProfileJurisdictionRow,
+} from "./jurisdiction"
 import {
   startOfDayInZone,
   startOfWeekInZone,
@@ -85,6 +95,12 @@ export interface ComplianceSnapshot {
   advisories: string[]
 }
 
+type SqlManager = {
+  execute(sql: string, params: unknown[], method: "all"): Promise<Record<string, unknown>[]>
+}
+
+const managerOf = (sharedContext: Context): SqlManager => sharedContext.transactionManager as unknown as SqlManager
+
 /** How far ahead a permit/cert expiry starts being called out. */
 const EXPIRY_WARNING_DAYS = 30
 
@@ -117,7 +133,12 @@ class CottageFoodModuleService extends MedusaService({
     return profile ?? null
   }
 
-  /** Create or update a seller's profile. One profile per seller. */
+  /**
+   * Create or update a seller's profile. One profile per seller.
+   *
+   * Both branches go through the generated create and update below, which is
+   * where `jurisdiction_code` is derived from `state_code`.
+   */
   async upsertProfileForSeller(
     sellerId: string,
     data: Record<string, unknown>
@@ -127,6 +148,161 @@ class CottageFoodModuleService extends MedusaService({
       return this.updateCottageFoodProfiles({ id: existing.id, ...data })
     }
     return this.createCottageFoodProfiles({ ...data, seller_id: sellerId })
+  }
+
+  // ---- jurisdiction_code: derived here, on every profile write ----
+  //
+  // Plates pilot, Phase 4 (docs/PLATES_SC_PILOT_PLAN.md). The derivation sits
+  // on the generated create and update themselves, not in a route helper: a
+  // helper covers the routes that remember to call it, and these two methods
+  // are what every writer reaches, whether it is `upsertProfileForSeller`, a
+  // script or a spec calling `createCottageFoodProfiles` directly. The rule
+  // is in `./jurisdiction.ts`. It refuses nothing: text that does not read as
+  // a state saves with a null code.
+
+  /** Generated create, with `jurisdiction_code` derived from each row's `state_code`. A passed-in code is dropped. */
+  // @ts-expect-error - override parent method (declared as a property on the generated base; same as hawala-ledger/service.ts)
+  async createCottageFoodProfiles(data: any, ...rest: any[]): Promise<any> {
+    return this.persistProfiles_("create", profileCreateInput(data), rest)
+  }
+
+  /**
+   * Generated update. A row that names `state_code` carries the code it reads
+   * as (null clears both); a row that does not leaves the code alone. A
+   * passed-in code is dropped.
+   */
+  // @ts-expect-error - override parent method (declared as a property on the generated base; same as hawala-ledger/service.ts)
+  async updateCottageFoodProfiles(data: any, ...rest: any[]): Promise<any> {
+    return this.updateProfilesInTransaction_(profileUpdateInput(data), rest[0])
+  }
+
+  /**
+   * The update, with the rows whose state is being written locked first.
+   *
+   * The ORM reads a row, compares, and writes only the columns that differ
+   * from what it read. Two saves of one profile at once could each read
+   * ("SC", US-SC); one writes ("NC", US-NC), the other wants ("South
+   * Carolina", US-SC), sees the code unchanged from its own read, writes the
+   * state alone, and the row ends up ("South Carolina", US-NC): a state with
+   * another state's code. Taking the row lock before the ORM reads makes the
+   * second save read what the first one committed, so it writes both columns.
+   * Measured on Postgres in `cottage-food-seller-jurisdiction.spec.ts`.
+   *
+   * The table lock comes first and is the one the update itself takes (ROW
+   * EXCLUSIVE). `SELECT ... FOR UPDATE` alone takes a weaker one, and a
+   * transaction that locks the table against writers and then updates rows
+   * (`rekey-member-keyed-store-data.ts` does) could get in between: it would
+   * wait for this row while this waited for its table lock, and Postgres
+   * would end one of them. Asking for the update's own lock up front means a
+   * save never holds a row while it waits for the table.
+   *
+   * Only id-keyed rows that name a state are locked: a write that does not
+   * name one writes neither column. The `{ selector, data }` form derives the
+   * code like any other and is not serialised this way; nothing calls it for
+   * profiles.
+   */
+  @InjectTransactionManager()
+  protected async updateProfilesInTransaction_(
+    data: any,
+    @MedusaContext() sharedContext: Context = {}
+  ): Promise<any> {
+    const ids = profileIdsNamingState(data)
+    if (ids.length) {
+      const manager = managerOf(sharedContext)
+      await manager.execute(`LOCK TABLE "cottage_food_profile" IN ROW EXCLUSIVE MODE`, [], "all")
+      await manager.execute(
+        `SELECT "id" FROM "cottage_food_profile" WHERE "id" IN (${ids.map(() => "?").join(", ")}) ORDER BY "id" FOR UPDATE`,
+        ids,
+        "all"
+      )
+    }
+    return this.persistProfiles_("update", data, [sharedContext])
+  }
+
+  /**
+   * The one path to the generated persistence for profiles. Named so a spec
+   * can shadow exactly this and see what the two methods above hand it, on the
+   * real prototype.
+   */
+  private persistProfiles_(op: "create" | "update", data: any, rest: any[]): Promise<any> {
+    return op === "create"
+      ? super.createCottageFoodProfiles(data, ...rest)
+      : super.updateCottageFoodProfiles(data, ...rest)
+  }
+
+  /**
+   * Bring every profile's `jurisdiction_code` to what its `state_code` reads
+   * as: the rows that were saved before the column existed, and any row whose
+   * code was written around this service. For the operator's script
+   * (`src/scripts/backfill-cottage-food-jurisdiction.ts`); the migration that
+   * adds the column writes no row.
+   *
+   * A dry run unless `apply`: it reads, plans and returns, and never reaches
+   * the writer. With `apply`, each planned row is written by its own
+   * statement, in its own short transaction, so no seller's save waits on this
+   * for longer than one row's update, and a run that stops partway has done
+   * nothing a second run has to undo. The write sets `jurisdiction_code` and
+   * nothing else (not `state_code`, not `updated_at`: the seller did not edit
+   * anything), and only while the row still holds the state and code that were
+   * read; a row a seller saved in between is left as they left it and reported
+   * as skipped. Soft-deleted rows are included, so one restored later comes
+   * back with its code. A second run plans nothing.
+   */
+  async backfillJurisdictionCodes(opts: { apply: boolean }): Promise<JurisdictionBackfillSummary> {
+    const plan = planJurisdictionBackfill(await this.readProfileJurisdictions_())
+    const summary: JurisdictionBackfillSummary = {
+      apply: opts.apply,
+      scanned: plan.scanned,
+      unchanged: plan.unchanged,
+      written: [],
+      would_write: [],
+      skipped: [],
+      unparseable: plan.unparseable,
+    }
+    if (!opts.apply) {
+      summary.would_write = plan.changes
+      return summary
+    }
+    for (const change of plan.changes) {
+      if (await this.writeJurisdictionCode_(change)) summary.written.push(change)
+      else summary.skipped.push(change)
+    }
+    return summary
+  }
+
+  /** Every profile row's id, seller, state and code, soft-deleted rows included, in id order. */
+  @InjectTransactionManager()
+  protected async readProfileJurisdictions_(
+    @MedusaContext() sharedContext: Context = {}
+  ): Promise<ProfileJurisdictionRow[]> {
+    const rows = await managerOf(sharedContext).execute(
+      `SELECT "id", "seller_id", "state_code", "jurisdiction_code" FROM "cottage_food_profile" ORDER BY "id"`,
+      [],
+      "all"
+    )
+    return rows as ProfileJurisdictionRow[]
+  }
+
+  /**
+   * Set one row's code, if the row still holds the state and the code the
+   * plan was made from. True when it was written.
+   */
+  @InjectTransactionManager()
+  protected async writeJurisdictionCode_(
+    change: JurisdictionCodeChange,
+    @MedusaContext() sharedContext: Context = {}
+  ): Promise<boolean> {
+    const written = await managerOf(sharedContext).execute(
+      `UPDATE "cottage_food_profile"
+          SET "jurisdiction_code" = ?
+        WHERE "id" = ?
+          AND "state_code" IS NOT DISTINCT FROM ?
+          AND "jurisdiction_code" IS NOT DISTINCT FROM ?
+    RETURNING "id"`,
+      [change.to, change.id, change.state_code, change.from],
+      "all"
+    )
+    return written.length === 1
   }
 
   /**
