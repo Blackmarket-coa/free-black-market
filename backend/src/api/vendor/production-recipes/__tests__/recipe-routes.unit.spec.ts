@@ -5,7 +5,7 @@ import { makeBreakdownService } from "../../../../modules/payout-breakdown/__tes
 import { computeFeeFirstSplit } from "../../../../modules/payout-breakdown/fee-first"
 import { PRODUCTION_COSTING_MODULE } from "../../../../modules/production-costing"
 import { pricingAssumptions } from "../../../../modules/production-costing/recipe-costing"
-import ProductionCostingModuleService from "../../../../modules/production-costing/service"
+import ProductionCostingModuleService, { RECIPE_LOCK_TIMEOUT_MS } from "../../../../modules/production-costing/service"
 import { TENANCY_MODULE } from "../../../../modules/tenancy"
 import { VENDOR_PLAN_MODULE } from "../../../../modules/vendor-plan"
 import { PHASE0_FEATURE_FLAGS } from "../../../../shared/feature-flags"
@@ -68,7 +68,13 @@ function makeWorld(opts: Parameters<typeof makeBreakdownService>[0] & { planCode
   const recipes: Row[] = []
   const lines: Row[] = []
   let n = 0
-  const calls = { recipeFilters: [] as Record<string, unknown>[], locks: [] as { sql: string; params: unknown[] }[] }
+  const calls = {
+    recipeFilters: [] as Record<string, unknown>[],
+    locks: [] as { sql: string; params: unknown[] }[],
+    settings: [] as string[],
+  }
+  /** Set to make the row lock time out, as Postgres does past lock_timeout. */
+  const lockState = { timesOut: false }
 
   const costing = Object.create(ProductionCostingModuleService.prototype) as Record<string, unknown>
   // The transaction decorator asks the service's repository for one. Its
@@ -76,9 +82,17 @@ function makeWorld(opts: Parameters<typeof makeBreakdownService>[0] & { planCode
   // recipe row lock, from the same rows, by the parameters it is given.
   const manager = {
     execute: async (sql: string, params: unknown[]) => {
+      if (/^SET LOCAL lock_timeout = '\d+ms'$/.test(sql)) {
+        calls.settings.push(sql)
+        return []
+      }
       calls.locks.push({ sql, params })
       if (!/FROM "production_recipe"\s+WHERE "id" = \? AND "seller_id" = \? AND "deleted_at" IS NULL\s+FOR UPDATE/.test(sql)) {
         throw new Error(`unexpected statement: ${sql}`)
+      }
+      if (lockState.timesOut) {
+        // What the driver hands on (MikroORM's DriverException copies pg's fields).
+        throw Object.assign(new Error("SELECT ... FOR UPDATE - canceling statement due to lock timeout"), { code: "55P03" })
       }
       const [id, sellerId] = params
       return recipes.filter((r) => r.id === id && r.seller_id === sellerId).map((r) => ({ id: r.id, seller_id: r.seller_id }))
@@ -182,7 +196,7 @@ function makeWorld(opts: Parameters<typeof makeBreakdownService>[0] & { planCode
     return { status: res.statusCode, body: res.body }
   }
 
-  return { call, recipes, lines, calls, manager, service: costing as unknown as ProductionCostingModuleService }
+  return { call, recipes, lines, calls, manager, lockState, service: costing as unknown as ProductionCostingModuleService }
 }
 
 const COOKIE_LINES = [
@@ -527,6 +541,23 @@ describe("the service refuses another store by itself, whatever a route did firs
     expect(await service.retrieveRecipeForSeller(STORE_B, id)).toBeNull()
     expect(await service.deleteRecipeForSeller(STORE_B, id)).toBe(false)
     expect(await service.retrieveRecipeForSeller(STORE_A, id)).not.toBeNull()
+  })
+
+  it("a write that gives up waiting for the recipe's lock answers 409 and saves nothing; the wait is bounded in its own transaction", async () => {
+    const { call, id, recipes, lines, lockState, calls } = await bakery()
+    const before = JSON.stringify({ recipes, lines })
+    calls.settings.length = 0
+    lockState.timesOut = true
+    const conflict = { type: "conflict", message: "Production recipe is being changed by another request. Nothing was saved; try again." }
+    expect(await call(replaceLines, "mem_owner", { params: { id }, body: { lines: [] } })).toEqual({ status: 409, body: conflict })
+    expect(await call(deleteRecipe, "mem_owner", { params: { id } })).toEqual({ status: 409, body: conflict })
+    expect(JSON.stringify({ recipes, lines })).toBe(before)
+    // Each write set the bound in its own transaction before it asked for the lock.
+    expect(calls.settings).toEqual([`SET LOCAL lock_timeout = '${RECIPE_LOCK_TIMEOUT_MS}ms'`, `SET LOCAL lock_timeout = '${RECIPE_LOCK_TIMEOUT_MS}ms'`])
+    expect(RECIPE_LOCK_TIMEOUT_MS).toBe(1000)
+    // Any other failure is not a conflict.
+    lockState.timesOut = false
+    expect((await call(replaceLines, "mem_owner", { params: { id }, body: { lines: [] } })).status).toBe(200)
   })
 
   it("a lock that came back with another store's row is refused too", async () => {

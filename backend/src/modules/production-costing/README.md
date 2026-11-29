@@ -241,6 +241,14 @@ key:
   and store). Without the lock two replacements in flight each inserted their
   list and the recipe kept both, with twice the cost (measured on Postgres in
   the module integration spec). Deleting a recipe takes the same lock.
+- **A write waits at most a second for another.** The lock is taken with
+  `SET LOCAL lock_timeout = '1000ms'` (`RECIPE_LOCK_TIMEOUT_MS`); past it the
+  write changes nothing and answers 409 `conflict`. Measured on Postgres: a
+  save of 200 lines takes 150 to 180 ms, so a second save in flight goes
+  through. It does not keep a burst of one store's saves from holding up
+  another store: 40 at once still made another store's costing wait 4.9 s,
+  on the connection pool (full, 31 waiting), not on the lock or the event
+  loop (delay under 100 ms); see the constant's comment.
 
 - **Keyed by the store.** `seller_id` on a row is the store's id, read with
   `getSellerId` (`api/vendor/quests/_helpers.ts`, SD-145), so every member of

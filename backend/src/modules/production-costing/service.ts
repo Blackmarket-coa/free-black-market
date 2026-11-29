@@ -97,7 +97,56 @@ export function toCostEntryDTO<T extends CostEntryNumerics>(
 
 /** The transaction's SQL manager, as far as the recipe row lock uses it. */
 type SqlManager = {
-  execute(sql: string, params: unknown[], method: "all"): Promise<Record<string, unknown>[]>
+  execute(sql: string, params: unknown[], method: "all" | "run"): Promise<Record<string, unknown>[]>
+}
+
+/**
+ * How long a write waits for another write of the same recipe to finish
+ * before it gives up: 1 second (PL-5 review, finding 8).
+ *
+ * A write of a recipe (replace its lines, change it, delete it) holds the
+ * recipe's row lock, and a pooled database connection, until it commits.
+ * Measured on Postgres, a save of 200 lines takes 150 to 180 ms over HTTP,
+ * so a second save in flight from the same form waits about that long and
+ * goes through, and a few more queued behind it do too. Past the bound the
+ * write throws `RecipeBusyError`, its transaction rolls back having changed
+ * nothing, it gives its connection back, and the route answers 409.
+ *
+ * What it does not do: stop a burst from one store holding up another
+ * store. Measured with 40 saves of one recipe at once: at 1 s, 39 saved
+ * and 1 was refused, and another store's costing still waited 4.9 s (5.5 s
+ * before the bound); at 250 ms, 24 of the 40 were refused and the wait was
+ * still 3.0 s. In both the pool was full (10 of 10 connections in use, 21 to
+ * 31 requests waiting to acquire one) while the event loop's delay peaked
+ * under 100 ms: the wait is the connection pool, not the lock and not the
+ * event loop. A shorter bound refuses honest second saves without fixing
+ * that, so it stays at 1 s. (The ledger's locks wait 5 and 10 seconds; those
+ * guard money, and their callers retry by themselves.)
+ */
+export const RECIPE_LOCK_TIMEOUT_MS = 1000
+
+/** A write of a recipe that waited `RECIPE_LOCK_TIMEOUT_MS` for another and gave up. */
+export class RecipeBusyError extends Error {
+  readonly code = "production_recipe_busy"
+  constructor(recipeId: string) {
+    super(`Production recipe ${recipeId} is being changed by another request`)
+    this.name = "RecipeBusyError"
+  }
+}
+
+/** Whether `error` is a `RecipeBusyError` (by its code, so a second copy of this module still matches). */
+export function isRecipeBusy(error: unknown): error is RecipeBusyError {
+  return (error as { code?: unknown } | null)?.code === "production_recipe_busy"
+}
+
+/** Postgres' lock_not_available, however the driver hands it on. */
+function isLockTimeout(error: unknown): boolean {
+  const e = error as { code?: unknown; sqlState?: unknown; message?: unknown } | null
+  return (
+    e?.code === "55P03" ||
+    e?.sqlState === "55P03" ||
+    (typeof e?.message === "string" && /canceling statement due to lock timeout/.test(e.message))
+  )
 }
 
 /** What a seller may say about a recipe. `seller_id` is never among it. */
@@ -401,6 +450,11 @@ class ProductionCostingModuleService extends MedusaService({
    * row locked the second waits for the first to commit and then deletes the
    * first's lines. A delete of the recipe takes the same lock, so a replace
    * cannot leave lines behind for a recipe that has just gone.
+   *
+   * The wait is bounded (`RECIPE_LOCK_TIMEOUT_MS`, `SET LOCAL`, so it ends
+   * with the transaction and never reaches the pooled connection's next
+   * user): past it this throws `RecipeBusyError`, the transaction rolls back
+   * having changed nothing, and the route answers 409.
    */
   protected async lockOwnedRecipe_(
     sellerId: string,
@@ -410,13 +464,20 @@ class ProductionCostingModuleService extends MedusaService({
     if (typeof sellerId !== "string" || !sellerId) return false
     if (typeof recipeId !== "string" || !recipeId) return false
     const manager = sharedContext.transactionManager as unknown as SqlManager
-    const rows = await manager.execute(
-      `SELECT "id", "seller_id" FROM "production_recipe"
-        WHERE "id" = ? AND "seller_id" = ? AND "deleted_at" IS NULL
-          FOR UPDATE`,
-      [recipeId, sellerId],
-      "all"
-    )
+    await manager.execute(`SET LOCAL lock_timeout = '${RECIPE_LOCK_TIMEOUT_MS}ms'`, [], "run")
+    let rows: Record<string, unknown>[]
+    try {
+      rows = await manager.execute(
+        `SELECT "id", "seller_id" FROM "production_recipe"
+          WHERE "id" = ? AND "seller_id" = ? AND "deleted_at" IS NULL
+            FOR UPDATE`,
+        [recipeId, sellerId],
+        "all"
+      )
+    } catch (error) {
+      if (isLockTimeout(error)) throw new RecipeBusyError(recipeId)
+      throw error
+    }
     return rows.length === 1 && rows[0].id === recipeId && rows[0].seller_id === sellerId
   }
 

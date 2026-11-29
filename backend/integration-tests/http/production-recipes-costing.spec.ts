@@ -391,6 +391,27 @@ medusaIntegrationTestRunner({
         expect(storedLine).toEqual({ q: "0.0002" })
         const fineBack = (await read(seller, fineId)).data.production_recipe
         expect([fineBack.yield_qty, fineBack.spoilage_percent, fineBack.target_margin_percent, fineBack.lines[0].quantity]).toEqual([0.0002, 0.0002, 99.9999, 0.0002])
+
+        // A write that waits for another write of the same recipe gives up
+        // after RECIPE_LOCK_TIMEOUT_MS with a 409 and saves nothing (PL-5
+        // review, finding 8): here another transaction holds the row lock.
+        const held = await pg.transaction()
+        try {
+          await held.raw(`SELECT id FROM production_recipe WHERE id = ? FOR UPDATE`, [fineId])
+          const started = Date.now()
+          const blocked = await setLines(seller, fineId, [{ category: "material", label: "While held", amount_cents: 1 }])
+          const waited = Date.now() - started
+          expect([blocked.status, blocked.data]).toEqual([409, { type: "conflict", message: "Production recipe is being changed by another request. Nothing was saved; try again." }])
+          expect(waited).toBeGreaterThanOrEqual(900)
+          expect(waited).toBeLessThan(5000)
+          expect((await remove(seller, fineId)).status).toBe(409)
+          // A read takes no lock and is not held up.
+          expect((await costingOf(seller, fineId)).status).toBe(200)
+        } finally {
+          await held.commit()
+        }
+        expect((await read(seller, fineId)).data.production_recipe.lines.map((l: any) => l.label)).toEqual(["Saffron"])
+        expect((await setLines(seller, fineId, [{ category: "material", label: "After", amount_cents: 1 }])).status).toBe(200)
       })
     })
 

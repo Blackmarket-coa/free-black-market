@@ -2,6 +2,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { z } from "zod"
 import { PRODUCTION_COSTING_MODULE } from "../../../modules/production-costing"
 import type ProductionCostingModuleService from "../../../modules/production-costing/service"
+import { isRecipeBusy } from "../../../modules/production-costing/service"
 import {
   MAX_PRICING_ORDER_CENTS,
   MAX_RECIPE_LINE_CENTS,
@@ -69,6 +70,34 @@ export async function storeOf(req: MedusaRequest, res: MedusaResponse): Promise<
 /** The one answer for a recipe that is not the caller's, whatever the reason. */
 export function recipeNotFound(res: MedusaResponse): void {
   res.status(404).json({ type: "not_found", message: "Production recipe not found" })
+}
+
+/**
+ * The answer for a write that waited `RECIPE_LOCK_TIMEOUT_MS` for another
+ * write of the same recipe and gave up, having changed nothing.
+ */
+export function recipeBusy(res: MedusaResponse): void {
+  res.status(409).json({
+    type: "conflict",
+    message: "Production recipe is being changed by another request. Nothing was saved; try again.",
+  })
+}
+
+/**
+ * `write()`'s result, or `BUSY` after answering 409 when it gave up waiting
+ * for another write of the recipe. Any other error is thrown on.
+ */
+export const BUSY = Symbol("production recipe busy")
+export async function unlessBusy<T>(res: MedusaResponse, write: () => Promise<T>): Promise<T | typeof BUSY> {
+  try {
+    return await write()
+  } catch (error) {
+    if (isRecipeBusy(error)) {
+      recipeBusy(res)
+      return BUSY
+    }
+    throw error
+  }
 }
 
 function invalid(res: MedusaResponse, error: z.ZodError): void {

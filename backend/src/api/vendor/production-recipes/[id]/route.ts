@@ -1,11 +1,13 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import {
+  BUSY,
   UpdateRecipeBody,
   costingService,
   parsed,
   productLinkAllowed,
   recipeNotFound,
   storeOf,
+  unlessBusy,
 } from "../_helpers"
 
 /** GET /vendor/production-recipes/:id: one of the store's recipes, with its lines. */
@@ -40,12 +42,17 @@ export const POST = async (req: MedusaRequest, res: MedusaResponse) => {
   res.json({ production_recipe })
 }
 
-/** DELETE /vendor/production-recipes/:id: remove the recipe and its lines. */
+/**
+ * DELETE /vendor/production-recipes/:id: remove the recipe and its lines.
+ * 409 `conflict` when another write of it held it for longer than
+ * `RECIPE_LOCK_TIMEOUT_MS`; nothing was removed.
+ */
 export const DELETE = async (req: MedusaRequest, res: MedusaResponse) => {
   const sellerId = await storeOf(req, res)
   if (!sellerId) return
 
-  const deleted = await costingService(req).deleteRecipeForSeller(sellerId, req.params.id)
+  const deleted = await unlessBusy(res, () => costingService(req).deleteRecipeForSeller(sellerId, req.params.id))
+  if (deleted === BUSY) return
   if (!deleted) return recipeNotFound(res)
   res.json({ id: req.params.id, deleted: true })
 }
