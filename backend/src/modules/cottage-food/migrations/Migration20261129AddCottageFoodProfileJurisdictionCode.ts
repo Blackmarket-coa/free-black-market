@@ -37,8 +37,10 @@ import { Migration } from "@medusajs/framework/mikro-orm/migrations"
  * 200, but a first save, and any later save that names `state_code`, is
  * answered 400 (`column "jurisdiction_code" of relation
  * "cottage_food_profile" does not exist`) and writes nothing. The vendor
- * panel names `state_code` on every save, so every panel save of a
- * cottage-food profile fails until the column is there. That is the one way
+ * panel's profile page names `state_code` on every save, so every
+ * profile-page save and every first save of a cottage-food profile fails
+ * until the column is there (the launch wizard's later save names no state
+ * and still answers 201, measured in review). That is the one way
  * this phase can block a profile save. `scripts/railway-start.js` starts the
  * server even when `db:migrate` fails, so check after a deploy:
  *

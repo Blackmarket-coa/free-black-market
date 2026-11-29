@@ -93,7 +93,7 @@ decision 1: it is a reading of what the seller declared, not a rule.
   the column existed. The code is stored either way.
 - **Older rows.** The migration adds the column and writes no row. A profile
   saved before it reads null until its seller next saves it with a state named
-  (the panel names the state on every save), or until an operator runs
+  (the panel's profile page names the state on every save; the launch wizard's later saves do not), or until an operator runs
   `src/scripts/backfill-cottage-food-jurisdiction.ts` (a dry run unless given
   `apply`), which sets `jurisdiction_code` and nothing else. The dry run lists
   each seller's text beside the code it would get; read it before `apply`.
@@ -116,8 +116,10 @@ decision 1: it is a reading of what the seller declared, not a rule.
 - **The one way this can block a profile save.** The new code against a table
   the migration never reached (measured): reads still answer 200, but a first
   save, and any later save that names `state_code`, is answered 400 for the
-  missing column and writes nothing, and the panel names `state_code` on every
-  save, so every panel save fails.
+  missing column and writes nothing. The panel's profile page names `state_code`
+  on every save, so every profile-page save and every first save fails; the
+  launch wizard's later save of an existing profile names no state and still
+  answers 201 (measured in review).
   `scripts/railway-start.js` starts the server even when `db:migrate` fails, so
   after a deploy confirm the column is there
   (`SELECT 1 FROM information_schema.columns WHERE table_name = 'cottage_food_profile' AND column_name = 'jurisdiction_code';`).
