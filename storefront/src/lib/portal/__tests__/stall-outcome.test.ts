@@ -22,6 +22,7 @@ describe("after applying to open a stall", () => {
     ["the route's own 400 about the stall name", { ok: false, reason: "refused", message: said, field: "storeName" }, { tone: "error", text: said, invalid: "storeName" }],
     ["any other refusal, a 400 included", { ok: false, reason: "refused", message: said }, { tone: "error", text: said }],
     ["an outdated build", { ok: false, reason: "build_outdated", message: said }, { tone: "error", text: said, offer: "open_build" }],
+    ["not known to have been filed (the route's catch-all 400): read the page again", { ok: false, reason: "unconfirmed", message: said }, { tone: "info", text: said, refresh: true }],
     ["a case for support (403)", { ok: false, reason: "needs_support", message: said }, { tone: "error", text: said }],
     ["missing fields", { ok: false, reason: "invalid_input", message: said }, { tone: "error", text: said }],
     ["no longer suggested, because the stall is suspended", { ok: false, reason: "stall_unavailable", message: said, unavailable: "store_suspended" }, { tone: "error", text: said, detail: "Your stall isn't active right now, so its tools are closed. Contact support to find out why and what happens next.", refresh: true }],

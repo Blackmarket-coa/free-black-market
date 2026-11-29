@@ -91,6 +91,10 @@ export function applyOutcome(result: ApplyToSellResult): StallFormOutcome {
       return { tone: "error", text: result.message, ...(result.field === "storeName" ? { invalid: "storeName" as const } : {}) }
     case "build_outdated":
       return { tone: "error", text: result.message, offer: "open_build" }
+    case "unconfirmed":
+      // It may have been filed: read the page again, which shows a filed
+      // application as pending; if it was not, the form is still here.
+      return { tone: "info", text: result.message, refresh: true }
     case "needs_support":
       return { tone: "error", text: result.message }
     default:
@@ -120,12 +124,13 @@ export function stepUpOutcome(result: OpenStallToolsResult): StallFormOutcome {
 }
 
 /**
- * Where focus goes after an attempt that failed: the field to look at again,
- * or the notice that says what happened. Nowhere after a success, which the
- * notice announces as a status. Without this, focus fell to the page's body
+ * Where focus goes after an attempt that did not succeed (a refusal, or an
+ * outcome that is not known): the field to look at again, or the notice that
+ * says what happened. Nowhere after a success, which the notice announces as
+ * a status. Without this, focus fell to the page's body
  * after every failed submit (measured in review).
  */
 export function focusTargetFor(outcome: StallFormOutcome | null): "storeName" | "password" | "notice" | null {
-  if (!outcome || outcome.tone !== "error") return null
+  if (!outcome || outcome.tone === "success") return null
   return outcome.invalid ?? "notice"
 }

@@ -329,6 +329,8 @@ describe("where focus goes after an attempt", () => {
     expect(focusTargetFor(applyOutcome({ ok: false, reason: "wrong_password", message: "x" }))).toBe("password")
     expect(focusTargetFor(applyOutcome({ ok: false, reason: "refused", message: "x", field: "storeName" }))).toBe("storeName")
     expect(focusTargetFor(applyOutcome({ ok: false, reason: "needs_support", message: "x" }))).toBe("notice")
+    // An outcome that is not known is not a success either: its notice says what to do.
+    expect(focusTargetFor(applyOutcome({ ok: false, reason: "unconfirmed", message: "x" }))).toBe("notice")
     expect(focusTargetFor(applyOutcome({ ok: true, created: true, message: "x" }))).toBeNull()
   })
 

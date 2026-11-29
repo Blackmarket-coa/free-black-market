@@ -222,6 +222,14 @@ export type ApplyToSellResult =
         | "build_outdated"
         /** 403 from the filing: a case for support. */
         | "needs_support"
+        /**
+         * A 400 that is not the route's sentence about the stall name: the
+         * route's catch-all, which can answer after the application was
+         * already created (backend/src/api/shared/seller-registration.ts,
+         * read). Whether it was filed is not known: the page reads the
+         * context again, which shows a filed application as pending.
+         */
+        | "unconfirmed"
       message: string
       /**
        * The one field the member got wrong, when the backend said which:
@@ -268,7 +276,9 @@ const MESSAGES = {
   other_seller_session: "Another vendor account is signed in on this device. Sign that account out first.",
   refused_store_name:
     "Your application could not be accepted as it is. A stall name needs at least one letter (A to Z) or digit; check it and try again.",
-  not_filed: "We couldn't file your application just now. Try again in a moment.",
+  not_accepted: "Your application could not be accepted as it is. Try again, or contact support if this keeps happening.",
+  unconfirmed:
+    "We couldn't confirm your application just now. If it went through, this page shows it as waiting for an organizer; if not, try again.",
   build_outdated:
     "Your build names a kind of stall that is no longer offered. Open your build, accept it again, then apply.",
   needs_support: "We couldn't file your application for this account. Contact support and we'll sort it out.",
@@ -715,30 +725,32 @@ function applicantConflictMessage(body: unknown): string | null {
 /**
  * What a refused filing tells the member.
  *
- * - A 409: the route's own sentence (`applicantConflictMessage`), or, when it
- *   sent none a page can show, the neutral sentence.
+ * - A 409: the route refused. Its own sentence (`applicantConflictMessage`),
+ *   or, when it sent none a page can show, that it could not be accepted.
  * - A 400 whose message is the route's `STORE_NAME_NEEDS_LATIN`, word for
  *   word: the stall name has no letter or digit. This module's sentence for
  *   it, and `field: "storeName"` so the page marks that field.
- * - Any other 400: the neutral "we couldn't file that just now". The same
- *   route's catch-all answers 400 with whatever an internal error said
- *   (measured in review: a database host, a database user and a mail account
- *   reached the member that way through a filter of forbidden patterns), so
- *   a 400 says nothing about what the member typed unless it is that one
- *   sentence. Before, every 400 told the member the stall name was wrong,
- *   database failures included (the foundation's re-review).
+ * - Any other 400: `unconfirmed`, which claims nothing. The same route's
+ *   catch-all answers 400 with whatever an internal error said (measured in
+ *   review: a database host, a database user and a mail account reached the
+ *   member that way through a filter of forbidden patterns), so a 400 says
+ *   nothing about what the member typed unless it is that one sentence; and
+ *   the catch-all can answer after the application was created, so it does
+ *   not say the application failed either (the S4 review, read). Before,
+ *   every 400 told the member the stall name was wrong, database failures
+ *   included (the foundation's re-review), and then that it was not filed.
  */
 function filingRefusal(
   status: 400 | 409,
   body: unknown
-): { ok: false; reason: "refused"; message: string; field?: "storeName" } {
+): { ok: false; reason: "refused" | "unconfirmed"; message: string; field?: "storeName" } {
   if (status === 409) {
-    return { ok: false, reason: "refused", message: applicantConflictMessage(body) ?? MESSAGES.not_filed }
+    return { ok: false, reason: "refused", message: applicantConflictMessage(body) ?? MESSAGES.not_accepted }
   }
   if (isRecord(body) && body.message === STORE_NAME_NEEDS_LATIN) {
     return { ok: false, reason: "refused", message: MESSAGES.refused_store_name, field: "storeName" }
   }
-  return { ok: false, reason: "refused", message: MESSAGES.not_filed }
+  return { ok: false, reason: "unconfirmed", message: MESSAGES.unconfirmed }
 }
 
 /**
