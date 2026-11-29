@@ -1,5 +1,4 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { randomUUID } from "crypto"
 import { readFileSync } from "fs"
 import { join } from "path"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -29,6 +28,7 @@ vi.mock("../../lib/logger", () => ({
 }))
 
 import { createBackend, json, jwt } from "../../__tests__/backend"
+import { newTestPassword } from "../../__tests__/test-password"
 import { useSignUpWithEmailPass } from "../../hooks/api/auth"
 
 const backend = createBackend()
@@ -63,8 +63,7 @@ const signUp = async (
       <Probe />
     </QueryClientProvider>
   )
-  // Made up for each run: a literal here reads as a committed credential.
-  const password = `Pw-${randomUUID()}`
+  const password = newTestPassword("register")
   await hooks.signUp!.mutateAsync({
     name: "Delta Hub",
     email: "Delta@Example.com",
