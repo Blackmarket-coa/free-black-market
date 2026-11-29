@@ -1,10 +1,14 @@
 import { readFileSync, readdirSync, statSync } from "fs"
-import { join, relative, sep } from "path"
+import { join, posix, relative, sep } from "path"
 
 /**
- * `cottage_food_profile.jurisdiction_code` is information only, and in this
- * phase nothing reads it (Plates pilot, Phase 4; docs/PLATES_SC_PILOT_PLAN.md,
- * section 2: "never blocks a sale").
+ * `cottage_food_profile.jurisdiction_code` is information only (Plates pilot,
+ * Phase 4; docs/PLATES_SC_PILOT_PLAN.md, section 2: "never blocks a sale").
+ * In Phase 4 nothing read it. Phase 6 adds one reader, deliberately:
+ * `api/vendor/cottage-food/_rules.ts`, which reads it to pick the state whose
+ * rules a seller or a buyer is shown, and refuses nothing (it answers a view,
+ * never a status). The label's copy of it, `jurisdiction_code_snapshot`, is
+ * declared, added and written in the places listed below and read by nothing.
  *
  * Whole lists, not deny-lists: a later phase that reads the column, or sends
  * a profile from a new route, has to add itself here on purpose, having
@@ -28,6 +32,13 @@ function walk(dir: string): string[] {
 const rel = (file: string) => relative(SRC, file).split(sep).join("/")
 const sources = walk(SRC).map((file) => ({ name: rel(file), text: readFileSync(file, "utf8") }))
 
+/** Every module a file names, however it is written: `from "x"`, `import "x"`, `import("x")`, `require("x")`, any quote. */
+const importsOf = (file: { text: string }) =>
+  [...file.text.matchAll(/\b(?:from|import|require)\s*\(?\s*(["'`])([^"'`\n]+)\1/g)].map((m) => m[2])
+/** A relative import from `from` (a path under src) as the path under src it reaches, without the extension. */
+const resolved = (from: string, spec: string) =>
+  spec.startsWith(".") ? posix.normalize(posix.join(posix.dirname(from), spec)).replace(/\.tsx?$/, "") : spec
+
 const NAMES_COTTAGE_FOOD = /cottage[-_]?food|CottageFood|COTTAGE_FOOD/
 // Any spelling: the column (`jurisdiction_code`), a camel-case name for it, and
 // anything named after it (`deriveJurisdictionCode`, `JurisdictionCodeChange`),
@@ -46,7 +57,7 @@ describe("the profile's jurisdiction_code decides nothing", () => {
       .sort()
 
     expect(readers).toEqual([
-      // Leaves it out of a response unless FF_PLATES_V1 is on; keeps it off the body allowlist.
+      // Leaves it (and the label's snapshot of it) out of a response unless FF_PLATES_V1 is on; keeps it off the body allowlist.
       "api/vendor/cottage-food/_helpers.ts",
       // A comment: the body is not where it comes from.
       "api/vendor/cottage-food/profile/route.ts",
@@ -55,8 +66,12 @@ describe("the profile's jurisdiction_code decides nothing", () => {
       // The derivation, and the backfill's plan.
       "modules/cottage-food/jurisdiction.ts",
       "modules/cottage-food/migrations/Migration20261129AddCottageFoodProfileJurisdictionCode.ts",
+      // Phase 6: adds the label's `jurisdiction_code_snapshot` column.
+      "modules/cottage-food/migrations/Migration20261130AddCottageFoodRuleColumns.ts",
+      // Phase 6: declares the label's `jurisdiction_code_snapshot`.
+      "modules/cottage-food/models/label.ts",
       "modules/cottage-food/models/profile.ts",
-      // Derives on write; the backfill's one read and one update.
+      // Derives on write; the backfill's one read and one update; Phase 6 copies it onto a label it makes.
       "modules/cottage-food/service.ts",
       // The rule store's own column of the same name, in a seed whose rules mention cottage food. Not the profile's.
       "modules/jurisdiction-rules/seeds/us-sc-home-based-food.ts",
@@ -126,7 +141,9 @@ describe("the profile's jurisdiction_code decides nothing", () => {
       "api/vendor/cottage-food/onboarding/route.ts",
       "api/vendor/cottage-food/profile/route.ts",
     ]
-    // These pick named fields off it, and the code is not one of them.
+    // These pick named fields off it, and the code is not one of them. The
+    // two store routes and the two label routes (Phase 6) hand the row to
+    // `_rules.ts`, which reads the code; they never name it.
     const picksFields = [
       "api/store/cottage-food/producers/[handle]/disclosure/route.ts",
       "api/vendor/botanical/compliance/overview/route.ts",
@@ -148,4 +165,21 @@ describe("the profile's jurisdiction_code decides nothing", () => {
       }
     }
   })
+  it("the cottage-food module is handed its rule view and never reaches the rule store or the route that builds one (Phase 6)", () => {
+    // The plan: each service method takes a rule view as an argument instead
+    // of resolving another module. The rule store's own guard pins that the
+    // module names it only in `jurisdiction.ts` (the state table); this pins
+    // that nothing in the module reaches into the route layer, where the view
+    // is built, either.
+    const moduleFiles = sources.filter((s) => s.name.startsWith("modules/cottage-food/"))
+    expect(moduleFiles.map((s) => s.name)).toEqual(expect.arrayContaining(["modules/cottage-food/rules.ts", "modules/cottage-food/service.ts"]))
+    for (const file of moduleFiles) {
+      const reached = importsOf(file).map((spec) => resolved(file.name, spec))
+      expect(reached.filter((target) => target.startsWith("api/") || target.startsWith("modules/jurisdiction-rules") && target !== "modules/jurisdiction-rules/us-jurisdictions")).toEqual([])
+    }
+    // The pure reader imports nothing but the module's own models.
+    const rules = sources.find((s) => s.name === "modules/cottage-food/rules.ts")!
+    expect(importsOf(rules)).toEqual(["./models"])
+  })
+
 })

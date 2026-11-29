@@ -28,7 +28,26 @@ import {
   startOfWeekInZone,
   startOfPermitYearInZone,
   daysUntil,
+  calendarDateInZone,
+  calendarDaysBetween,
+  expiryDateOf,
 } from "./utils/time"
+import {
+  RULE_KEYS,
+  allergenDetailsOf,
+  allergenKeys,
+  composeLabelLines,
+  ingredientNames,
+  labelDrift,
+  missingFromLabel,
+  ruleAdvisories,
+  ruleNote,
+  ruleSnapshotOf,
+  statementForSeller,
+  takeLabelRuleSnapshot,
+  type CottageFoodRuleView,
+  type LabelFields,
+} from "./rules"
 
 /** Medusa bigNumber fields come back as numbers, strings, or BigNumber-ish objects. */
 function toNumber(value: unknown): number {
@@ -69,6 +88,18 @@ export interface RecordSaleInput {
 
 export type ExpiryStatus = "unset" | "ok" | "expiring_soon" | "expired"
 
+export interface ExpiryView {
+  status: ExpiryStatus
+  expires_at: string | null
+  days_until: number | null
+  /**
+   * The calendar date the expiry stands for (`YYYY-MM-DD`). Only when the
+   * caller passed a rule view (FF_PLATES_V1 on), where `days_until` counts
+   * calendar days from today in the seller's timezone to this date.
+   */
+  expires_on?: string | null
+}
+
 export interface MeterView {
   /** Null when the seller hasn't declared this limit — render nothing. */
   cap: number | null
@@ -92,13 +123,17 @@ export interface ComplianceSnapshot {
   }
   today: MeterView & { date: string | null }
   this_week: MeterView & { week_start: string | null }
-  permit: { status: ExpiryStatus; expires_at: string | null; days_until: number | null }
-  food_handler: { status: ExpiryStatus; expires_at: string | null; days_until: number | null }
+  permit: ExpiryView
+  food_handler: ExpiryView
   /**
    * Plain-language notes. Advisory only — nothing downstream may treat these
    * as a gate, and this service never returns a "blocked" verdict.
    */
   advisories: string[]
+  /** Only when the caller passed a rule view: the seller's state and how far FBM has read its sources. */
+  jurisdiction?: CottageFoodRuleView["jurisdiction"]
+  /** Only when the caller passed a rule view: what the sources say about the rows a seller's state may not have. */
+  rule_notes?: { annual_cap: ReturnType<typeof ruleNote>; food_handler: ReturnType<typeof ruleNote> }
 }
 
 type SqlManager = {
@@ -407,15 +442,27 @@ class CottageFoodModuleService extends MedusaService({
    *
    * Safe to call for a seller with no profile — returns an empty snapshot with
    * every meter hidden rather than throwing.
+   *
+   * `ruleView` is the seller's view of their state's rules (Plates pilot,
+   * Phase 6), passed by a caller that has built one (the vendor compliance
+   * route, with FF_PLATES_V1 on). Without it the snapshot is what it was
+   * before Phase 6, field for field. With it:
+   *  - expiry dates are read as dates: `days_until` is calendar days from
+   *    today in the seller's timezone to the date the seller entered, and the
+   *    permit is expired the day after that date, not on its eve;
+   *  - `advisories` add what the rules say about the seller's declarations;
+   *  - `jurisdiction` and `rule_notes` are added.
+   * Nothing a rule says changes a meter or refuses anything.
    */
   async getComplianceSnapshot(
     sellerId: string,
-    now: Date = new Date()
+    now: Date = new Date(),
+    ruleView?: CottageFoodRuleView
   ): Promise<ComplianceSnapshot> {
     const profile = await this.getProfileForSeller(sellerId)
 
     if (!profile) {
-      return {
+      const empty: ComplianceSnapshot = {
         has_profile: false,
         profile: null,
         operation_type: null,
@@ -431,6 +478,13 @@ class CottageFoodModuleService extends MedusaService({
         food_handler: { status: "unset", expires_at: null, days_until: null },
         advisories: [],
       }
+      if (ruleView) {
+        empty.permit.expires_on = null
+        empty.food_handler.expires_on = null
+        empty.jurisdiction = { ...ruleView.jurisdiction }
+        empty.rule_notes = { annual_cap: ruleNote(ruleView, RULE_KEYS.annualCap), food_handler: ruleNote(ruleView, RULE_KEYS.foodHandler) }
+      }
+      return empty
     }
 
     const tz = profile.timezone || "America/New_York"
@@ -489,8 +543,12 @@ class CottageFoodModuleService extends MedusaService({
       }
     }
 
-    const permit = expiryView(profile.permit_expires_at, now)
-    const foodHandler = expiryView(profile.food_handler_expires_at, now)
+    const permit = ruleView
+      ? expiryOnDate(profile.permit_expires_at, now, tz)
+      : expiryView(profile.permit_expires_at, now)
+    const foodHandler = ruleView
+      ? expiryOnDate(profile.food_handler_expires_at, now, tz)
+      : expiryView(profile.food_handler_expires_at, now)
     const tracksMeals =
       profile.operation_type === "HOME_KITCHEN" ||
       profile.operation_type === "BOTH"
@@ -518,6 +576,17 @@ class CottageFoodModuleService extends MedusaService({
     }
 
     snapshot.advisories = buildAdvisories(snapshot)
+    if (ruleView) {
+      const labels = ruleView.rules.length
+        ? ((await this.listCottageFoodLabels({ seller_id: sellerId })) as unknown as LabelFields[])
+        : []
+      snapshot.advisories.push(...ruleAdvisories(ruleView, profile, labels))
+      snapshot.jurisdiction = { ...ruleView.jurisdiction }
+      snapshot.rule_notes = {
+        annual_cap: ruleNote(ruleView, RULE_KEYS.annualCap),
+        food_handler: ruleNote(ruleView, RULE_KEYS.foodHandler),
+      }
+    }
     return snapshot
   }
 
@@ -532,17 +601,48 @@ class CottageFoodModuleService extends MedusaService({
   /**
    * Create a label, snapshotting the producer/disclosure lines off the profile
    * as they read right now.
+   *
+   * With a `ruleView` (FF_PLATES_V1 on) the snapshot also takes what the
+   * label is made under: the seller's ID and state, and the rules
+   * (`rule_snapshot`), including the reviewed statement verbatim. A draft
+   * statement is never put on a label. Nothing a rule says refuses the label.
    */
-  async createLabelForSeller(sellerId: string, data: Record<string, unknown>) {
-    const profile = await this.getProfileForSeller(sellerId)
+  async createLabelForSeller(
+    sellerId: string,
+    data: Record<string, unknown>,
+    ruleView?: CottageFoodRuleView,
+    now: Date = new Date()
+  ) {
     return this.createCottageFoodLabels({
       ...data,
       seller_id: sellerId,
+      ...(await this.labelSnapshotFields(sellerId, ruleView, now)),
+    })
+  }
+
+  /**
+   * The profile lines a label copies when it is made, and again when the
+   * seller asks for a refresh. Without a `ruleView` these are the four lines
+   * the module copied before Phase 6, and nothing else.
+   */
+  async labelSnapshotFields(
+    sellerId: string,
+    ruleView?: CottageFoodRuleView,
+    now: Date = new Date()
+  ): Promise<Record<string, unknown>> {
+    const profile = await this.getProfileForSeller(sellerId)
+    const fields: Record<string, unknown> = {
       disclosure_text_snapshot: profile?.label_disclosure_text ?? null,
       business_name_snapshot: profile?.label_business_name ?? null,
       address_snapshot: profile?.label_address ?? null,
       permit_number_snapshot: profile?.permit_number ?? null,
-    })
+    }
+    if (ruleView) {
+      fields.registration_id_snapshot = profile?.registration_id ?? null
+      fields.jurisdiction_code_snapshot = profile?.jurisdiction_code ?? null
+      fields.rule_snapshot = takeLabelRuleSnapshot(ruleView, profile ?? null, now)
+    }
+    return fields
   }
 
   /**
@@ -551,62 +651,49 @@ class CottageFoodModuleService extends MedusaService({
    * Returns the structured pieces alongside a plain-text rendering. Sections
    * the seller hasn't filled in are omitted rather than stubbed, so the output
    * never invents a disclosure sentence or a permit number.
+   *
+   * The text is composed from what is stored on the label (its fields, the
+   * profile lines and, with Phase 6, the rule snapshot it was made under),
+   * never from the rules as they stand now: a printed label keeps reading as
+   * printed, through a rule's new version or withdrawal and through the flag
+   * being switched off again. A label that could be made before Phase 6 (no
+   * snapshot, no allergen details) composes to the same text it did then.
+   *
+   * Without a `ruleView` (FF_PLATES_V1 off) the answer has the keys it had
+   * before Phase 6. With one it adds the seller's allergen details, the
+   * statement on file (a draft is offered for copying, never printed), the
+   * missing list built from the rules, and `drift`: how the rules have moved
+   * since the label was made. It reports drift; it does not rewrite the label.
    */
-  async renderLabel(labelId: string) {
+  async renderLabel(labelId: string, ruleView?: CottageFoodRuleView, now: Date = new Date()) {
     const label = await this.retrieveCottageFoodLabel(labelId)
+    const fields = label as unknown as LabelFields
+    const snapshot = ruleSnapshotOf(fields)
 
-    const ingredients = Array.isArray(label.ingredients)
-      ? (label.ingredients as Array<{ name?: string }>)
-          .map((i) => (typeof i === "string" ? i : i?.name))
-          .filter((n): n is string => Boolean(n && n.trim()))
-      : []
-
-    const allergens = Array.isArray(label.allergens)
-      ? (label.allergens as MajorAllergen[])
-          .filter((a) => a in ALLERGEN_LABELS)
-          .map((a) => ALLERGEN_LABELS[a])
-      : []
-
-    const lines: string[] = [label.product_name]
-    if (ingredients.length) {
-      lines.push(`INGREDIENTS: ${ingredients.join(", ")}.`)
-    }
-    if (allergens.length) {
-      lines.push(`CONTAINS: ${allergens.join(", ")}.`)
-    }
-    if (label.allergen_cross_contact_note) {
-      lines.push(label.allergen_cross_contact_note)
-    }
-    if (label.net_weight_text) {
-      lines.push(`NET WT ${label.net_weight_text}`)
-    }
-    if (label.business_name_snapshot) {
-      lines.push(label.business_name_snapshot)
-    }
-    if (label.address_snapshot) {
-      lines.push(label.address_snapshot)
-    }
-    if (label.permit_number_snapshot) {
-      lines.push(`Permit #${label.permit_number_snapshot}`)
-    }
-    if (label.disclosure_text_snapshot) {
-      lines.push(label.disclosure_text_snapshot)
-    }
-
+    const ingredients = ingredientNames(fields)
+    const allergens = allergenKeys(fields).map((a: MajorAllergen) => ALLERGEN_LABELS[a])
+    const text = composeLabelLines(fields, snapshot).join("\n")
     // Surface what's missing so the builder UI can prompt — as a checklist for
     // the seller, never as a validation failure.
-    const missing: string[] = []
-    if (!ingredients.length) missing.push("ingredients")
-    if (!label.net_weight_text) missing.push("net weight")
-    if (!label.business_name_snapshot) missing.push("business name")
-    if (!label.disclosure_text_snapshot) missing.push("home-kitchen disclosure")
+    const missingItems = missingFromLabel(fields, snapshot, ruleView)
+    const missing = missingItems.map((item) => item.text)
 
+    if (!ruleView) {
+      return { label, ingredients, allergens, text, missing }
+    }
+
+    const profile = await this.getProfileForSeller(label.seller_id)
     return {
       label,
       ingredients,
       allergens,
-      text: lines.join("\n"),
+      text,
       missing,
+      allergen_details: allergenDetailsOf(fields),
+      missing_items: missingItems,
+      statement: statementForSeller(ruleView, snapshot, profile?.label_disclosure_text ?? null),
+      jurisdiction: { ...ruleView.jurisdiction },
+      drift: labelDrift(fields, snapshot, ruleView, profile ?? null, now),
     }
   }
 }
@@ -635,6 +722,32 @@ function expiryView(
   const status: ExpiryStatus =
     days < 0 ? "expired" : days <= EXPIRY_WARNING_DAYS ? "expiring_soon" : "ok"
   return { status, expires_at: date.toISOString(), days_until: days }
+}
+
+/**
+ * Expiry read as a date (Plates pilot, Phase 6), for callers that pass a rule
+ * view. The stored value is the date the seller entered (a date-only value is
+ * stored at UTC midnight, `expiryDateOf`); today is the date it is now in the
+ * seller's timezone. A permit that expires on December 1 has 0 days left all
+ * of December 1, wherever the seller is, and is expired from December 2. A
+ * timezone `Intl` cannot read is read as UTC, as the meters read it; nothing
+ * here throws.
+ */
+function expiryOnDate(
+  expiresAt: Date | string | null | undefined,
+  now: Date,
+  timeZone: string
+): ExpiryView {
+  if (!expiresAt) return { status: "unset", expires_at: null, days_until: null, expires_on: null }
+  const date = new Date(expiresAt as string)
+  if (Number.isNaN(date.getTime())) {
+    return { status: "unset", expires_at: null, days_until: null, expires_on: null }
+  }
+  const expiresOn = expiryDateOf(date, timeZone)
+  const days = calendarDaysBetween(calendarDateInZone(now, timeZone), expiresOn)
+  const status: ExpiryStatus =
+    days < 0 ? "expired" : days <= EXPIRY_WARNING_DAYS ? "expiring_soon" : "ok"
+  return { status, expires_at: date.toISOString(), days_until: days, expires_on: expiresOn }
 }
 
 function formatUsd(cents: number): string {

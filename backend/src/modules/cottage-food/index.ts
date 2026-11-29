@@ -9,12 +9,15 @@ import CottageFoodModuleService from "./service"
  *
  * The module holds three things:
  *
- * 1. A **self-declared compliance profile**. FBM ships no state-law table and
- *    makes no legal determination about anyone's operation. The seller enters
- *    their own jurisdiction, permit, caps, and the exact disclosure sentence
- *    their county requires; the platform tracks against what they entered.
- *    This works in every state and county on day one and avoids FBM asserting
- *    legal facts it can't stand behind.
+ * 1. A **self-declared compliance profile**. FBM makes no legal determination
+ *    about anyone's operation. The seller enters their own jurisdiction,
+ *    permit, caps, and the exact disclosure sentence their county requires;
+ *    the platform tracks against what they entered. For a state whose rules
+ *    FBM has read from archived sources and had reviewed (South Carolina
+ *    first, Plates pilot), the vendor routes pass this module a view of those
+ *    rules (`rules.ts`), with FF_PLATES_V1 on: reviewed rules for covered
+ *    states, seller declarations everywhere else. The rules live in the
+ *    jurisdiction-rules module; this one never reads it.
  *
  * 2. A **sales ledger** feeding the meters that matter to a home producer: how
  *    much of their declared annual cap they've used, and — for people selling
@@ -40,10 +43,21 @@ export default Module(COTTAGE_FOOD_MODULE, {
 export * from "./models"
 export type {
   ComplianceSnapshot,
+  ExpiryView,
   MeterView,
   ExpiryStatus,
   RecordSaleInput,
 } from "./service"
+// Types only, like the line below: the rule reading is the vendor routes'
+// business (they build the view and pass it in), not an order subscriber's.
+export type {
+  CottageFoodRule,
+  CottageFoodRuleSource,
+  CottageFoodRuleView,
+  LabelIdentity,
+  LabelRuleSnapshot,
+  RuleCoverage,
+} from "./rules"
 // Types only, on purpose. Order subscribers import this index, and nothing
 // that can read a state into a jurisdiction is exported from it at runtime:
 // the derivation is the service's, on a profile write, and nowhere else.

@@ -63,6 +63,12 @@ const CottageFoodLabel = model.define("cottage_food_label", {
 
   /** Subset of MAJOR_ALLERGENS. */
   allergens: model.json().nullable(),
+  /**
+   * The seller's own detail per allergen, for example `{ tree_nuts: ["pecans"] }`
+   * (South Carolina's sources require the specific tree nut). Keys are
+   * MAJOR_ALLERGENS; each value is a short list of text. Plates pilot, Phase 6.
+   */
+  allergen_details: model.json().nullable(),
   /** Free text for "made in a kitchen that also handles..." style warnings. */
   allergen_cross_contact_note: model.text().nullable(),
 
@@ -71,6 +77,20 @@ const CottageFoodLabel = model.define("cottage_food_label", {
   business_name_snapshot: model.text().nullable(),
   address_snapshot: model.text().nullable(),
   permit_number_snapshot: model.text().nullable(),
+  // Plates pilot, Phase 6: the rest of what the label was made under.
+  /** The profile's `registration_id` when the label was made. */
+  registration_id_snapshot: model.text().nullable(),
+  /** The profile's state, as a code, when the label was made. */
+  jurisdiction_code_snapshot: model.text().nullable(),
+  /**
+   * The rules the label was made under (`../rules.ts` LabelRuleSnapshot):
+   * each rule's id, version and review status, the reviewed statement printed
+   * verbatim, whether a permit line prints, and which identity it prints.
+   * Null for a label made with FF_PLATES_V1 off or before Phase 6. Rendering
+   * reads this, never the rules as they stand now, and reports what has
+   * changed since; it is rewritten only when the seller asks for a refresh.
+   */
+  rule_snapshot: model.json().nullable(),
 
   /**
    * The seller confirming they've read the composed label. FBM never marks a
