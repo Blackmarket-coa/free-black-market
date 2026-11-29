@@ -17,6 +17,10 @@ coverage/
 # Production builds
 dist/
 build/
+# ...except the storefront's /user/build route, the member portal's survey
+# (storefront/src/app/[locale]/(main)/user/build/), which is source, not
+# output. Without this its page.tsx is silently left out of every commit.
+!/storefront/src/app/*/*/user/build/
 .next/
 out/
 .medusa/
