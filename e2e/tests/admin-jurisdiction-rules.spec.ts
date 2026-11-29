@@ -772,6 +772,11 @@ test.describe("admin Jurisdiction rules screens", () => {
     await nameBoth(page)
     await page.locator("#review-note").fill("note for the permit")
     await expect(markReviewed(page)).toBeEnabled()
+    // A refusal on the permit draft leaves a notice on its page.
+    api.forceReview = () => ({ status: 403, body: { type: "not_a_reviewer", message: NOT_A_REVIEWER } })
+    await markReviewed(page).click()
+    await expect(refusal(page)).toBeVisible()
+    await expect(markReviewed(page)).toBeEnabled()
 
     // Straight from the permit draft to the annual-cap draft through the tab's history, both in the cache.
     await page.evaluate(() => window.history.go(-2))
@@ -781,20 +786,29 @@ test.describe("admin Jurisdiction rules screens", () => {
     await expect(page.locator(`#confirm-${FAQ_ID}`)).toHaveValue("")
     await expect(page.locator("#review-note")).toHaveValue("")
     await expect(markReviewed(page)).toBeDisabled()
+    // Nothing of the permit's page came along: not its notice, and no claim that this text changed.
+    await expect(page.locator('[role="alert"]')).toHaveCount(0)
+    await expect(page.getByTestId("text-changed")).toHaveCount(0)
     await markReviewed(page).click({ force: true })
 
-    // And between versions of one rule by its history links.
+    // And between versions of one rule by its history links, with a withdrawal half written on one.
     await page.goto(`${ADMIN}/jurisdiction-rules/jrule_statement_v3`)
     await page.locator(`#confirm-${FS_ID}`).fill("CPD Form #2210")
+    await page.getByRole("button", { name: "Withdraw", exact: true }).click()
+    await page.locator("#withdraw-reason").fill("Reason written for version 3.")
     await page.getByRole("link", { name: "Version 2", exact: true }).click()
     await expect(page.getByText("Version 2 (this page)")).toBeVisible()
+    await expect(page.locator("#withdraw-reason")).toHaveCount(0)
+    await expect(page.getByTestId("text-changed")).toHaveCount(0)
     await page.getByRole("link", { name: "Version 3", exact: true }).click()
     await expect(page.getByText("Version 3 (this page)")).toBeVisible()
     await expect(page.locator(`#confirm-${FS_ID}`)).toHaveValue("")
+    await expect(page.locator("#withdraw-reason")).toHaveCount(0)
     await expect(markReviewed(page)).toBeDisabled()
 
     await page.waitForTimeout(500)
-    expect(api.posts()).toEqual([])
+    // One POST: the refused sign-off on the permit draft. Nothing else was sent.
+    expect(api.posts().map((p) => p.path)).toEqual(["/admin/jurisdiction-rules/jrule_permit_v1/review"])
     expect(errors).toEqual([])
     expect(api.unexpected).toEqual([])
   })

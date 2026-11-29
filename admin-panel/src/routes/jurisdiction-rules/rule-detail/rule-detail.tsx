@@ -893,8 +893,10 @@ const RulePage = ({
           </Button>
         </Container>
       )}
+      {/* Keyed by version too: a draft or a reason written for one version never stands on another. */}
       {current && open === "correct" && (
         <CorrectionPanel
+          key={rule.id}
           rule={rule}
           history={history}
           sources={sources}
@@ -903,7 +905,7 @@ const RulePage = ({
         />
       )}
       {current && open === "withdraw" && (
-        <WithdrawPanel rule={rule} onOutcome={setOutcome} onClose={() => setOpen(null)} />
+        <WithdrawPanel key={rule.id} rule={rule} onOutcome={setOutcome} onClose={() => setOpen(null)} />
       )}
 
       {/* Below the actions, where the click was, and scrolled into view. */}
