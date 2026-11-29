@@ -18,6 +18,7 @@ import {
   currentPlaceOrderRefusal,
   placeOrderRefusalFor,
   recordPlaceOrderRefusal,
+  serverPlaceOrderRefusal,
   subscribePlaceOrderRefusal,
 } from "@/lib/helpers/place-order-refusal"
 import { cardChargeMatchesCartTotal } from "@/lib/helpers/card-charge"
@@ -127,12 +128,12 @@ const completeOrder = (cart: HttpTypes.StoreCart): Promise<void> =>
 
 /** Why the last Place order on this cart was refused, while that is still about the cart on the page. */
 const usePlaceOrderRefusal = (cart: HttpTypes.StoreCart): string | null => {
-  // The same snapshot on the server, where nothing records one (only event
-  // handlers do), so a server render reads null.
+  // A server render reads none (lib/helpers/place-order-refusal.ts); the
+  // page a refused Place order sends back is rendered here, in the browser.
   const refusal = useSyncExternalStore(
     subscribePlaceOrderRefusal,
     currentPlaceOrderRefusal,
-    currentPlaceOrderRefusal
+    serverPlaceOrderRefusal
   )
   return placeOrderRefusalFor(refusal, cart)
 }

@@ -25,9 +25,15 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
  * Nothing survives from one render to the next but module state, so what the
  * second render shows is what the buyer would be left reading.
  *
- * A server render never subscribes, so what `PaymentButton` subscribes with
- * is kept (`h.stores`, through the `react` mock below) and a test calls it as
- * React would.
+ * Two things the server render cannot do on its own, stood in for through
+ * the `react` mock below:
+ *
+ * - It reads `useSyncExternalStore`'s server snapshot, which for the refusal
+ *   is always none. The page an action sends back is rendered in the
+ *   browser, which reads the store's own snapshot, so that is what the
+ *   harness reads, unless a test asks for the server's (`h.serverRead`).
+ * - It never subscribes, so what `PaymentButton` subscribes with is kept
+ *   (`h.stores`) and a test calls it as React would.
  *
  * And, as in that file, every later `useState` update is written down
  * (`h.stateUpdates`): the card button's own error is state that a server
@@ -49,6 +55,8 @@ const h = vi.hoisted(() => {
     stateUpdates: [] as unknown[],
     /** Every `useSyncExternalStore` read: what it subscribes with and what it reads. */
     stores: [] as Array<{ subscribe: (listener: () => void) => () => void; getSnapshot: () => unknown }>,
+    /** Read the server snapshot, as a server render of the page does, instead of the browser's. */
+    serverRead: false,
   }
 })
 
@@ -70,7 +78,7 @@ vi.mock("react", async (importOriginal) => {
       getServerSnapshot?: () => T
     ): T => {
       h.stores.push({ subscribe, getSnapshot })
-      return actual.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
+      return actual.useSyncExternalStore(subscribe, getSnapshot, h.serverRead ? getServerSnapshot : getSnapshot)
     },
   }
 })
@@ -145,6 +153,7 @@ beforeEach(() => {
   h.cardEntered = false
   h.stateUpdates.length = 0
   h.stores.length = 0
+  h.serverRead = false
   // Module state: what one test recorded is not another's.
   refusalStore.clearPlaceOrderRefusal()
 })
@@ -493,5 +502,17 @@ describe("the store as PaymentButton reads it", () => {
     } finally {
       vi.unstubAllEnvs()
     }
+  })
+
+  it("reads none in a server render, whatever the server's copy of the store holds", () => {
+    // Nothing records one on the server; this records one there anyway.
+    refusalStore.recordPlaceOrderRefusal(cartWith(20, []), SELLER_INACTIVE_MESSAGE)
+
+    h.serverRead = true
+    expect(checkout(cartWith(20, []))).not.toContain('data-testid="place-order-refusal"')
+
+    // The control: the browser's read of the same store.
+    h.serverRead = false
+    expect(textOf(checkout(cartWith(20, [])))).toContain(SELLER_INACTIVE_MESSAGE)
   })
 })

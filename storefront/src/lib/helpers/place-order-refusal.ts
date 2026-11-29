@@ -28,10 +28,12 @@
  * the refused attempt was made with (a new session is the buyer acting on
  * it). Pressing Place order again clears it.
  *
- * Only event handlers write it, and they run in the browser, so a server
- * render always reads null; `PaymentButton` reads the same snapshot on both
- * sides. Pure TS with no imports, so a test can hold it without a Next
- * runtime.
+ * It is read in the browser only. Only event handlers write it, and they run
+ * there; but this module is also loaded by the server, where one copy serves
+ * every request, so a server render reads `serverPlaceOrderRefusal` (always
+ * null) rather than whatever that copy holds. The page an action sends back
+ * is rendered in the browser, so it reads the refusal. Pure TS with no
+ * imports, so a test can hold it without a Next runtime.
  */
 
 /** The fields of a cart this reads; a `StoreCart` has them. */
@@ -83,9 +85,14 @@ export function clearPlaceOrderRefusal(): void {
   publish(null)
 }
 
-/** The refusal last recorded, for `useSyncExternalStore`. */
+/** The refusal last recorded: `useSyncExternalStore`'s snapshot in the browser. */
 export function currentPlaceOrderRefusal(): PlaceOrderRefusal | null {
   return refusal
+}
+
+/** A server render's snapshot: none, whatever the server's copy of this module holds. */
+export function serverPlaceOrderRefusal(): PlaceOrderRefusal | null {
+  return null
 }
 
 /** For `useSyncExternalStore`: `listener` runs whenever the refusal changes. */
