@@ -2,7 +2,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { COTTAGE_FOOD_MODULE } from "../../../../modules/cottage-food"
 import type CottageFoodModuleService from "../../../../modules/cottage-food/service"
 import { getSellerId } from "../../quests/_helpers"
-import { sanitizeProfileInput } from "../_helpers"
+import { profileForResponse, sanitizeProfileInput } from "../_helpers"
 
 interface ChecklistItem {
   key: string
@@ -85,7 +85,7 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
 
   res.json({
     needs_setup: false,
-    profile,
+    profile: profileForResponse(profile),
     checklist,
     remaining: checklist.filter((c) => !c.done).length,
   })
@@ -112,5 +112,5 @@ export const POST = async (
   await service.upsertProfileForSeller(sellerId, patch)
   const profile = await service.getProfileForSeller(sellerId)
 
-  res.status(201).json({ profile })
+  res.status(201).json({ profile: profileForResponse(profile) })
 }

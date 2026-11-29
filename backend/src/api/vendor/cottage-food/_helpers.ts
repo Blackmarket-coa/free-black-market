@@ -1,4 +1,5 @@
 import { OPERATION_TYPES, MAJOR_ALLERGENS } from "../../../modules/cottage-food"
+import { featureFlagState } from "../../../shared/feature-flags"
 
 /**
  * Field allowlists + coercion for the cottage-food vendor routes.
@@ -6,6 +7,12 @@ import { OPERATION_TYPES, MAJOR_ALLERGENS } from "../../../modules/cottage-food"
  * Kept in one place because the profile carries a seller's home address and
  * permit number — fields that should only ever be written through an explicit
  * list, never by spreading a request body onto a model.
+ *
+ * `jurisdiction_code` is on none of these lists, on purpose (Plates pilot,
+ * Phase 4): it is derived from `state_code` by the module service on the
+ * write itself (`modules/cottage-food/jurisdiction.ts`), so a request body
+ * cannot set it. The service drops a passed-in value as well; this list is
+ * the first of the two places it is kept out.
  */
 
 const TEXT_FIELDS = [
@@ -119,6 +126,24 @@ export function sanitizeProfileInput(
   }
 
   return patch
+}
+
+/**
+ * A profile row as a vendor response carries it.
+ *
+ * With `FF_PLATES_V1` off the derived `jurisdiction_code` is left out, so the
+ * profile, onboarding and compliance responses are what they were before the
+ * column existed, key for key (docs/PLATES_SC_PILOT_PLAN.md, section 2). With
+ * it on the row is sent as stored. The flag decides what is shown, nothing
+ * else: the code is derived and stored either way, and no status depends on it.
+ */
+export function profileForResponse<T extends object>(
+  profile: T | null | undefined
+): T | Omit<T, "jurisdiction_code"> | null {
+  if (!profile) return null
+  if (featureFlagState.isEnabled("PLATES_V1")) return profile
+  const { jurisdiction_code: _derived, ...rest } = profile as T & { jurisdiction_code?: unknown }
+  return rest as Omit<T, "jurisdiction_code">
 }
 
 /** Normalize the ingredient list, preserving the seller's ordering. */

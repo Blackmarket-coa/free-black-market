@@ -2,6 +2,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { COTTAGE_FOOD_MODULE } from "../../../../modules/cottage-food"
 import type CottageFoodModuleService from "../../../../modules/cottage-food/service"
 import { getSellerId } from "../../quests/_helpers"
+import { profileForResponse } from "../_helpers"
 
 /**
  * GET /vendor/cottage-food/compliance
@@ -25,5 +26,7 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
   const service = req.scope.resolve<CottageFoodModuleService>(COTTAGE_FOOD_MODULE)
   const snapshot = await service.getComplianceSnapshot(sellerId)
 
-  res.json(snapshot)
+  // The snapshot carries the whole profile row; it leaves as every other
+  // vendor response sends it. Same key, same place.
+  res.json({ ...snapshot, profile: profileForResponse(snapshot.profile) })
 }
