@@ -16,15 +16,17 @@ import HawalaLedgerModuleService from "../service"
 type Created = { account_number: string; account_type: string }
 
 function buildService() {
-  const svc = Object.create(HawalaLedgerModuleService.prototype) as HawalaLedgerModuleService & {
-    createLedgerAccounts: jest.Mock
-  }
-  svc.createLedgerAccounts = jest.fn(async (data: Created) => ({ id: "acct_1", ...data }))
-  return svc
+  const createLedgerAccounts = jest.fn(async (data: Created) => ({ id: "acct_1", ...data }))
+  const svc: HawalaLedgerModuleService = Object.create(HawalaLedgerModuleService.prototype)
+  // Assigned, not declared: the generated method's own parameter type has
+  // every column optional, which a stub taking the two fields read here
+  // does not satisfy.
+  Object.assign(svc, { createLedgerAccounts })
+  return { svc, createLedgerAccounts }
 }
 
-async function numberFor(svc: ReturnType<typeof buildService>, accountType: string): Promise<string> {
-  const made = (await svc.createAccount({ account_type: accountType })) as unknown as Created
+async function numberFor(accountType: string, built = buildService()): Promise<string> {
+  const made = (await built.svc.createAccount({ account_type: accountType })) as unknown as Created
   return made.account_number
 }
 
@@ -49,19 +51,19 @@ describe("ledger account numbers", () => {
 
   it.each(Object.entries(PREFIXES))("%s gets the prefix %s, the time and a four-character tail", async (accountType, prefix) => {
     jest.spyOn(Date, "now").mockReturnValue(1_800_000_000_000)
-    const number = await numberFor(buildService(), accountType)
+    const number = await numberFor(accountType)
     expect(number).toMatch(new RegExp(`^${prefix}-${(1_800_000_000_000).toString(36).toUpperCase()}-[0-9A-Z]{4}$`))
   })
 
   it("an account type with no prefix of its own gets GEN", async () => {
-    expect(await numberFor(buildService(), "SOMETHING_NEW")).toMatch(/^GEN-[0-9A-Z]+-[0-9A-Z]{4}$/)
+    expect(await numberFor("SOMETHING_NEW")).toMatch(/^GEN-[0-9A-Z]+-[0-9A-Z]{4}$/)
   })
 
   it("the number reaches createLedgerAccounts unchanged, with the type and the USD default", async () => {
-    const svc = buildService()
-    const number = await numberFor(svc, "ESCROW")
-    expect(svc.createLedgerAccounts).toHaveBeenCalledTimes(1)
-    expect(svc.createLedgerAccounts.mock.calls[0][0]).toMatchObject({
+    const built = buildService()
+    const number = await numberFor("ESCROW", built)
+    expect(built.createLedgerAccounts).toHaveBeenCalledTimes(1)
+    expect(built.createLedgerAccounts.mock.calls[0][0]).toMatchObject({
       account_number: number,
       account_type: "ESCROW",
       currency_code: "USD",
@@ -73,9 +75,9 @@ describe("ledger account numbers", () => {
     // every number in one millisecond identical.
     const mathRandom = jest.spyOn(Math, "random").mockReturnValue(0.5)
     jest.spyOn(Date, "now").mockReturnValue(1_800_000_000_000)
-    const svc = buildService()
+    const built = buildService()
     const numbers = new Set<string>()
-    for (let i = 0; i < 50; i++) numbers.add(await numberFor(svc, "USER_WALLET"))
+    for (let i = 0; i < 50; i++) numbers.add(await numberFor("USER_WALLET", built))
     expect(mathRandom).not.toHaveBeenCalled()
     // 50 draws from 36^4 = 1,679,616 tails: all the same only if the tail is
     // not random at all.
@@ -84,11 +86,11 @@ describe("ledger account numbers", () => {
 
   it("the tail is always four characters and spreads over the space, in one millisecond", async () => {
     jest.spyOn(Date, "now").mockReturnValue(1_800_000_000_000)
-    const svc = buildService()
+    const built = buildService()
     const tails = new Set<string>()
     const DRAWS = 2000
     for (let i = 0; i < DRAWS; i++) {
-      const number = await numberFor(svc, "SELLER_EARNINGS")
+      const number = await numberFor("SELLER_EARNINGS", built)
       const tail = number.split("-")[2]
       expect(tail).toMatch(/^[0-9A-Z]{4}$/)
       tails.add(tail)
