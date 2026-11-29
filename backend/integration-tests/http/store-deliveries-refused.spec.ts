@@ -487,7 +487,7 @@ medusaIntegrationTestRunner({
         expect(delivery).toEqual({ id: expect.any(String), delivery_status: "pending" })
 
         const refused = await runner(handleDeliveryWorkflowId, { delivery_id: delivery.id })
-        const encoded = await runner(handleDeliveryWorkflowId.replace("-", "%2D"), { delivery_id: delivery.id })
+        const encoded = await runner(handleDeliveryWorkflowId.replace(/-/g, "%2D"), { delivery_id: delivery.id })
         await acceptAndClaim(made.cart.id, staff)
 
         // The delivery the runner made stays; nothing else does.
