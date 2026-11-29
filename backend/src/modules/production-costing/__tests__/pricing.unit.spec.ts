@@ -573,9 +573,47 @@ describe("minimumPriceForMarginCents is the true minimum", () => {
       expect(Date.now() - started).toBeLessThan(5000)
       expect(referenceMeets(1_000_000, 1, 1, 999_999, free)).toBe(true)
       expect(referenceMeets(999_999, 1, 1, 999_999, free)).toBe(false)
-      expect(PRICE_SEARCH_MAX_STEPS).toBe(50_000)
-      // One step easier and it is found.
-      expect(search(1, 99.99, free)).toEqual({ price_cents: 10_000, reason: null })
+      expect(PRICE_SEARCH_MAX_STEPS).toBe(5000)
+      // 99.99% first holds at 10,000: also beyond 5,000 tries, and not
+      // called impossible either.
+      expect(search(1, 99.99, free)).toEqual({ price_cents: null, reason: "not_found_within_search_limit" })
+      expect(referenceMeets(10_000, 1, 1, 999_900, free)).toBe(true)
+      // A tenth of a point easier and it is found.
+      expect(search(1, 99.9, free)).toEqual({ price_cents: 1000, reason: null })
+    })
+
+    it("runs out of tries only within 0.041 of a point of the fee ceiling: further off, a price or a proof", () => {
+      // The window the scan must cover is about 2 x slack / (d x u) prices,
+      // d the distance to the ceiling as a fraction; with slack at most 1.01
+      // that fits in PRICE_SEARCH_MAX_STEPS once d >= 2 x 1.01 / (steps - 2).
+      const rng = seeded(0x5ea7c4)
+      const bound = (2 * 1.01) / (PRICE_SEARCH_MAX_STEPS - 2)
+      expect(bound * 100).toBeLessThan(0.041)
+      const ranOut: unknown[] = []
+      let nearCeilingRanOut = 0
+      for (let i = 0; i < 4000; i++) {
+        const fees: PricingFees = {
+          model: rng.pick(["fee_first", "absorbed"] as const),
+          commission_percent: rng.pick([0, 2.5, 3, 7.5, 12.5, rng.int(0, 300_000) / 10_000]),
+          processing_percent: rng.pick([0, 2.9, 3.5, rng.int(0, 60_000) / 10_000]),
+          processing_fixed_cents: rng.pick([0, 30, rng.int(0, 90)]),
+        }
+        const ceiling = Math.floor(feeCeilingMarginPercent(fees) * 10_000)
+        const units = rng.pick([1, 1, 2, 6, rng.int(1, 40)])
+        const unitCost = rng.pick([0, 1, 2, 100, rng.int(0, 5000)])
+        // At least 0.041 of a point under the ceiling, and at most 3 points.
+        const under = rng.int(410, 30_000)
+        const marginScaled = ceiling - under
+        if (marginScaled < 0) continue
+        const got = minimumPriceForMarginCents({ cost_per_sold_unit_cents: unitCost, units_per_order: units, margin_percent: marginScaled / 10_000, fees })
+        if (got.reason === "not_found_within_search_limit") ranOut.push({ i, fees, units, unitCost, marginScaled, ceiling })
+        // And right at the ceiling, where it may run out:
+        const near = minimumPriceForMarginCents({ cost_per_sold_unit_cents: unitCost, units_per_order: 1, margin_percent: (ceiling - 1) / 10_000, fees })
+        if (near.reason === "not_found_within_search_limit") nearCeilingRanOut++
+      }
+      expect(ranOut).toEqual([])
+      // The check says something only if the limit is reached right under it.
+      expect(nearCeilingRanOut).toBeGreaterThan(500)
     })
 
     it("never returns a price that fails the test, whatever the reason given", () => {

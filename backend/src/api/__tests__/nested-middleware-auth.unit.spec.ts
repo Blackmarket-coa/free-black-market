@@ -782,7 +782,9 @@ describe("rate limiters: present where declared, with the declared budgets", () 
     // 27th and 28th: storePortalRateLimiter, "store-portal", and
     // storePortalApplyRateLimiter, "store-portal-apply" (the unified portal;
     // the /store/portal describe below).
-    expect(prefixes.length).toBe(28)
+    // 29th: vendorProductionRecipesRateLimiter, "vendor-production-recipes",
+    // keyed per store (vendor-store-rate-limit.unit.spec.ts; PL-5 review).
+    expect(prefixes.length).toBe(29)
     expect(prefixes).not.toContain(undefined)
     expect(new Set(prefixes).size).toBe(prefixes.length)
   })

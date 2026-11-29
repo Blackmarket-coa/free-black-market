@@ -141,6 +141,8 @@ describe("plan gate coverage", () => {
     expect(gates(recipes)).toEqual(gates(costs))
     // No method on the matcher: every verb of every recipe route is gated.
     expect(recipes).not.toContain("method:")
+    // And limited per store, after the gates (PL-5 review, finding 3).
+    expect(recipes).toMatch(/requirePlanFeature\("vendor\.production_ledger"\),\s*vendorProductionRecipesRateLimiter,\s*\]/)
 
     for (const key of UNIVERSAL_FEATURE_KEYS) {
       expect(registeredFeatureKeys()).toContain(key)

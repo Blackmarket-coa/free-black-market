@@ -30,6 +30,7 @@ import {
   strictAuthRateLimiter,
   supplierWebhookRateLimiter,
   trustProxyMiddleware,
+  vendorProductionRecipesRateLimiter,
   vendorRegistrationRateLimiter,
   wholesaleApplicationRateLimiter,
 } from "../shared/rate-limiter";
@@ -1482,12 +1483,15 @@ export default defineMiddlewares({
     },
     // Recipe costing (Plates Phase 5, PL-5): the same kill switch and the
     // same plan key as batch costing, so the two go on and off together.
+    // Then a budget per store (60 a minute, every route and verb): a costing
+    // is CPU-bound in its price search (PL-5 review, finding 3).
     {
       matcher: "/vendor/production-recipes*",
       middlewares: [
         authenticate("seller", "bearer"),
         requireFeatureFlagMiddleware("PRODUCTION_COSTING_V1"),
         requirePlanFeature("vendor.production_ledger"),
+        vendorProductionRecipesRateLimiter,
       ],
     },
     {

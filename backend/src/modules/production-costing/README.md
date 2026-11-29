@@ -101,8 +101,12 @@ order of *S* cents, it is the smallest whole-cent price *P* (from 1 cent) with
   reason, never a number: `margin_out_of_range`, `margin_above_fee_ceiling`
   (proven: the percentage fees alone take more than is left),
   `price_above_maximum` (an order would pass $10,000,000) or
-  `not_found_within_search_limit` (a target within about 0.004 of a
-  percentage point of the fee ceiling; 50,000 prices were tried).
+  `not_found_within_search_limit` (5,000 prices were tried; only a target
+  within about 0.041 of a percentage point of the fee ceiling can run out,
+  and its price, if there is one, is thousands of times the cost). The bound
+  was 50,000 until the PL-5 review: measured over HTTP, the worst request a
+  seller could compose took 89 ms against 27 for a normal one; at 5,000 it
+  takes 40 against 31 (`PRICE_SEARCH_MAX_STEPS`).
 
 ### Which way each figure rounds
 
@@ -182,6 +186,15 @@ key:
 | `POST /:id/lines` | Replace every line with the list sent, in one transaction. |
 | `GET /:id/costing[?target_margin_percent=&spoilage_percent=&fulfilment_cents_per_unit=&units_per_order=&price_cents=]` | Costs, break-even prices, the price at the target margin and at 20/30/40/50%, what each pays per order and per unit, `amount_major` for creating a product, `fee_context` and `assumptions[]`. The query tries other inputs for one answer and saves nothing. |
 
+- **Limited per store.** 60 requests a minute per store, over every route and
+  verb under `/vendor/production-recipes`, keyed by the store the request acts
+  for (every member of a store shares it), never by IP
+  (`vendorProductionRecipesRateLimiter`); past it, 429
+  `rate_limit_exceeded` with `Retry-After`. Measured on Postgres: 50 of the
+  worst costing requests from one store at once took 2.0 s (5.2 s before the
+  search was bounded); another store's request waited up to 1.7 s behind
+  them, on the connection pool (10 of 10 in use, 15 waiting), not on the
+  event loop (its delay peaked at 44 ms).
 - **Private to the store.** A recipe holds a seller's costs. One that is not
   the caller's store's is 404 on every verb, the same as one that does not
   exist, and no route answers one store's recipe or anything worked out from

@@ -209,13 +209,26 @@ export const MAX_PRICING_ORDER_CENTS = 1_000_000_000
 export const MAX_UNITS_PER_ORDER = 10_000
 
 /**
- * How many prices the search will try before it stops and says so. Reached
- * only by a target within about 0.004 of a percentage point of what the fees
- * leave (see `minimumPriceForMarginCents`), where the answer, if there is
- * one, is tens of thousands of times the cost; a real recipe is found within
- * a few dozen tries.
+ * How many prices the search will try before it stops and says so.
+ *
+ * Chosen by time (PL-5 review round, measured over HTTP on Postgres in the
+ * test runner): at 50,000 the worst costing request a seller can compose,
+ * a target 0.0001 of a point under the fee ceiling, took 89 ms (median; up
+ * to 149) against 27 for a normal one. At 5,000 it took 36 (up to 50)
+ * against 32; at 10,000, 61 (up to 65). The routes are rate limited per
+ * store as well (`vendorProductionRecipesRateLimiter`).
+ *
+ * What it costs: the scan's window is about 2 x slack / (d x u) prices (see
+ * `minimumPriceForMarginCents`), so it can run out only for a target within
+ * 2 x 1.01 / 4,998, about 0.041 of a percentage point, of what the fees
+ * leave (94.187% at the default fees, 97% absorbed at 3%), one unit to an
+ * order; less with more units. Such a target answers
+ * `not_found_within_search_limit` where a price may exist, and that price
+ * is thousands of times the cost (a 100 cent cost at 94.18% floors at
+ * $18,350.86). Every target further from the ceiling gets its price, or a
+ * proof that there is none. A real recipe is found within a few dozen tries.
  */
-export const PRICE_SEARCH_MAX_STEPS = 50_000
+export const PRICE_SEARCH_MAX_STEPS = 5000
 
 /** One ten-thousandth of a percent, the precision `fee-first.ts` keeps rates to. */
 const RATE_SCALE = 10_000
@@ -272,13 +285,49 @@ export function exactDecimal(value: unknown): { digits: bigint; scale: number } 
  * is 7, where a float ceil of 100 x 0.07 = 7.000000000000001 gives 8.
  */
 export function ceilPercentOfCents(amountCents: number, percent: number): number {
-  const rate = exactDecimal(percent)
-  if (!Number.isSafeInteger(amountCents) || amountCents < 0 || rate === null || rate.digits < BigInt(0)) {
+  const rate = percentFraction(percent)
+  if (!Number.isSafeInteger(amountCents) || amountCents < 0 || rate === null) {
     throw new RangeError(`costing: cannot take ${percent}% of ${amountCents} cents`)
   }
-  const numerator = BigInt(amountCents) * rate.digits
+  // In plain integers while every figure is exact (a rate of up to 4
+  // decimals on an order up to the maximum); in BigInt beyond that.
+  if (rate.numerator !== null && rate.denominator !== null) {
+    const numerator = amountCents * rate.numerator
+    if (Number.isSafeInteger(numerator + rate.denominator)) {
+      return floorDiv(numerator + rate.denominator - 1, rate.denominator)
+    }
+  }
+  const numerator = BigInt(amountCents) * rate.big.numerator
+  return Number((numerator + rate.big.denominator - BigInt(1)) / rate.big.denominator)
+}
+
+type PercentFraction = {
+  /** percent / 100 as numerator / denominator, in BigInt. */
+  big: { numerator: bigint; denominator: bigint }
+  /** The same as plain numbers, or null when they are not exact. */
+  numerator: number | null
+  denominator: number | null
+}
+
+/** The last rate read: a price search applies one rate tens of thousands of times. */
+let lastPercent: number | null = null
+let lastFraction: PercentFraction | null = null
+
+/** `percent` / 100 as an exact fraction, or null when it is not a percentage in 0..100. */
+function percentFraction(percent: number): PercentFraction | null {
+  if (percent === lastPercent && lastFraction !== null) return lastFraction
+  const rate = exactDecimal(percent)
+  if (rate === null || rate.digits < BigInt(0) || percent > 100) return null
+  const numerator = rate.digits
   const denominator = BigInt(100) * BigInt(10) ** BigInt(rate.scale)
-  return Number((numerator + denominator - BigInt(1)) / denominator)
+  const fraction: PercentFraction = {
+    big: { numerator, denominator },
+    numerator: numerator <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(numerator) : null,
+    denominator: denominator <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(denominator) : null,
+  }
+  lastPercent = percent
+  lastFraction = fraction
+  return fraction
 }
 
 /**
