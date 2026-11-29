@@ -240,7 +240,10 @@ key:
   locks the recipe's row (`lockOwnedRecipe_`, `SELECT ... FOR UPDATE` by id
   and store). Without the lock two replacements in flight each inserted their
   list and the recipe kept both, with twice the cost (measured on Postgres in
-  the module integration spec). Deleting a recipe takes the same lock.
+  the module integration spec). Deleting a recipe, and changing it, take the
+  same lock, so an update racing a delete answers 200 or the contract's 404,
+  never Medusa's own `ProductionRecipe with id "…" not found` (4 of 12 races
+  did before the PL-5 review).
 - **A write waits at most a second for another.** The lock is taken with
   `SET LOCAL lock_timeout = '1000ms'` (`RECIPE_LOCK_TIMEOUT_MS`); past it the
   write changes nothing and answers 409 `conflict`. Measured on Postgres: a
@@ -262,6 +265,27 @@ key:
   be fractional. A new route that answers a cost entry must use the same
   function (`api/vendor/production-costs/__tests__/production-routes.unit.spec.ts`
   lists the routes that do).
+
+### Errors the recipe routes answer
+
+What a client of `/vendor/production-recipes*` must handle. The first six
+come from gates before any handler runs (Mercur's vendor gate, then the
+matcher's flag, plan and rate limit); the order between Mercur's
+store-status 403 and the matcher's gates was not measured. Match on the
+status and `type` (or `code`), never on `message`.
+
+| Status | When | Body |
+|---|---|---|
+| 401 | No seller token, or the member's store is not live | `{ message: "Unauthorized" }` (Mercur's gate, or the handler's) |
+| 404 | `FF_PRODUCTION_COSTING_V1` is not `true` | `{ type: "feature_disabled", message }` |
+| 402 | The store's plan lacks `vendor.production_ledger` (every plan has it today; an unknown plan code does not) | `{ type: "plan_upgrade_required", code: "plan_upgrade_required", message, required_feature, current_plan, upgrade_url }` |
+| 503 | The plan could not be read | `{ type: "plan_check_unavailable", code: "plan_check_unavailable", message }` |
+| 403 | A write (POST, DELETE) by a store that is not `ACTIVE` (suspended or inactive); reads still answer | `{ message: "Operation not allowed for current store status" }` (Mercur's `storeActiveGuard`); `{ message: "Seller not found for current user" }` when the store cannot be found |
+| 429 | More than 60 requests in a minute from one store | `{ message, type: "rate_limit_exceeded", retry_after }`, and `Retry-After` |
+| 404 | The recipe is not the caller's store's, does not exist, or was deleted while the request ran | `{ type: "not_found", message: "Production recipe not found" }` |
+| 400 | A body or costing query the schemas refuse (an unknown field, `seller_id` included; a value out of its bounds; a NUL character in any text) | `{ type: "invalid_data", message, issues: [{ path, message }] }` |
+| 403 | `product_id` is not a product of the store (or does not exist) | `{ type: "not_allowed", message: "product_id is not a product of your store" }` |
+| 409 | A write waited `RECIPE_LOCK_TIMEOUT_MS` (1 s) for another write of the same recipe; nothing was saved | `{ type: "conflict", message }` |
 
 ## Access
 

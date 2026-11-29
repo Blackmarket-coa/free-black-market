@@ -1,4 +1,5 @@
 import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
+import { MedusaError } from "@medusajs/framework/utils"
 import {
   BUSY,
   UpdateRecipeBody,
@@ -23,6 +24,10 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
 /**
  * POST /vendor/production-recipes/:id: change the fields sent, and only
  * those. (POST and not PATCH: the panel's client sends GET, POST and DELETE.)
+ *
+ * A recipe deleted while this runs is the contract's 404, never Medusa's own
+ * not-found message; another write of it that holds it past
+ * `RECIPE_LOCK_TIMEOUT_MS` is 409, and nothing is changed.
  */
 export const POST = async (req: MedusaRequest, res: MedusaResponse) => {
   const sellerId = await storeOf(req, res)
@@ -37,7 +42,19 @@ export const POST = async (req: MedusaRequest, res: MedusaResponse) => {
   if (!body) return
   if (!(await productLinkAllowed(req, res, sellerId, body.product_id))) return
 
-  const production_recipe = await service.updateRecipeForSeller(sellerId, req.params.id, body)
+  let production_recipe
+  try {
+    production_recipe = await unlessBusy(res, () => service.updateRecipeForSeller(sellerId, req.params.id, body))
+  } catch (error) {
+    // The service takes the recipe's lock before it writes, so a delete can
+    // no longer slip between the check and the write; should Medusa's own
+    // not-found still reach here, it is answered in the contract's words.
+    if (MedusaError.isMedusaError(error) && (error as MedusaError).type === MedusaError.Types.NOT_FOUND) {
+      return recipeNotFound(res)
+    }
+    throw error
+  }
+  if (production_recipe === BUSY) return
   if (!production_recipe) return recipeNotFound(res)
   res.json({ production_recipe })
 }

@@ -184,6 +184,11 @@ export interface RecipeLineInput {
 
 export type RecipeWithLinesDTO = RecipeDTO & { lines: RecipeLineDTO[] }
 
+/** A store or recipe id that can name a row: a non-empty string with no NUL in it. */
+function usableId(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && !id.includes("\u0000")
+}
+
 /** A stored number that may be null: null stays null, never 0. */
 function numberOrNull(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null
@@ -422,9 +427,9 @@ class ProductionCostingModuleService extends MedusaService({
     sharedContext?: Context
   ): Promise<Record<string, unknown> | null> {
     // An empty id would drop out of the filter and match the store's first
-    // recipe; an empty store would match every store's.
-    if (typeof sellerId !== "string" || !sellerId) return null
-    if (typeof recipeId !== "string" || !recipeId) return null
+    // recipe; an empty store would match every store's. An id with a NUL in
+    // it is no recipe's, and Postgres refuses the text (a 500, not a 404).
+    if (!usableId(sellerId) || !usableId(recipeId)) return null
     const rows = await this.listProductionRecipes(
       { id: recipeId, seller_id: sellerId },
       { take: 1 },
@@ -461,8 +466,7 @@ class ProductionCostingModuleService extends MedusaService({
     recipeId: string,
     sharedContext: Context
   ): Promise<boolean> {
-    if (typeof sellerId !== "string" || !sellerId) return false
-    if (typeof recipeId !== "string" || !recipeId) return false
+    if (!usableId(sellerId) || !usableId(recipeId)) return false
     const manager = sharedContext.transactionManager as unknown as SqlManager
     await manager.execute(`SET LOCAL lock_timeout = '${RECIPE_LOCK_TIMEOUT_MS}ms'`, [], "run")
     let rows: Record<string, unknown>[]
@@ -542,15 +546,34 @@ class ProductionCostingModuleService extends MedusaService({
 
   /**
    * Change the fields given, and only those, on one of the store's recipes.
-   * Null when it is not the store's. The store itself cannot be changed.
+   * Null when it is not the store's, or is gone by the time the change is
+   * made. The store itself cannot be changed.
+   *
+   * In one transaction holding the recipe's row lock (`lockOwnedRecipe_`),
+   * as a delete does. Without it, a delete that committed between the
+   * ownership check and the write made Medusa's update throw its own
+   * `ProductionRecipe with id "…" not found`, which the route answered in
+   * place of the contract's 404 (4 of 12 races, measured on Postgres in the
+   * PL-5 review). Now one waits for the other: an update after a delete
+   * finds no row (null, 404), a delete after an update removes it.
    */
   async updateRecipeForSeller(
     sellerId: string,
     recipeId: string,
     patch: Partial<RecipeInput>
   ): Promise<RecipeWithLinesDTO | null> {
-    const row = await this.ownedRecipeRow_(sellerId, recipeId)
-    if (!row) return null
+    const updated = await this.updateRecipeInTransaction_(sellerId, recipeId, patch)
+    return updated ? this.retrieveRecipeForSeller(sellerId, recipeId) : null
+  }
+
+  @InjectTransactionManager()
+  protected async updateRecipeInTransaction_(
+    sellerId: string,
+    recipeId: string,
+    patch: Partial<RecipeInput>,
+    @MedusaContext() sharedContext: Context = {}
+  ): Promise<boolean> {
+    if (!(await this.lockOwnedRecipe_(sellerId, recipeId, sharedContext))) return false
     const fields = [
       "name",
       "product_id",
@@ -569,8 +592,8 @@ class ProductionCostingModuleService extends MedusaService({
     for (const field of fields) {
       if (patch[field] !== undefined) update[field] = patch[field]
     }
-    await this.updateProductionRecipes(update as { id: string })
-    return this.retrieveRecipeForSeller(sellerId, recipeId)
+    await this.updateProductionRecipes(update as { id: string }, sharedContext)
+    return true
   }
 
   /** Remove one of the store's recipes and its lines. False when it is not the store's. */

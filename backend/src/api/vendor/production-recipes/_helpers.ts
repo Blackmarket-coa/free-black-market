@@ -144,17 +144,25 @@ const percentBelow100 = z
 
 const wholeCents = (max: number) => z.number().int().min(0).max(max)
 
+/**
+ * Text Postgres can store. A NUL character is refused by a text column and
+ * by JSONB alike; a name or label with one was a 500 (the transaction
+ * rolled back), and is a 400 now (PL-5 review, finding 9).
+ */
+const NUL = String.fromCharCode(0)
+const text = () => z.string().refine((value) => !value.includes(NUL), "must not contain a NUL character")
+
 const recipeFields = {
-  name: z.string().trim().min(1).max(200),
-  product_id: z.string().min(1).max(200).nullable(),
+  name: text().trim().min(1).max(200),
+  product_id: text().min(1).max(200).nullable(),
   jurisdiction_code: z
     .string()
     .regex(/^[A-Z]{2}-[A-Z0-9]{1,3}$/, "an ISO 3166-2 code such as US-SC")
     .nullable(),
-  suggestion_key: z.string().trim().min(1).max(200).nullable(),
+  suggestion_key: text().trim().min(1).max(200).nullable(),
   /** Units one run makes. Null (or left out on create) means not known yet. */
   yield_qty: storedPositive(1_000_000_000).nullable(),
-  yield_unit_label: z.string().trim().min(1).max(60).nullable(),
+  yield_unit_label: text().trim().min(1).max(60).nullable(),
   spoilage_percent: percentBelow100,
   fulfilment_cents_per_unit: wholeCents(100_000_000),
   units_per_order: z.number().int().min(1).max(MAX_UNITS_PER_ORDER),
@@ -165,7 +173,7 @@ const recipeFields = {
    * not apply to it.
    */
   currency_code: z.literal("usd"),
-  notes: z.string().max(5000).nullable(),
+  notes: text().max(5000).nullable(),
 }
 
 const { name: recipeName, ...optionalRecipeFields } = recipeFields
@@ -188,7 +196,7 @@ const LineInput = z
   .object({
     category: z.enum(Object.values(CostCategory) as [CostCategory, ...CostCategory[]]),
     source: z.enum(Object.values(CostSource) as [CostSource, ...CostSource[]]).optional(),
-    label: z.string().trim().min(1).max(200),
+    label: text().trim().min(1).max(200),
     quantity: storedPositive(1_000_000).nullish(),
     unit: z.enum(RECIPE_LINE_UNITS).optional(),
     /** Price of one `unit`, whole cents. */
@@ -196,9 +204,9 @@ const LineInput = z
     /** The line's cost, whole cents. Wins over quantity x unit price. */
     amount_cents: wholeCents(MAX_RECIPE_LINE_CENTS).nullish(),
     is_cash_outlay: z.boolean().optional(),
-    price_note: z.string().max(500).nullish(),
+    price_note: text().max(500).nullish(),
     on_label: z.boolean().optional(),
-    allergens: z.array(z.string().trim().min(1).max(60)).max(30).nullish(),
+    allergens: z.array(text().trim().min(1).max(60)).max(30).nullish(),
   })
   .strict()
   .refine(

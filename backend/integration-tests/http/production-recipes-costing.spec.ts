@@ -516,6 +516,33 @@ medusaIntegrationTestRunner({
         const cleared = await update(a, id, { product_id: null })
         expect(cleared.status).toBe(200)
         expect(cleared.data.production_recipe.product_id).toBeNull()
+
+        // Contract bodies only (PL-5 review, finding 9), on Store B's budget.
+        // A NUL, which Postgres refuses in text and JSONB, was a 500.
+        const NOT_FOUND = { status: 404, data: { type: "not_found", message: "Production recipe not found" } }
+        const nul = await create(b, { name: "Nul\u0000cake" })
+        expect([nul.status, nul.data.type]).toEqual([400, "invalid_data"])
+        const plain = await create(b, { name: "Plain cake" })
+        const plainId: string = plain.data.production_recipe.id
+        const nulLine = await setLines(b, plainId, [{ category: "material", label: "Flour\u0000", amount_cents: 1, allergens: ["wheat\u0000"] }])
+        expect([nulLine.status, nulLine.data.type]).toEqual([400, "invalid_data"])
+        expect(answer(await read(b, `${plainId}%00`))).toEqual(NOT_FOUND)
+
+        // An update racing a delete: 4 of 12 answered Medusa's own
+        // `ProductionRecipe with id "…" not found`. Every answer is now 200,
+        // or the contract's 404 word for word, and nothing is left half done.
+        const raced: string[] = []
+        for (let round = 0; round < 12; round++) {
+          const made = await create(b, { name: `Race ${round}` })
+          const rid: string = made.data.production_recipe.id
+          const [u, d] = await Promise.all([update(b, rid, { name: "renamed", yield_qty: 12 }), remove(b, rid)])
+          raced.push(`${u.status}/${d.status}`)
+          if (u.status === 200) expect(u.data.production_recipe).toMatchObject({ id: rid, name: "renamed", yield_qty: 12 })
+          else expect(answer(u)).toEqual(NOT_FOUND)
+          expect(d.status).toBe(200)
+          expect(answer(await read(b, rid))).toEqual(NOT_FOUND)
+        }
+        expect(raced.every((r) => r === "200/200" || r === "404/200")).toBe(true)
       })
     })
 

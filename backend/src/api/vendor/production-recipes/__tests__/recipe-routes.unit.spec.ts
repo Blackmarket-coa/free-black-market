@@ -1,4 +1,4 @@
-import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
+import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
 import { ENTITLEMENT_MODULE } from "../../../../modules/entitlement"
 import { PAYOUT_BREAKDOWN_MODULE } from "../../../../modules/payout-breakdown"
 import { makeBreakdownService } from "../../../../modules/payout-breakdown/__tests__/fee-first-harness"
@@ -466,7 +466,11 @@ describe("another store's recipe is 404 on every verb, and stays as it was", () 
     calls.locks.length = 0
     await service.deleteRecipeForSeller(STORE_B, id)
     await service.replaceRecipeLinesForSeller(STORE_B, id, [])
+    // An update writes under the same lock (PL-5 review: a delete slipping
+    // between its check and its write answered Medusa's own not-found).
+    expect(await service.updateRecipeForSeller(STORE_B, id, { name: "x" })).toBeNull()
     expect(calls.locks.map((l) => l.params)).toEqual([
+      [id, STORE_B],
       [id, STORE_B],
       [id, STORE_B],
     ])
@@ -693,6 +697,12 @@ describe("bodies and queries are checked before anything is stored", () => {
     ["a yield of 11 decimals, which a float test let through", { name: "x", yield_qty: 0.99999999995 }],
     ["a spoilage of 11 decimals", { name: "x", spoilage_percent: 99.99999999995 }],
     ["a yield written with an exponent below the store's size", { name: "x", yield_qty: 1e-7 }],
+    // Postgres refuses a NUL in text; it was a 500 (PL-5 review).
+    ["a NUL in the name", { name: "Oat\u0000cookies" }],
+    ["a NUL in the notes", { name: "x", notes: "half\u0000batch" }],
+    ["a NUL in the unit label", { name: "x", yield_unit_label: "cookie\u0000" }],
+    ["a NUL in the suggestion key", { name: "x", suggestion_key: "\u0000" }],
+    ["a NUL in the product id", { name: "x", product_id: "prod_\u0000" }],
   ])("create: %s", async (_name, body) => {
     const { call, recipes } = makeWorld()
     const res = await call(createRecipe, "mem_owner", { body })
@@ -716,6 +726,9 @@ describe("bodies and queries are checked before anything is stored", () => {
     // 10^6 x 10^8 = 10^14 cents: past the 10^9 an amount_cents may be (PL-5 review).
     ["a quantity x unit price above what a line may cost", { category: "material", label: "x", quantity: 1_000_000, unit: "kg", unit_amount_cents: 100_000_000 }],
     ["one cent of it above", { category: "material", label: "x", quantity: 1_000_000, unit: "kg", unit_amount_cents: 1001 }],
+    ["a NUL in a label", { category: "material", label: "Flour\u0000", amount_cents: 1 }],
+    ["a NUL in a price note", { category: "material", label: "x", amount_cents: 1, price_note: "\u0000" }],
+    ["a NUL in an allergen", { category: "material", label: "x", amount_cents: 1, allergens: ["milk\u0000"] }],
   ])("lines: %s", async (_name, line) => {
     const { call, id, lines } = await bakery()
     const res = await call(replaceLines, "mem_owner", { params: { id }, body: { lines: [line] } })
@@ -766,6 +779,36 @@ describe("bodies and queries are checked before anything is stored", () => {
     })
     expect(res.status).toBe(200)
     expect(res.body.production_recipe.lines.map((l: { amount_cents: number }) => l.amount_cents)).toEqual([1_000_000_000, 5000])
+  })
+
+  it("an update with a NUL in it is refused, and an id with a NUL in it is no recipe: 404, not a 500", async () => {
+    const { call, id, recipes, calls } = await bakery()
+    const res = await call(updateRecipe, "mem_owner", { params: { id }, body: { name: "x\u0000" } })
+    expect([res.status, res.body.type]).toEqual([400, "invalid_data"])
+    expect(recipes[0].name).toBe("Oat cookies")
+    calls.recipeFilters.length = 0
+    calls.locks.length = 0
+    const NOT_FOUND = { status: 404, body: { type: "not_found", message: "Production recipe not found" } }
+    for (const handler of [readRecipe, readCosting, deleteRecipe]) {
+      expect(await call(handler, "mem_owner", { params: { id: `${id}\u0000` } })).toEqual(NOT_FOUND)
+    }
+    expect(await call(updateRecipe, "mem_owner", { params: { id: `${id}\u0000` }, body: { name: "y" } })).toEqual(NOT_FOUND)
+    expect(await call(replaceLines, "mem_owner", { params: { id: `${id}\u0000` }, body: { lines: [] } })).toEqual(NOT_FOUND)
+    // Never sent to the database at all.
+    expect(calls.recipeFilters).toEqual([])
+    expect(calls.locks).toEqual([])
+  })
+
+  it("an update whose recipe is deleted under it answers the contract's 404, never Medusa's own message", async () => {
+    const { call, id, service } = await bakery()
+    // What Medusa's generated update throws for a row that is gone.
+    ;(service as unknown as Record<string, unknown>).updateProductionRecipes = async () => {
+      throw new MedusaError(MedusaError.Types.NOT_FOUND, `ProductionRecipe with id "${id}" not found`)
+    }
+    expect(await call(updateRecipe, "mem_owner", { params: { id }, body: { name: "renamed" } })).toEqual({
+      status: 404,
+      body: { type: "not_found", message: "Production recipe not found" },
+    })
   })
 
   it("an update with a value the store cannot hold is refused and changes nothing", async () => {
