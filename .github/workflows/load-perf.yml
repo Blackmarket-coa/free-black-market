@@ -29,27 +29,17 @@ jobs:
         env:
           NODE_ENV: development
           MEDUSA_ADMIN_PASSWORD: perfadmin1234
-          NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY: pk_perf_publishable_placeholder
         run: |
-          docker compose up -d --build backend storefront
-          # Fail here, with the service's logs, when the stack never becomes
-          # healthy. The loop used to fall through after five minutes either
-          # way, so a stack that never came up was reported as a k6 threshold
-          # failure (or, with the old check, as nothing at all).
-          for svc in backend storefront; do
-            status=starting
-            for i in $(seq 1 60); do
-              status=$(docker inspect --format '{{.State.Health.Status}}' "free-black-market-$svc-1" 2>/dev/null || echo "starting")
-              if [ "$status" = "healthy" ]; then break; fi
-              echo "waiting for $svc ($i/60) — current status: $status"
-              sleep 5
-            done
-            if [ "$status" != "healthy" ]; then
-              echo "::error::$svc never became healthy (last status: $status)"
-              docker compose logs --tail 200 "$svc"
-              exit 1
-            fi
-          done
+          set -euo pipefail
+          docker compose up -d --build --wait --wait-timeout 300 backend
+
+          # Next.js inlines NEXT_PUBLIC_* during the build. Use the key issued
+          # by this job's seeded backend for both build args and runtime env.
+          key=$(curl -fsS --max-time 10 http://127.0.0.1:9000/key-exchange |
+            jq -er '.publishableApiKey | strings | select(test("^pk_[A-Za-z0-9_-]+$"))')
+          echo "::add-mask::$key"
+          export NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY="$key"
+          docker compose up -d --no-deps --build --wait --wait-timeout 300 storefront
 
       - name: Diagnose storefront region routing
         continue-on-error: true
