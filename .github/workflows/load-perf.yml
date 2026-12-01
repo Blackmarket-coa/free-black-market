@@ -76,17 +76,39 @@ jobs:
 
           async function main() {
             try {
-              const regions = new URL("/store/regions?fields=id,name,currency_code,countries.*",
-                                      process.env.MEDUSA_BACKEND_URL);
-              const res = await fetch(regions, {
-                headers: { "x-publishable-api-key": process.env.NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY || "" },
-                redirect: "manual", signal: AbortSignal.timeout(5000)
-              });
-              const data = await res.json().catch(() => null);
-              const count = Array.isArray(data?.regions) ? data.regions.length : "unavailable";
-              console.log("Region lookup HTTP", res.status, "| region count", count);
+              const backend = "http://backend:9000";
+              if (new URL(process.env.MEDUSA_BACKEND_URL).origin !== backend) {
+                throw new Error("Unexpected CI backend");
+              }
+              const options = () => ({ redirect: "manual", signal: AbortSignal.timeout(5000) });
+              const configured = process.env.NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY || "";
+              const response = await fetch(backend + "/key-exchange", options());
+              const payload = await response.json().catch(() => null);
+              const issued = response.ok && typeof payload?.publishableApiKey === "string"
+                && payload.publishableApiKey.startsWith("pk_") ? payload.publishableApiKey : "";
+              console.log("CI Webshop key lookup", response.status, "| usable key", Boolean(issued));
+              console.log("CI configured key", configured ? "present" : "absent",
+                          "| matches issued key", issued ? configured === issued : "unknown");
+
+              const keys = [["configured", configured]];
+              if (issued && issued !== configured) keys.push(["issued", issued]);
+              for (const [label, key] of keys) {
+                for (const [query, suffix] of [["plain", ""], ["storefront", "?fields=id,name,currency_code,countries.*"]]) {
+                  const res = await fetch(backend + "/store/regions" + suffix, {
+                    ...options(), headers: { "x-publishable-api-key": key }
+                  });
+                  const body = await res.json().catch(() => null);
+                  const message = typeof body?.message === "string" ? body.message : "";
+                  let reason = "unclassified";
+                  if (/publishable.{0,32}key|api[ _-]?key/i.test(message)) reason = "key-related";
+                  else if (/fields?|select|expand|propert/i.test(message)) reason = "field-related";
+                  const count = Array.isArray(body?.regions) ? body.regions.length : "unknown";
+                  console.log("CI regions", label, query, "| HTTP", res.status,
+                              "| count", count, "| rejection", res.ok ? "none" : reason);
+                }
+              }
             } catch (error) {
-              console.log("Region lookup unavailable:", error.name);
+              console.log("CI region comparison unavailable:", error.name);
             }
             for (const path of ["/api/health", "/", "/shop", "/collections"]) {
               try {
