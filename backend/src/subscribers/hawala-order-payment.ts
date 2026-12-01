@@ -10,10 +10,11 @@ import type CreatorAttributionService from "../modules/creator-attribution/servi
 import { emitBlackoutEvent } from "../lib/blackout-emit"
 import { feeFirstSplitEnabled, resolveSellerPlatformFee } from "../shared/platform-fee"
 import {
-  DEFAULT_PROCESSING_FIXED_CENTS,
-  DEFAULT_PROCESSING_PERCENT,
   computeFeeFirstSplit,
+  documentedDefaultProcessingEstimate,
+  processingEstimateFromConfig,
   type FeeFirstSplit,
+  type ProcessingEstimate,
 } from "../modules/payout-breakdown/fee-first"
 import { resolveSellerPluginPayees } from "../shared/plugin-payees"
 import { disbursePluginDeveloperShare } from "../shared/plugin-revenue-payout"
@@ -28,6 +29,8 @@ import {
 } from "../lib/card-order-settlement"
 import { reconcileCardOrder } from "../lib/card-order-reconcile"
 import { featureFlagState } from "../shared/feature-flags"
+import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
+import { POS_ORDER_CHANNEL } from "../workflows/pos/pos-helpers"
 import {
   isConsignmentSplitLive,
   resolveOrderConsignment,
@@ -77,6 +80,16 @@ export default async function hawalaOrderPaymentSubscriber({
 }: SubscriberArgs<{ id: string }>) {
   const orderId = event.data.id
 
+  // A counter sale (`POST /vendor/pos/orders`) is paid in person, so nothing
+  // of it settles through FBM's ledger, on either path below. Today the
+  // wallet path throws on every order (SD-39), so this changes nothing yet;
+  // it must hold before that is fixed, and it must not become a way for a
+  // buyer to opt an online order out of settlement: see isCounterSale.
+  if (await isCounterSale(container, orderId)) {
+    log.info(`[Hawala] Order ${orderId} is a counter sale (pos), paid in person; nothing settles through the ledger`)
+    return
+  }
+
   // SD-36 (FF_CARD_ORDER_LEDGER_V1, hawala-ledger/card-clearing.ts). With the
   // flag off nothing here runs — no extra read — and settlement is exactly
   // the old path. On: an order paid through FBM's own Stripe account settles
@@ -106,6 +119,60 @@ export default async function hawalaOrderPaymentSubscriber({
   }
 
   await settleOrderPayment(container, orderId, { funding: "wallet" })
+}
+
+/**
+ * True for an order the POS step made: stamped `metadata.order_channel:
+ * "pos"` AND made without a cart. False when either cannot be read.
+ *
+ * The stamp alone is not enough: a buyer can write it. `POST
+ * /store/carts/:id/channel` stamped a cart `pos` for any store client
+ * (measured in review; it now refuses `pos`), and Medusa's store cart create
+ * and update take any `metadata`, which `completeCartWorkflow` copies onto
+ * the order (FBM's ticket, digital-product and subscription checkouts). That
+ * same workflow links the order to its cart (`order_cart`) when it creates
+ * the order, and the POS step creates its order with the order module and no
+ * cart, so the link tells the two apart. By reading, the other writers of an
+ * order's metadata either link a cart (completeCartWorkflow), copy no
+ * order-level metadata (Mercur's split checkout, the delivery flow), or are
+ * the operator's (the admin order update and draft orders); no store or
+ * vendor route updates an order's metadata. Soft-deleted link rows count, so
+ * an order whose cart was deleted later is still not a counter sale.
+ *
+ * A failed read answers false, so the order settles as usual, logged as an
+ * error: skipping on an unreadable stamp could silently drop a real online
+ * order's settlement. That direction is safe only while a POS order carries
+ * no customer (the route refuses `customer_id`), so the wallet path finds
+ * nothing to debit and the card path finds no payment.
+ */
+export async function isCounterSale(
+  container: SubscriberArgs<{ id: string }>["container"],
+  orderId: string
+): Promise<boolean> {
+  try {
+    const orders = container.resolve(Modules.ORDER) as {
+      retrieveOrder: (id: string, config?: { select?: string[] }) => Promise<{ metadata?: Record<string, unknown> | null } | null>
+    }
+    const order = await orders.retrieveOrder(orderId, { select: ["id", "metadata"] })
+    if (order?.metadata?.order_channel !== POS_ORDER_CHANNEL) return false
+    const query = container.resolve(ContainerRegistrationKeys.QUERY) as {
+      graph: (args: { entity: string; fields: string[]; filters: Record<string, unknown>; withDeleted?: boolean }) => Promise<{ data: unknown[] }>
+    }
+    const { data: carts } = await query.graph({
+      entity: "order_cart",
+      fields: ["order_id", "cart_id"],
+      filters: { order_id: orderId },
+      withDeleted: true,
+    })
+    if ((carts ?? []).length > 0) {
+      log.warn(`[Hawala] Order ${orderId} is stamped pos but was made from a cart; settling as usual`)
+      return false
+    }
+    return true
+  } catch (error) {
+    log.error(`[Hawala] Could not read whether order ${orderId} is a counter sale; settling as usual:`, error)
+    return false
+  }
 }
 
 export function cardOrderLedgerEnabled(): boolean {
@@ -819,21 +886,17 @@ async function orderFeeFirstSplit(
  * settlement — with the flag off a config failure only drops the breakdown —
  * so it falls back to the documented default (2.9% + 30¢, what
  * `getDefaultConfig` seeds) and the processing leg is stamped
- * `config_fallback: true`, so a later true-up can find it.
+ * `config_fallback: true`, so a later true-up can find it. Which figures are
+ * usable is `processingEstimateFromConfig` (`payout-breakdown/fee-first.ts`),
+ * the one rule the recipe costing's fee context applies too.
  */
 async function readProcessingEstimate(
   payoutService: PayoutBreakdownService
-): Promise<{ percent: number; fixedCents: number; configFallback: boolean }> {
+): Promise<ProcessingEstimate> {
   try {
     const config = await payoutService.getDefaultConfig()
-    const percent = Number(config.payment_processing_percent)
-    const fixedCents = Number(config.payment_processing_fixed)
-    if (
-      Number.isFinite(percent) && percent >= 0 && percent <= 100 &&
-      Number.isSafeInteger(fixedCents) && fixedCents >= 0
-    ) {
-      return { percent, fixedCents, configFallback: false }
-    }
+    const estimate = processingEstimateFromConfig(config)
+    if (!estimate.configFallback) return estimate
     log.warn(
       `[Hawala] payout_config processing estimate unusable (${config.payment_processing_percent} / ` +
         `${config.payment_processing_fixed}); using the documented default`
@@ -841,11 +904,7 @@ async function readProcessingEstimate(
   } catch (error) {
     log.warn("[Hawala] Could not read payout_config for the processing estimate; using the documented default:", error)
   }
-  return {
-    percent: DEFAULT_PROCESSING_PERCENT,
-    fixedCents: DEFAULT_PROCESSING_FIXED_CENTS,
-    configFallback: true,
-  }
+  return documentedDefaultProcessingEstimate()
 }
 
 /** Provenance stamped on the processing leg: what the estimate was built from. */

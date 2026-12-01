@@ -15,6 +15,8 @@ export {
   useVendorType,
   useIsVendorType,
   getFeaturesByType,
+  getDefaultFeatures,
+  resolveVendorFeatures,
   ALL_EXTENSION_OPTIONS,
   ALL_FEATURE_KEYS,
   type VendorType,

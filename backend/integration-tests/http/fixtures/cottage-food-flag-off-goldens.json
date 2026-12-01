@@ -1,0 +1,392 @@
+{
+  "captured_at": "aaecebf2",
+  "captured_on": "2026-11-29",
+  "compared": [
+    {
+      "name": "none:profile before setup",
+      "method": "GET",
+      "path": "/vendor/cottage-food/profile",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":null}"
+    },
+    {
+      "name": "none:onboarding before setup",
+      "method": "GET",
+      "path": "/vendor/cottage-food/onboarding",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"needs_setup\":true,\"profile\":null,\"checklist\":[]}"
+    },
+    {
+      "name": "none:compliance before setup",
+      "method": "GET",
+      "path": "/vendor/cottage-food/compliance",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"has_profile\":false,\"profile\":null,\"operation_type\":null,\"tracks_meals\":false,\"annual\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"period_start\":null,\"period_end\":null,\"on_platform_cents\":0,\"self_reported_cents\":0},\"today\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"date\":null},\"this_week\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"week_start\":null},\"permit\":{\"status\":\"unset\",\"expires_at\":null,\"days_until\":null},\"food_handler\":{\"status\":\"unset\",\"expires_at\":null,\"days_until\":null},\"advisories\":[]}"
+    },
+    {
+      "name": "none:labels before setup",
+      "method": "GET",
+      "path": "/vendor/cottage-food/labels",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"labels\":[]}"
+    },
+    {
+      "name": "none:disclosure before setup",
+      "method": "GET",
+      "path": "/store/cottage-food/producers/<handle:none>/disclosure",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"disclosure\":null}"
+    },
+    {
+      "name": "none:onboarding first save, empty body",
+      "method": "POST",
+      "path": "/vendor/cottage-food/onboarding",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:1>\",\"seller_id\":\"<id:2>\",\"operation_type\":\"SHELF_STABLE\",\"jurisdiction_label\":null,\"state_code\":null,\"permit_number\":null,\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":null,\"food_handler_cert_number\":null,\"food_handler_expires_at\":null,\"cap_period_start_month\":1,\"daily_meal_cap\":null,\"weekly_meal_cap\":null,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":null,\"label_business_name\":null,\"label_address\":null,\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null}}"
+    },
+    {
+      "name": "none:onboarding after empty save",
+      "method": "GET",
+      "path": "/vendor/cottage-food/onboarding",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"needs_setup\":false,\"profile\":{\"id\":\"<id:1>\",\"seller_id\":\"<id:2>\",\"operation_type\":\"SHELF_STABLE\",\"jurisdiction_label\":null,\"state_code\":null,\"permit_number\":null,\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":null,\"food_handler_cert_number\":null,\"food_handler_expires_at\":null,\"cap_period_start_month\":1,\"daily_meal_cap\":null,\"weekly_meal_cap\":null,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":null,\"label_business_name\":null,\"label_address\":null,\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null},\"checklist\":[{\"key\":\"jurisdiction\",\"label\":\"Where you're permitted\",\"done\":false,\"why\":\"Cottage food rules are often set county by county, not just by state.\"},{\"key\":\"disclosure\",\"label\":\"Your home-kitchen label sentence\",\"done\":false,\"why\":\"Most jurisdictions require exact wording on every label. Paste yours once and it goes on every label you generate.\"},{\"key\":\"permit\",\"label\":\"Permit number and expiry\",\"done\":false,\"why\":\"Your permit number belongs on your labels, and an expiry date lets FBM remind you before it lapses.\"},{\"key\":\"annual_cap\",\"label\":\"Your annual sales cap\",\"done\":false,\"why\":\"Tracking your own declared cap is the only way to see it coming before you cross it.\"},{\"key\":\"food_handler\",\"label\":\"Food handler certification\",\"done\":false,\"why\":\"Same reminder logic as the permit.\"}],\"remaining\":5}"
+    },
+    {
+      "name": "none:profile save",
+      "method": "POST",
+      "path": "/vendor/cottage-food/profile",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:1>\",\"seller_id\":\"<id:2>\",\"operation_type\":\"SHELF_STABLE\",\"jurisdiction_label\":null,\"state_code\":null,\"permit_number\":\"HK-1\",\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":null,\"food_handler_cert_number\":null,\"food_handler_expires_at\":null,\"cap_period_start_month\":1,\"daily_meal_cap\":null,\"weekly_meal_cap\":null,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in a home kitchen.\",\"label_business_name\":\"Nobody's Bakery\",\"label_address\":null,\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null}}"
+    },
+    {
+      "name": "none:compliance",
+      "method": "GET",
+      "path": "/vendor/cottage-food/compliance",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"has_profile\":true,\"profile\":{\"id\":\"<id:1>\",\"seller_id\":\"<id:2>\",\"operation_type\":\"SHELF_STABLE\",\"jurisdiction_label\":null,\"state_code\":null,\"permit_number\":\"HK-1\",\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":null,\"food_handler_cert_number\":null,\"food_handler_expires_at\":null,\"cap_period_start_month\":1,\"daily_meal_cap\":null,\"weekly_meal_cap\":null,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in a home kitchen.\",\"label_business_name\":\"Nobody's Bakery\",\"label_address\":null,\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null},\"operation_type\":\"SHELF_STABLE\",\"tracks_meals\":false,\"annual\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"period_start\":\"<instant>\",\"period_end\":\"<instant>\",\"on_platform_cents\":0,\"self_reported_cents\":0},\"today\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"date\":\"<instant>\"},\"this_week\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"week_start\":\"<instant>\"},\"permit\":{\"status\":\"unset\",\"expires_at\":null,\"days_until\":null},\"food_handler\":{\"status\":\"unset\",\"expires_at\":null,\"days_until\":null},\"advisories\":[]}"
+    },
+    {
+      "name": "none:label create, bare",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:3>\",\"seller_id\":\"<id:2>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Plain Loaf\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in a home kitchen.\",\"business_name_snapshot\":\"Nobody's Bakery\",\"address_snapshot\":null,\"permit_number_snapshot\":\"HK-1\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[],\"allergens\":[],\"text\":\"Plain Loaf\\nNobody's Bakery\\nPermit #HK-1\\nMade in a home kitchen.\",\"missing\":[\"ingredients\",\"net weight\"]}"
+    },
+    {
+      "name": "none:label detail",
+      "method": "GET",
+      "path": "/vendor/cottage-food/labels/<id:3>",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:3>\",\"seller_id\":\"<id:2>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Plain Loaf\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in a home kitchen.\",\"business_name_snapshot\":\"Nobody's Bakery\",\"address_snapshot\":null,\"permit_number_snapshot\":\"HK-1\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[],\"allergens\":[],\"text\":\"Plain Loaf\\nNobody's Bakery\\nPermit #HK-1\\nMade in a home kitchen.\",\"missing\":[\"ingredients\",\"net weight\"]}"
+    },
+    {
+      "name": "none:disclosure",
+      "method": "GET",
+      "path": "/store/cottage-food/producers/<handle:none>/disclosure",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"disclosure\":{\"operation_type\":\"SHELF_STABLE\",\"disclosure_text\":\"Made in a home kitchen.\",\"business_name\":\"Nobody's Bakery\",\"address\":null,\"jurisdiction_label\":null,\"permit_number\":\"HK-1\",\"permit_type_label\":null,\"allergens\":[],\"channels\":{\"pickup\":true,\"delivery\":false,\"shipping\":false}}}"
+    },
+    {
+      "name": "sc:onboarding first save",
+      "method": "POST",
+      "path": "/vendor/cottage-food/onboarding",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:4>\",\"seller_id\":\"<id:5>\",\"operation_type\":\"BOTH\",\"jurisdiction_label\":\"Charleston County, SC\",\"state_code\":\"South Carolina\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+10>\",\"food_handler_cert_number\":\"FH-9\",\"food_handler_expires_at\":\"<D-3>\",\"cap_period_start_month\":1,\"daily_meal_cap\":20,\"weekly_meal_cap\":60,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":true,\"allows_out_of_state\":true,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in my home kitchen in Charleston.\",\"label_business_name\":\"Lowcountry Pantry\",\"label_address\":\"12 King St, Charleston SC\",\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":{\"value\":\"2500000\",\"precision\":20},\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":2500000}}"
+    },
+    {
+      "name": "sc:onboarding",
+      "method": "GET",
+      "path": "/vendor/cottage-food/onboarding",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"needs_setup\":false,\"profile\":{\"id\":\"<id:4>\",\"seller_id\":\"<id:5>\",\"operation_type\":\"BOTH\",\"jurisdiction_label\":\"Charleston County, SC\",\"state_code\":\"South Carolina\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+10>\",\"food_handler_cert_number\":\"FH-9\",\"food_handler_expires_at\":\"<D-3>\",\"cap_period_start_month\":1,\"daily_meal_cap\":20,\"weekly_meal_cap\":60,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":true,\"allows_out_of_state\":true,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in my home kitchen in Charleston.\",\"label_business_name\":\"Lowcountry Pantry\",\"label_address\":\"12 King St, Charleston SC\",\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":{\"value\":\"2500000\",\"precision\":20},\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":2500000},\"checklist\":[{\"key\":\"jurisdiction\",\"label\":\"Where you're permitted\",\"done\":true,\"why\":\"Cottage food rules are often set county by county, not just by state.\"},{\"key\":\"disclosure\",\"label\":\"Your home-kitchen label sentence\",\"done\":true,\"why\":\"Most jurisdictions require exact wording on every label. Paste yours once and it goes on every label you generate.\"},{\"key\":\"permit\",\"label\":\"Permit number and expiry\",\"done\":true,\"why\":\"Your permit number belongs on your labels, and an expiry date lets FBM remind you before it lapses.\"},{\"key\":\"annual_cap\",\"label\":\"Your annual sales cap\",\"done\":true,\"why\":\"Tracking your own declared cap is the only way to see it coming before you cross it.\"},{\"key\":\"food_handler\",\"label\":\"Food handler certification\",\"done\":true,\"why\":\"Same reminder logic as the permit.\"},{\"key\":\"meal_caps\",\"label\":\"Daily and weekly meal limits\",\"done\":true,\"why\":\"Home kitchens selling cooked meals are usually capped per day and per week, not just per year.\"}],\"remaining\":0}"
+    },
+    {
+      "name": "sc:profile update",
+      "method": "PATCH",
+      "path": "/vendor/cottage-food/profile",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:4>\",\"seller_id\":\"<id:5>\",\"operation_type\":\"BOTH\",\"jurisdiction_label\":\"Charleston County, SC\",\"state_code\":\"South Carolina\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+10>\",\"food_handler_cert_number\":\"FH-9\",\"food_handler_expires_at\":\"<D-3>\",\"cap_period_start_month\":7,\"daily_meal_cap\":20,\"weekly_meal_cap\":60,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":true,\"allows_out_of_state\":true,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in my home kitchen in Charleston.\",\"label_business_name\":\"Lowcountry Pantry\",\"label_address\":\"14 King St, Charleston SC\",\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":{\"value\":\"2500000\",\"precision\":20},\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":2500000}}"
+    },
+    {
+      "name": "sc:profile",
+      "method": "GET",
+      "path": "/vendor/cottage-food/profile",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:4>\",\"seller_id\":\"<id:5>\",\"operation_type\":\"BOTH\",\"jurisdiction_label\":\"Charleston County, SC\",\"state_code\":\"South Carolina\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+10>\",\"food_handler_cert_number\":\"FH-9\",\"food_handler_expires_at\":\"<D-3>\",\"cap_period_start_month\":7,\"daily_meal_cap\":20,\"weekly_meal_cap\":60,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":true,\"allows_out_of_state\":true,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in my home kitchen in Charleston.\",\"label_business_name\":\"Lowcountry Pantry\",\"label_address\":\"14 King St, Charleston SC\",\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":{\"value\":\"2500000\",\"precision\":20},\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":2500000}}"
+    },
+    {
+      "name": "sc:compliance",
+      "method": "GET",
+      "path": "/vendor/cottage-food/compliance",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"has_profile\":true,\"profile\":{\"id\":\"<id:4>\",\"seller_id\":\"<id:5>\",\"operation_type\":\"BOTH\",\"jurisdiction_label\":\"Charleston County, SC\",\"state_code\":\"South Carolina\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+10>\",\"food_handler_cert_number\":\"FH-9\",\"food_handler_expires_at\":\"<D-3>\",\"cap_period_start_month\":7,\"daily_meal_cap\":20,\"weekly_meal_cap\":60,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":true,\"allows_out_of_state\":true,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in my home kitchen in Charleston.\",\"label_business_name\":\"Lowcountry Pantry\",\"label_address\":\"14 King St, Charleston SC\",\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":{\"value\":\"2500000\",\"precision\":20},\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":2500000},\"operation_type\":\"BOTH\",\"tracks_meals\":true,\"annual\":{\"cap\":2500000,\"used\":2400000,\"pct\":96,\"remaining\":100000,\"period_start\":\"<instant>\",\"period_end\":\"<instant>\",\"on_platform_cents\":0,\"self_reported_cents\":2400000},\"today\":{\"cap\":20,\"used\":18,\"pct\":90,\"remaining\":2,\"date\":\"<instant>\"},\"this_week\":{\"cap\":60,\"used\":18,\"pct\":30,\"remaining\":42,\"week_start\":\"<instant>\"},\"permit\":{\"status\":\"expiring_soon\",\"expires_at\":\"<D+10>\",\"days_until\":9},\"food_handler\":{\"status\":\"expired\",\"expires_at\":\"<D-3>\",\"days_until\":-4},\"advisories\":[\"You've recorded $24,000 of the $25,000 annual cap you declared (96%).\",\"18 of 20 meals recorded for today — 2 left against your declared limit.\",\"Your permit expires in 9 days.\",\"Your food handler certification's recorded expiry date has passed.\"]}"
+    },
+    {
+      "name": "sc:label create",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:6>\",\"seller_id\":\"<id:5>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Pecan Pralines\",\"net_weight_text\":\"8 oz\",\"ingredients\":[{\"name\":\"Sugar\"},{\"name\":\"Pecans\",\"note\":\"toasted\"},{\"name\":\"Butter\"},{\"name\":\"Cream\"}],\"allergens\":[\"tree_nuts\",\"milk\",\"fish\"],\"allergen_cross_contact_note\":\"Made in a kitchen that also handles peanuts.\",\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Sugar\",\"Pecans\",\"Butter\",\"Cream\"],\"allergens\":[\"Tree nuts\",\"Milk\",\"Fish\"],\"text\":\"Pecan Pralines\\nINGREDIENTS: Sugar, Pecans, Butter, Cream.\\nCONTAINS: Tree nuts, Milk, Fish.\\nMade in a kitchen that also handles peanuts.\\nNET WT 8 oz\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[]}"
+    },
+    {
+      "name": "sc:label create, own product",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:7>\",\"seller_id\":\"<id:5>\",\"product_id\":\"<id:8>\",\"botanical_formula_id\":null,\"product_name\":\"Benne Wafers\",\"net_weight_text\":null,\"ingredients\":[{\"name\":\"Flour\"},{\"name\":\"Sesame seeds\"}],\"allergens\":[\"wheat\",\"sesame\"],\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Flour\",\"Sesame seeds\"],\"allergens\":[\"Wheat\",\"Sesame\"],\"text\":\"Benne Wafers\\nINGREDIENTS: Flour, Sesame seeds.\\nCONTAINS: Wheat, Sesame.\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[\"net weight\"]}"
+    },
+    {
+      "name": "sc:labels",
+      "method": "GET",
+      "path": "/vendor/cottage-food/labels",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"labels\":[{\"id\":\"<id:7>\",\"seller_id\":\"<id:5>\",\"product_id\":\"<id:8>\",\"botanical_formula_id\":null,\"product_name\":\"Benne Wafers\",\"net_weight_text\":null,\"ingredients\":[{\"name\":\"Flour\"},{\"name\":\"Sesame seeds\"}],\"allergens\":[\"wheat\",\"sesame\"],\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},{\"id\":\"<id:6>\",\"seller_id\":\"<id:5>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Pecan Pralines\",\"net_weight_text\":\"8 oz\",\"ingredients\":[{\"name\":\"Sugar\"},{\"name\":\"Pecans\",\"note\":\"toasted\"},{\"name\":\"Butter\"},{\"name\":\"Cream\"}],\"allergens\":[\"tree_nuts\",\"milk\",\"fish\"],\"allergen_cross_contact_note\":\"Made in a kitchen that also handles peanuts.\",\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null}]}"
+    },
+    {
+      "name": "sc:label detail",
+      "method": "GET",
+      "path": "/vendor/cottage-food/labels/<id:6>",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:6>\",\"seller_id\":\"<id:5>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Pecan Pralines\",\"net_weight_text\":\"8 oz\",\"ingredients\":[{\"name\":\"Sugar\"},{\"name\":\"Pecans\",\"note\":\"toasted\"},{\"name\":\"Butter\"},{\"name\":\"Cream\"}],\"allergens\":[\"tree_nuts\",\"milk\",\"fish\"],\"allergen_cross_contact_note\":\"Made in a kitchen that also handles peanuts.\",\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Sugar\",\"Pecans\",\"Butter\",\"Cream\"],\"allergens\":[\"Tree nuts\",\"Milk\",\"Fish\"],\"text\":\"Pecan Pralines\\nINGREDIENTS: Sugar, Pecans, Butter, Cream.\\nCONTAINS: Tree nuts, Milk, Fish.\\nMade in a kitchen that also handles peanuts.\\nNET WT 8 oz\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[]}"
+    },
+    {
+      "name": "sc:label detail, own product",
+      "method": "GET",
+      "path": "/vendor/cottage-food/labels/<id:7>",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:7>\",\"seller_id\":\"<id:5>\",\"product_id\":\"<id:8>\",\"botanical_formula_id\":null,\"product_name\":\"Benne Wafers\",\"net_weight_text\":null,\"ingredients\":[{\"name\":\"Flour\"},{\"name\":\"Sesame seeds\"}],\"allergens\":[\"wheat\",\"sesame\"],\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Flour\",\"Sesame seeds\"],\"allergens\":[\"Wheat\",\"Sesame\"],\"text\":\"Benne Wafers\\nINGREDIENTS: Flour, Sesame seeds.\\nCONTAINS: Wheat, Sesame.\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[\"net weight\"]}"
+    },
+    {
+      "name": "sc:label review and refresh",
+      "method": "PATCH",
+      "path": "/vendor/cottage-food/labels/<id:6>",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:6>\",\"seller_id\":\"<id:5>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Pecan Pralines\",\"net_weight_text\":\"9 oz\",\"ingredients\":[{\"name\":\"Sugar\"},{\"name\":\"Pecans\",\"note\":\"toasted\"},{\"name\":\"Butter\"},{\"name\":\"Cream\"}],\"allergens\":[\"tree_nuts\",\"milk\"],\"allergen_cross_contact_note\":\"Made in a kitchen that also handles peanuts.\",\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":\"<instant>\",\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Sugar\",\"Pecans\",\"Butter\",\"Cream\"],\"allergens\":[\"Tree nuts\",\"Milk\"],\"text\":\"Pecan Pralines\\nINGREDIENTS: Sugar, Pecans, Butter, Cream.\\nCONTAINS: Tree nuts, Milk.\\nMade in a kitchen that also handles peanuts.\\nNET WT 9 oz\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[]}"
+    },
+    {
+      "name": "sc:disclosure",
+      "method": "GET",
+      "path": "/store/cottage-food/producers/<handle:sc>/disclosure",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"disclosure\":{\"operation_type\":\"BOTH\",\"disclosure_text\":\"Made in my home kitchen in Charleston.\",\"business_name\":\"Lowcountry Pantry\",\"address\":null,\"jurisdiction_label\":\"Charleston County, SC\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"allergens\":[{\"key\":\"tree_nuts\",\"label\":\"Tree nuts\"},{\"key\":\"milk\",\"label\":\"Milk\"},{\"key\":\"wheat\",\"label\":\"Wheat\"},{\"key\":\"sesame\",\"label\":\"Sesame\"}],\"channels\":{\"pickup\":true,\"delivery\":false,\"shipping\":true}}}"
+    },
+    {
+      "name": "sc:profile, a timezone no zone reads as",
+      "method": "POST",
+      "path": "/vendor/cottage-food/profile",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:4>\",\"seller_id\":\"<id:5>\",\"operation_type\":\"BOTH\",\"jurisdiction_label\":\"Charleston County, SC\",\"state_code\":\"South Carolina\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+10>\",\"food_handler_cert_number\":\"FH-9\",\"food_handler_expires_at\":\"<D-3>\",\"cap_period_start_month\":7,\"daily_meal_cap\":20,\"weekly_meal_cap\":60,\"timezone\":\"Mars/Olympus\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":true,\"allows_out_of_state\":true,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in my home kitchen in Charleston.\",\"label_business_name\":\"Lowcountry Pantry\",\"label_address\":\"14 King St, Charleston SC\",\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":{\"value\":\"2500000\",\"precision\":20},\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":2500000}}"
+    },
+    {
+      "name": "sc:compliance, a timezone no zone reads as",
+      "method": "GET",
+      "path": "/vendor/cottage-food/compliance",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"has_profile\":true,\"profile\":{\"id\":\"<id:4>\",\"seller_id\":\"<id:5>\",\"operation_type\":\"BOTH\",\"jurisdiction_label\":\"Charleston County, SC\",\"state_code\":\"South Carolina\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+10>\",\"food_handler_cert_number\":\"FH-9\",\"food_handler_expires_at\":\"<D-3>\",\"cap_period_start_month\":7,\"daily_meal_cap\":20,\"weekly_meal_cap\":60,\"timezone\":\"Mars/Olympus\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":true,\"allows_out_of_state\":true,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in my home kitchen in Charleston.\",\"label_business_name\":\"Lowcountry Pantry\",\"label_address\":\"14 King St, Charleston SC\",\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":{\"value\":\"2500000\",\"precision\":20},\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":2500000},\"operation_type\":\"BOTH\",\"tracks_meals\":true,\"annual\":{\"cap\":2500000,\"used\":2400000,\"pct\":96,\"remaining\":100000,\"period_start\":\"<instant>\",\"period_end\":\"<instant>\",\"on_platform_cents\":0,\"self_reported_cents\":2400000},\"today\":{\"cap\":20,\"used\":18,\"pct\":90,\"remaining\":2,\"date\":\"<instant>\"},\"this_week\":{\"cap\":60,\"used\":18,\"pct\":30,\"remaining\":42,\"week_start\":\"<instant>\"},\"permit\":{\"status\":\"expiring_soon\",\"expires_at\":\"<D+10>\",\"days_until\":9},\"food_handler\":{\"status\":\"expired\",\"expires_at\":\"<D-3>\",\"days_until\":-4},\"advisories\":[\"You've recorded $24,000 of the $25,000 annual cap you declared (96%).\",\"18 of 20 meals recorded for today — 2 left against your declared limit.\",\"Your permit expires in 9 days.\",\"Your food handler certification's recorded expiry date has passed.\"]}"
+    },
+    {
+      "name": "ga:profile first save",
+      "method": "POST",
+      "path": "/vendor/cottage-food/profile",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:9>\",\"seller_id\":\"<id:10>\",\"operation_type\":\"SHELF_STABLE\",\"jurisdiction_label\":\"Fulton County\",\"state_code\":\"GA\",\"permit_number\":\"GA-77\",\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+60>\",\"food_handler_cert_number\":null,\"food_handler_expires_at\":null,\"cap_period_start_month\":1,\"daily_meal_cap\":null,\"weekly_meal_cap\":null,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":\"This product was made in a home kitchen not inspected by the Georgia Department of Agriculture.\",\"label_business_name\":\"Peach Jar\",\"label_address\":null,\"show_address_publicly\":false,\"public_disclosure_opt_in\":false,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null}}"
+    },
+    {
+      "name": "ga:onboarding",
+      "method": "GET",
+      "path": "/vendor/cottage-food/onboarding",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"needs_setup\":false,\"profile\":{\"id\":\"<id:9>\",\"seller_id\":\"<id:10>\",\"operation_type\":\"SHELF_STABLE\",\"jurisdiction_label\":\"Fulton County\",\"state_code\":\"GA\",\"permit_number\":\"GA-77\",\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+60>\",\"food_handler_cert_number\":null,\"food_handler_expires_at\":null,\"cap_period_start_month\":1,\"daily_meal_cap\":null,\"weekly_meal_cap\":null,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":\"This product was made in a home kitchen not inspected by the Georgia Department of Agriculture.\",\"label_business_name\":\"Peach Jar\",\"label_address\":null,\"show_address_publicly\":false,\"public_disclosure_opt_in\":false,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null},\"checklist\":[{\"key\":\"jurisdiction\",\"label\":\"Where you're permitted\",\"done\":true,\"why\":\"Cottage food rules are often set county by county, not just by state.\"},{\"key\":\"disclosure\",\"label\":\"Your home-kitchen label sentence\",\"done\":true,\"why\":\"Most jurisdictions require exact wording on every label. Paste yours once and it goes on every label you generate.\"},{\"key\":\"permit\",\"label\":\"Permit number and expiry\",\"done\":true,\"why\":\"Your permit number belongs on your labels, and an expiry date lets FBM remind you before it lapses.\"},{\"key\":\"annual_cap\",\"label\":\"Your annual sales cap\",\"done\":false,\"why\":\"Tracking your own declared cap is the only way to see it coming before you cross it.\"},{\"key\":\"food_handler\",\"label\":\"Food handler certification\",\"done\":false,\"why\":\"Same reminder logic as the permit.\"}],\"remaining\":2}"
+    },
+    {
+      "name": "ga:compliance",
+      "method": "GET",
+      "path": "/vendor/cottage-food/compliance",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"has_profile\":true,\"profile\":{\"id\":\"<id:9>\",\"seller_id\":\"<id:10>\",\"operation_type\":\"SHELF_STABLE\",\"jurisdiction_label\":\"Fulton County\",\"state_code\":\"GA\",\"permit_number\":\"GA-77\",\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+60>\",\"food_handler_cert_number\":null,\"food_handler_expires_at\":null,\"cap_period_start_month\":1,\"daily_meal_cap\":null,\"weekly_meal_cap\":null,\"timezone\":\"America/New_York\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":\"This product was made in a home kitchen not inspected by the Georgia Department of Agriculture.\",\"label_business_name\":\"Peach Jar\",\"label_address\":null,\"show_address_publicly\":false,\"public_disclosure_opt_in\":false,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null},\"operation_type\":\"SHELF_STABLE\",\"tracks_meals\":false,\"annual\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"period_start\":\"<instant>\",\"period_end\":\"<instant>\",\"on_platform_cents\":0,\"self_reported_cents\":0},\"today\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"date\":\"<instant>\"},\"this_week\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"week_start\":\"<instant>\"},\"permit\":{\"status\":\"ok\",\"expires_at\":\"<D+60>\",\"days_until\":59},\"food_handler\":{\"status\":\"unset\",\"expires_at\":null,\"days_until\":null},\"advisories\":[]}"
+    },
+    {
+      "name": "ga:label create",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:11>\",\"seller_id\":\"<id:10>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Peach Preserves\",\"net_weight_text\":\"12 oz\",\"ingredients\":[{\"name\":\"Peaches\"},{\"name\":\"Sugar\"},{\"name\":\"Lemon juice\"}],\"allergens\":[],\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"This product was made in a home kitchen not inspected by the Georgia Department of Agriculture.\",\"business_name_snapshot\":\"Peach Jar\",\"address_snapshot\":null,\"permit_number_snapshot\":\"GA-77\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Peaches\",\"Sugar\",\"Lemon juice\"],\"allergens\":[],\"text\":\"Peach Preserves\\nINGREDIENTS: Peaches, Sugar, Lemon juice.\\nNET WT 12 oz\\nPeach Jar\\nPermit #GA-77\\nThis product was made in a home kitchen not inspected by the Georgia Department of Agriculture.\",\"missing\":[]}"
+    },
+    {
+      "name": "ga:label detail",
+      "method": "GET",
+      "path": "/vendor/cottage-food/labels/<id:11>",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:11>\",\"seller_id\":\"<id:10>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Peach Preserves\",\"net_weight_text\":\"12 oz\",\"ingredients\":[{\"name\":\"Peaches\"},{\"name\":\"Sugar\"},{\"name\":\"Lemon juice\"}],\"allergens\":[],\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"This product was made in a home kitchen not inspected by the Georgia Department of Agriculture.\",\"business_name_snapshot\":\"Peach Jar\",\"address_snapshot\":null,\"permit_number_snapshot\":\"GA-77\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Peaches\",\"Sugar\",\"Lemon juice\"],\"allergens\":[],\"text\":\"Peach Preserves\\nINGREDIENTS: Peaches, Sugar, Lemon juice.\\nNET WT 12 oz\\nPeach Jar\\nPermit #GA-77\\nThis product was made in a home kitchen not inspected by the Georgia Department of Agriculture.\",\"missing\":[]}"
+    },
+    {
+      "name": "ga:disclosure, opted out",
+      "method": "GET",
+      "path": "/store/cottage-food/producers/<handle:ga>/disclosure",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"disclosure\":null}"
+    },
+    {
+      "name": "unparsed:onboarding first save",
+      "method": "POST",
+      "path": "/vendor/cottage-food/onboarding",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:12>\",\"seller_id\":\"<id:13>\",\"operation_type\":\"HOME_KITCHEN\",\"jurisdiction_label\":\"Lowcountry\",\"state_code\":\"Lowcountry\",\"permit_number\":null,\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":null,\"food_handler_cert_number\":null,\"food_handler_expires_at\":\"<D+400>\",\"cap_period_start_month\":1,\"daily_meal_cap\":10,\"weekly_meal_cap\":null,\"timezone\":\"America/Los_Angeles\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":null,\"label_business_name\":\"Supper Club\",\"label_address\":\"1 Marsh Rd\",\"show_address_publicly\":true,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null}}"
+    },
+    {
+      "name": "unparsed:onboarding",
+      "method": "GET",
+      "path": "/vendor/cottage-food/onboarding",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"needs_setup\":false,\"profile\":{\"id\":\"<id:12>\",\"seller_id\":\"<id:13>\",\"operation_type\":\"HOME_KITCHEN\",\"jurisdiction_label\":\"Lowcountry\",\"state_code\":\"Lowcountry\",\"permit_number\":null,\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":null,\"food_handler_cert_number\":null,\"food_handler_expires_at\":\"<D+400>\",\"cap_period_start_month\":1,\"daily_meal_cap\":10,\"weekly_meal_cap\":null,\"timezone\":\"America/Los_Angeles\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":null,\"label_business_name\":\"Supper Club\",\"label_address\":\"1 Marsh Rd\",\"show_address_publicly\":true,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null},\"checklist\":[{\"key\":\"jurisdiction\",\"label\":\"Where you're permitted\",\"done\":true,\"why\":\"Cottage food rules are often set county by county, not just by state.\"},{\"key\":\"disclosure\",\"label\":\"Your home-kitchen label sentence\",\"done\":false,\"why\":\"Most jurisdictions require exact wording on every label. Paste yours once and it goes on every label you generate.\"},{\"key\":\"permit\",\"label\":\"Permit number and expiry\",\"done\":false,\"why\":\"Your permit number belongs on your labels, and an expiry date lets FBM remind you before it lapses.\"},{\"key\":\"annual_cap\",\"label\":\"Your annual sales cap\",\"done\":false,\"why\":\"Tracking your own declared cap is the only way to see it coming before you cross it.\"},{\"key\":\"food_handler\",\"label\":\"Food handler certification\",\"done\":false,\"why\":\"Same reminder logic as the permit.\"},{\"key\":\"meal_caps\",\"label\":\"Daily and weekly meal limits\",\"done\":true,\"why\":\"Home kitchens selling cooked meals are usually capped per day and per week, not just per year.\"}],\"remaining\":4}"
+    },
+    {
+      "name": "unparsed:compliance",
+      "method": "GET",
+      "path": "/vendor/cottage-food/compliance",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"has_profile\":true,\"profile\":{\"id\":\"<id:12>\",\"seller_id\":\"<id:13>\",\"operation_type\":\"HOME_KITCHEN\",\"jurisdiction_label\":\"Lowcountry\",\"state_code\":\"Lowcountry\",\"permit_number\":null,\"permit_type_label\":null,\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":null,\"food_handler_cert_number\":null,\"food_handler_expires_at\":\"<D+400>\",\"cap_period_start_month\":1,\"daily_meal_cap\":10,\"weekly_meal_cap\":null,\"timezone\":\"America/Los_Angeles\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":false,\"allows_out_of_state\":false,\"allows_wholesale\":false,\"label_disclosure_text\":null,\"label_business_name\":\"Supper Club\",\"label_address\":\"1 Marsh Rd\",\"show_address_publicly\":true,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":null},\"operation_type\":\"HOME_KITCHEN\",\"tracks_meals\":true,\"annual\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"period_start\":\"<instant>\",\"period_end\":\"<instant>\",\"on_platform_cents\":0,\"self_reported_cents\":0},\"today\":{\"cap\":10,\"used\":0,\"pct\":0,\"remaining\":10,\"date\":\"<instant>\"},\"this_week\":{\"cap\":null,\"used\":0,\"pct\":null,\"remaining\":null,\"week_start\":\"<instant>\"},\"permit\":{\"status\":\"unset\",\"expires_at\":null,\"days_until\":null},\"food_handler\":{\"status\":\"ok\",\"expires_at\":\"<D+400>\",\"days_until\":399},\"advisories\":[]}"
+    },
+    {
+      "name": "unparsed:label create",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:14>\",\"seller_id\":\"<id:13>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Gumbo\",\"net_weight_text\":null,\"ingredients\":[{\"name\":\"Okra\"},{\"name\":\"Shrimp\"}],\"allergens\":[\"crustacean_shellfish\",\"wheat\"],\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":null,\"business_name_snapshot\":\"Supper Club\",\"address_snapshot\":\"1 Marsh Rd\",\"permit_number_snapshot\":null,\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Okra\",\"Shrimp\"],\"allergens\":[\"Crustacean shellfish\",\"Wheat\"],\"text\":\"Gumbo\\nINGREDIENTS: Okra, Shrimp.\\nCONTAINS: Crustacean shellfish, Wheat.\\nSupper Club\\n1 Marsh Rd\",\"missing\":[\"net weight\",\"home-kitchen disclosure\"]}"
+    },
+    {
+      "name": "unparsed:label clear fields",
+      "method": "PATCH",
+      "path": "/vendor/cottage-food/labels/<id:14>",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:14>\",\"seller_id\":\"<id:13>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Seafood Gumbo\",\"net_weight_text\":null,\"ingredients\":[{\"name\":\"Okra\"},{\"name\":\"Shrimp\"}],\"allergens\":[\"crustacean_shellfish\",\"wheat\"],\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":null,\"business_name_snapshot\":\"Supper Club\",\"address_snapshot\":\"1 Marsh Rd\",\"permit_number_snapshot\":null,\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[\"Okra\",\"Shrimp\"],\"allergens\":[\"Crustacean shellfish\",\"Wheat\"],\"text\":\"Seafood Gumbo\\nINGREDIENTS: Okra, Shrimp.\\nCONTAINS: Crustacean shellfish, Wheat.\\nSupper Club\\n1 Marsh Rd\",\"missing\":[\"net weight\",\"home-kitchen disclosure\"]}"
+    },
+    {
+      "name": "unparsed:disclosure",
+      "method": "GET",
+      "path": "/store/cottage-food/producers/<handle:unparsed>/disclosure",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"disclosure\":{\"operation_type\":\"HOME_KITCHEN\",\"disclosure_text\":null,\"business_name\":\"Supper Club\",\"address\":\"1 Marsh Rd\",\"jurisdiction_label\":\"Lowcountry\",\"permit_number\":null,\"permit_type_label\":null,\"allergens\":[{\"key\":\"crustacean_shellfish\",\"label\":\"Crustacean shellfish\"},{\"key\":\"wheat\",\"label\":\"Wheat\"}],\"channels\":{\"pickup\":true,\"delivery\":false,\"shipping\":false}}}"
+    },
+    {
+      "name": "unparsed:label delete",
+      "method": "DELETE",
+      "path": "/vendor/cottage-food/labels/<id:14>",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"id\":\"<id:14>\",\"deleted\":true}"
+    },
+    {
+      "name": "unparsed:labels after delete",
+      "method": "GET",
+      "path": "/vendor/cottage-food/labels",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"labels\":[]}"
+    }
+  ],
+  "today_only": [
+    {
+      "name": "sc:profile, blank timezone",
+      "method": "POST",
+      "path": "/vendor/cottage-food/profile",
+      "status": 500,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"code\":\"unknown_error\",\"type\":\"unknown_error\",\"message\":\"An unknown error occurred.\"}"
+    },
+    {
+      "name": "sc:profile after blank timezone",
+      "method": "GET",
+      "path": "/vendor/cottage-food/profile",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"profile\":{\"id\":\"<id:4>\",\"seller_id\":\"<id:5>\",\"operation_type\":\"BOTH\",\"jurisdiction_label\":\"Charleston County, SC\",\"state_code\":\"South Carolina\",\"permit_number\":\"SC-HB-0042\",\"permit_type_label\":\"Home-based food\",\"permit_issuer\":null,\"permit_issued_at\":null,\"permit_expires_at\":\"<D+10>\",\"food_handler_cert_number\":\"FH-9\",\"food_handler_expires_at\":\"<D-3>\",\"cap_period_start_month\":7,\"daily_meal_cap\":20,\"weekly_meal_cap\":60,\"timezone\":\"Mars/Olympus\",\"allows_pickup\":true,\"allows_delivery\":false,\"allows_shipping\":true,\"allows_out_of_state\":true,\"allows_wholesale\":false,\"label_disclosure_text\":\"Made in my home kitchen in Charleston.\",\"label_business_name\":\"Lowcountry Pantry\",\"label_address\":\"14 King St, Charleston SC\",\"show_address_publicly\":false,\"public_disclosure_opt_in\":true,\"metadata\":null,\"raw_annual_sales_cap_cents\":{\"value\":\"2500000\",\"precision\":20},\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null,\"annual_sales_cap_cents\":2500000}}"
+    },
+    {
+      "name": "sc:label create, another store's product",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:15>\",\"seller_id\":\"<id:5>\",\"product_id\":\"<id:16>\",\"botanical_formula_id\":null,\"product_name\":\"Borrowed Preserves\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[],\"allergens\":[],\"text\":\"Borrowed Preserves\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[\"ingredients\",\"net weight\"]}"
+    },
+    {
+      "name": "sc:label create, no such product",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:17>\",\"seller_id\":\"<id:5>\",\"product_id\":\"<id:18>\",\"botanical_formula_id\":null,\"product_name\":\"Ghost Jam\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[],\"allergens\":[],\"text\":\"Ghost Jam\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[\"ingredients\",\"net weight\"]}"
+    },
+    {
+      "name": "sc:label create, blank product id",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:19>\",\"seller_id\":\"<id:5>\",\"product_id\":\"\",\"botanical_formula_id\":null,\"product_name\":\"Blank Jam\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[],\"allergens\":[],\"text\":\"Blank Jam\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[\"ingredients\",\"net weight\"]}"
+    },
+    {
+      "name": "sc:label create, numeric product id",
+      "method": "POST",
+      "path": "/vendor/cottage-food/labels",
+      "status": 201,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"label\":{\"id\":\"<id:20>\",\"seller_id\":\"<id:5>\",\"product_id\":\"42\",\"botanical_formula_id\":null,\"product_name\":\"Number Jam\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},\"ingredients\":[],\"allergens\":[],\"text\":\"Number Jam\\nLowcountry Pantry\\n14 King St, Charleston SC\\nPermit #SC-HB-0042\\nMade in my home kitchen in Charleston.\",\"missing\":[\"ingredients\",\"net weight\"]}"
+    },
+    {
+      "name": "sc:labels after the product cases",
+      "method": "GET",
+      "path": "/vendor/cottage-food/labels",
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": "{\"labels\":[{\"id\":\"<id:20>\",\"seller_id\":\"<id:5>\",\"product_id\":\"42\",\"botanical_formula_id\":null,\"product_name\":\"Number Jam\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},{\"id\":\"<id:19>\",\"seller_id\":\"<id:5>\",\"product_id\":\"\",\"botanical_formula_id\":null,\"product_name\":\"Blank Jam\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},{\"id\":\"<id:17>\",\"seller_id\":\"<id:5>\",\"product_id\":\"<id:18>\",\"botanical_formula_id\":null,\"product_name\":\"Ghost Jam\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},{\"id\":\"<id:15>\",\"seller_id\":\"<id:5>\",\"product_id\":\"<id:16>\",\"botanical_formula_id\":null,\"product_name\":\"Borrowed Preserves\",\"net_weight_text\":null,\"ingredients\":null,\"allergens\":null,\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},{\"id\":\"<id:7>\",\"seller_id\":\"<id:5>\",\"product_id\":\"<id:8>\",\"botanical_formula_id\":null,\"product_name\":\"Benne Wafers\",\"net_weight_text\":null,\"ingredients\":[{\"name\":\"Flour\"},{\"name\":\"Sesame seeds\"}],\"allergens\":[\"wheat\",\"sesame\"],\"allergen_cross_contact_note\":null,\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":null,\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null},{\"id\":\"<id:6>\",\"seller_id\":\"<id:5>\",\"product_id\":null,\"botanical_formula_id\":null,\"product_name\":\"Pecan Pralines\",\"net_weight_text\":\"9 oz\",\"ingredients\":[{\"name\":\"Sugar\"},{\"name\":\"Pecans\",\"note\":\"toasted\"},{\"name\":\"Butter\"},{\"name\":\"Cream\"}],\"allergens\":[\"tree_nuts\",\"milk\"],\"allergen_cross_contact_note\":\"Made in a kitchen that also handles peanuts.\",\"disclosure_text_snapshot\":\"Made in my home kitchen in Charleston.\",\"business_name_snapshot\":\"Lowcountry Pantry\",\"address_snapshot\":\"14 King St, Charleston SC\",\"permit_number_snapshot\":\"SC-HB-0042\",\"seller_reviewed_at\":\"<instant>\",\"metadata\":null,\"created_at\":\"<instant>\",\"updated_at\":\"<instant>\",\"deleted_at\":null}]}"
+    },
+    {
+      "name": "store:disclosures route before it existed",
+      "method": "GET",
+      "path": "/store/cottage-food/disclosures?product_ids=<id:8>",
+      "status": 404,
+      "content_type": "text/html; charset=utf-8",
+      "body": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Error</title>\n</head>\n<body>\n<pre>Cannot GET /store/cottage-food/disclosures</pre>\n</body>\n</html>\n"
+    }
+  ]
+}

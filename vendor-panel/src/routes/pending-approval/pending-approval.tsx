@@ -5,6 +5,11 @@ import { useLogout } from "../../hooks/api/auth"
 import { useRegistrationStatus } from "../../hooks/api/users"
 import { Spinner } from "@medusajs/icons"
 import { clearAuthToken } from "../../lib/client"
+import {
+  isTokenRefreshFailure,
+  isTokenRefreshUnavailable,
+  storedTokenWasRefused,
+} from "../../lib/seller-token"
 
 /**
  * Pending Approval Page
@@ -14,7 +19,8 @@ import { clearAuthToken } from "../../lib/client"
  * but no approved seller account linked to it.
  */
 export const PendingApproval = () => {
-  const { registrationStatus, isPending, refetch } = useRegistrationStatus()
+  const { registrationStatus, isPending, isFetching, error, refetch } =
+    useRegistrationStatus()
   const { mutate: logout, isPending: isLoggingOut } = useLogout()
 
   const handleLogout = () => {
@@ -44,8 +50,32 @@ export const PendingApproval = () => {
     )
   }
 
+  // Approved, but the token stored at sign-up names no store and the one
+  // refresh did not replace it (lib/seller-token.ts): every /vendor call would
+  // answer 403, so the vendor signs in again, told why. Only for the token
+  // that failed: the error outlives it on the cached query.
+  if (isTokenRefreshFailure(error) && storedTokenWasRefused()) {
+    clearAuthToken()
+    return (
+      <Navigate
+        to={`/login?reason=${encodeURIComponent(error.message)}`}
+        replace
+      />
+    )
+  }
+
+  // Approved, and the refresh got no usable answer (a 429 from the auth
+  // limiter it shares with sign-in, a 5xx, the network): signing in again
+  // would meet the same, so the vendor is told and can try again here.
+  const unavailable = isTokenRefreshUnavailable(error) ? error.message : null
+  const refreshUnavailable = unavailable !== null
+
   // If user is approved and linked to a seller, redirect to dashboard
-  if (registrationStatus?.status === "approved" && registrationStatus.seller_id) {
+  if (
+    !refreshUnavailable &&
+    registrationStatus?.status === "approved" &&
+    registrationStatus.seller_id
+  ) {
     return <Navigate to="/dashboard" replace />
   }
 
@@ -56,6 +86,20 @@ export const PendingApproval = () => {
 
   // Render appropriate content based on status
   const renderContent = () => {
+    if (refreshUnavailable) {
+      return (
+        <>
+          <Heading>Your store is approved</Heading>
+          <Text size="small" className="text-ui-fg-subtle text-center mt-2 max-w-[320px]">
+            {unavailable}
+          </Text>
+          <Button className="mt-4" onClick={handleRefresh} disabled={isFetching}>
+            Try again
+          </Button>
+        </>
+      )
+    }
+
     if (registrationStatus?.status === "approved" && !registrationStatus.seller_id) {
       return (
         <>
@@ -111,6 +155,13 @@ export const PendingApproval = () => {
                 </Text>
               </div>
             )}
+            <Text size="small" className="text-ui-fg-subtle text-center mt-4 max-w-[320px]">
+              You can apply again with the same email and password, for
+              example after changing what the note asks for.
+            </Text>
+            <Link to="/register" className="mt-4">
+              <Button>Apply again</Button>
+            </Link>
             <Text size="xsmall" className="text-ui-fg-muted text-center mt-4 max-w-[280px]">
               Please contact support if you believe this is an error or would like more information.
             </Text>
@@ -129,6 +180,9 @@ export const PendingApproval = () => {
             <Text size="small" className="text-ui-fg-subtle text-center mt-2 max-w-[320px]">
               Your seller registration has been cancelled. You may submit a new registration if you wish to join as a seller.
             </Text>
+            <Link to="/register" className="mt-4">
+              <Button>Apply again</Button>
+            </Link>
           </>
         )
 

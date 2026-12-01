@@ -2,7 +2,16 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { COTTAGE_FOOD_MODULE } from "../../../../modules/cottage-food"
 import type CottageFoodModuleService from "../../../../modules/cottage-food/service"
 import { getSellerId } from "../../quests/_helpers"
-import { sanitizeIngredients, sanitizeAllergens } from "../_helpers"
+import {
+  labelForResponse,
+  ownedProductId,
+  platesOn,
+  renderedForResponse,
+  sanitizeAllergenDetails,
+  sanitizeAllergens,
+  sanitizeIngredients,
+} from "../_helpers"
+import { sellerRuleView } from "../_rules"
 
 /**
  * GET /vendor/cottage-food/labels
@@ -18,16 +27,17 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
     { order: { created_at: "DESC" } }
   )
 
-  res.json({ labels })
+  res.json({ labels: labels.map(labelForResponse) })
 }
 
 interface CreateLabelBody {
   product_name?: string
-  product_id?: string
+  product_id?: unknown
   botanical_formula_id?: string
   net_weight_text?: string
   ingredients?: unknown
   allergens?: unknown
+  allergen_details?: unknown
   allergen_cross_contact_note?: string
 }
 
@@ -42,6 +52,16 @@ interface CreateLabelBody {
  * Producer and disclosure lines are snapshotted off the profile at creation
  * time so a label already printed and stuck on a jar keeps reading the way it
  * read when it was printed.
+ *
+ * `product_id`, when given, must be a product of this seller's store (Mercur's
+ * seller–product link); anything else, another store's product included, is
+ * 404 "Product not found" and nothing is written (`ownedProductId`). The
+ * store is the caller's, from the session, never the body.
+ *
+ * With FF_PLATES_V1 on the label also takes `allergen_details` (for example
+ * `{ tree_nuts: ["pecans"] }`) and snapshots the rules it is made under: the
+ * reviewed statement is printed verbatim; a draft never is. No rule refuses a
+ * label.
  */
 export const POST = async (
   req: MedusaRequest<CreateLabelBody>,
@@ -57,10 +77,14 @@ export const POST = async (
     return res.status(400).json({ message: "product_name is required" })
   }
 
+  const product = await ownedProductId(req.scope, sellerId, body.product_id)
+  if (!product.ok) return res.status(404).json({ message: "Product not found" })
+
   const service = req.scope.resolve<CottageFoodModuleService>(COTTAGE_FOOD_MODULE)
-  const label = await service.createLabelForSeller(sellerId, {
+  const rules = await sellerRuleView(req.scope, () => service.getProfileForSeller(sellerId))
+  const data: Record<string, unknown> = {
     product_name: productName.slice(0, 300),
-    product_id: body.product_id ?? null,
+    product_id: product.value,
     botanical_formula_id: body.botanical_formula_id ?? null,
     net_weight_text:
       typeof body.net_weight_text === "string"
@@ -72,8 +96,11 @@ export const POST = async (
       typeof body.allergen_cross_contact_note === "string"
         ? body.allergen_cross_contact_note.trim().slice(0, 500) || null
         : null,
-  })
+  }
+  if (platesOn()) data.allergen_details = sanitizeAllergenDetails(body.allergen_details) ?? null
 
-  const rendered = await service.renderLabel((label as { id: string }).id)
-  res.status(201).json(rendered)
+  const label = await service.createLabelForSeller(sellerId, data, rules)
+
+  const rendered = await service.renderLabel((label as { id: string }).id, rules)
+  res.status(201).json(renderedForResponse(rendered))
 }

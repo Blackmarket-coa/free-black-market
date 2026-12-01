@@ -548,6 +548,15 @@ describe("placeOrder on the main checkout's 409s", () => {
     "Your order was not placed, because we could not check your cart just now. Please try again in a moment."
   const NOTHING_TO_PAY_MESSAGE =
     "Your order was not placed: orders with nothing to pay can't be placed yet. You have not been charged."
+  // The two that delete the cart's payment sessions before they answer
+  // (backend `cartSellerInactiveMessage` and
+  // `CART_PAYMENT_AMOUNT_MISMATCH_MESSAGE`); the button keeps their message
+  // past the page that comes back without the session
+  // (lib/helpers/place-order-refusal.ts).
+  const SELLER_INACTIVE_MESSAGE =
+    'Your order was not placed: "Heirloom Tomatoes" is from a seller that is not taking orders right now. Please remove it from your cart and place your order again. You have not been charged.'
+  const AMOUNT_MISMATCH_MESSAGE =
+    "Your order total changed after you chose how to pay, so your order was not placed and your card was not charged. If your card shows a pending authorization, it will be released. Please choose your payment method again to pay the current total."
 
   const refusal = (error: Record<string, unknown>) => ({
     ok: false,
@@ -615,6 +624,8 @@ describe("placeOrder on the main checkout's 409s", () => {
     ["cart_completion_incomplete", INCOMPLETE_MESSAGE],
     ["cart_completion_check_failed", CHECK_FAILED_MESSAGE],
     ["cart_nothing_to_pay", NOTHING_TO_PAY_MESSAGE],
+    ["cart_seller_inactive", SELLER_INACTIVE_MESSAGE],
+    ["cart_payment_amount_mismatch", AMOUNT_MISMATCH_MESSAGE],
   ])("on %s shows the message and keeps the cart, so the buyer can try again", async (code, message) => {
     const answer = refusal({ code, message })
     h.fetchQuery.mockResolvedValue(answer)

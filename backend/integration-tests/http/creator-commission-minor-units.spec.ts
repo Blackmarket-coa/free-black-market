@@ -8,6 +8,7 @@ import jwt from "jsonwebtoken"
 import { CREATOR_ATTRIBUTION_MODULE } from "../../src/modules/creator-attribution"
 import { CommissionStatus } from "../../src/modules/creator-attribution/models/order-attribution"
 import { HAWALA_LEDGER_MODULE } from "../../src/modules/hawala-ledger"
+import { CREATOR_REWARD_POOLS_FLAG } from "../../src/modules/hawala-ledger/vendor-transfer-switches"
 import { PAYOUT_BREAKDOWN_MODULE } from "../../src/modules/payout-breakdown"
 import { PHASE0_FEATURE_FLAGS } from "../../src/shared/feature-flags"
 import { AMOUNT_UNIT_METADATA_KEY, AMOUNT_UNIT_MINOR } from "../../src/shared/minor-units"
@@ -35,8 +36,9 @@ const CARD = PHASE0_FEATURE_FLAGS.CARD_ORDER_LEDGER_V1
  * `POST /store/carts/:id/attribution`, then `POST /store/carts/:id/complete`
  * (Mercur's `split-and-complete-cart`, which emits `order.placed`), with the
  * booted app's own subscribers. Fixtures as in order-confirmation-email.spec.ts
- * (Mercur's order_set display_id trigger, Stripe replaced on the registered
- * provider instance). Settlement, the approve-held job and the refund
+ * (Stripe replaced on the registered provider instance; Mercur's order set is
+ * written through FBM's own `order_set.display_id` migration, with no fixture
+ * of its own). Settlement, the approve-held job and the refund
  * reversal are the real subscriber, job and ledger.
  *
  * Before the fix the subscriber passed Medusa's major-unit subtotal (25 for
@@ -58,22 +60,6 @@ medusaIntegrationTestRunner({
     const hawala = () => container().resolve(HAWALA_LEDGER_MODULE)
 
     let drainSubscribers: () => Promise<void> = async () => {}
-
-    beforeAll(async () => {
-      await container().resolve(ContainerRegistrationKeys.PG_CONNECTION).raw(`
-        CREATE OR REPLACE FUNCTION fbm_test_order_set_display_id() RETURNS trigger AS $$
-        BEGIN
-          IF NEW.display_id IS NULL THEN
-            NEW.display_id := nextval(pg_get_serial_sequence('order_set', 'display_id'));
-          END IF;
-          RETURN NEW;
-        END
-        $$ LANGUAGE plpgsql;
-        DROP TRIGGER IF EXISTS fbm_test_order_set_display_id ON order_set;
-        CREATE TRIGGER fbm_test_order_set_display_id BEFORE INSERT ON order_set
-          FOR EACH ROW EXECUTE FUNCTION fbm_test_order_set_display_id();
-      `)
-    })
 
     beforeEach(() => {
       delete process.env[CARD]
@@ -1529,16 +1515,25 @@ medusaIntegrationTestRunner({
           // (1) A creator reward pool funded out of the vendor's earnings:
           // the ledger call `POST /v1/seller/programs/:id/reward-pools`
           // makes once it has stored the pool, with that route's arguments.
-          // The call, not the route: on a database built from the migrations
-          // the route answers 400 before it, because `reward_pool` has no
-          // `raw_total_cents` column there (SD-63 in docs/AUDIT_DEBT.md).
+          // The call, not the route: it was written when the route answered
+          // 400 before reaching it on a migrated database, `reward_pool`
+          // having no `raw_total_cents` column until SD-63's migrations.
+          // Reward pools are off unless their switch is on
+          // (hawala-ledger/vendor-transfer-switches.ts), so it is on for
+          // this one call: what is checked here is how such a debit is
+          // listed once one exists.
           const funded = await storefrontOrder()
-          await hawala().fundCreatorRewardPool({
-            poolId: `rpool_${uid()}`,
-            funderSellerId: funded.vendor.id,
-            amountCents: 2000,
-            currencyCode: "USD",
-          })
+          process.env[CREATOR_REWARD_POOLS_FLAG] = "1"
+          try {
+            await hawala().fundCreatorRewardPool({
+              poolId: `rpool_${uid()}`,
+              funderSellerId: funded.vendor.id,
+              amountCents: 2000,
+              currencyCode: "USD",
+            })
+          } finally {
+            delete process.env[CREATOR_REWARD_POOLS_FLAG]
+          }
           const fundedDebits = await debitsOf(funded.vendor.id)
           expect(fundedDebits).toHaveLength(1)
           expect(fundedDebits[0]).toMatchObject({ entry_type: "TRANSFER", status: "COMPLETED", reference_type: "CREATOR_REWARD_POOL", order_id: null })

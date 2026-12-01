@@ -37,18 +37,20 @@ jest.setTimeout(240 * 1000)
  * subscription checkouts, over their workflows and store routes, in the two
  * settlement specs; the decision and the step in their unit specs.
  *
- * One fixture is not FBM's behaviour, and says so. On a database migrated
- * from scratch, as this one is, Mercur 1.5.0 cannot create an order set at
- * all: its migration makes `order_set.display_id` a `serial` (NOT NULL,
- * defaulting to the sequence), while its model declares
- * `model.number().nullable()`, and Medusa's DML writes `null` into an unset
- * nullable property before create (`define-property.js`). The insert then
- * names `display_id = NULL`, Postgres refuses it, and the route answers 400
- * "Cannot set field 'display_id' of Order set to null" for every cart, before
- * any order exists (seen here first). Whether production's schema has the
- * same column is not visible from this tree. The `beforeAll` below gives the
- * column what its migration intended — the sequence's next value when the
- * model writes null — so that Mercur's checkout can run here at all.
+ * On a database migrated from scratch, as this one is, Mercur 1.5.0 alone
+ * cannot create an order set at all: its migration makes
+ * `order_set.display_id` a `serial` (NOT NULL, defaulting to the sequence),
+ * while its model declares `model.number().nullable()`, and Medusa's DML
+ * writes `null` into an unset nullable property before create
+ * (`define-property.js`). The insert then names `display_id = NULL`,
+ * Postgres refuses it, and the route answered 400 "Cannot set field
+ * 'display_id' of Order set to null" for every cart, before any order existed
+ * (seen here first). This spec used to install a trigger on its own test
+ * database to get past that. FBM's migration now installs it for every
+ * database `medusa db:migrate` builds, production's included
+ * (`seller-extension`'s `Migration20261117OrderSetDisplayIdDefault`), and
+ * this spec runs on that migration alone: without it, the finished-checkout
+ * case fails on Mercur's 400.
  */
 medusaIntegrationTestRunner({
   inApp: true,
@@ -92,26 +94,6 @@ medusaIntegrationTestRunner({
     })
     afterEach(() => {
       jest.restoreAllMocks()
-    })
-
-    // Mercur 1.5.0's model writes NULL into its own serial column (see the
-    // header): give the row the sequence's next value instead, as the
-    // column's default would. A test-database fixture, not FBM behaviour.
-    beforeAll(async () => {
-      const pg = container().resolve(ContainerRegistrationKeys.PG_CONNECTION)
-      await pg.raw(`
-        CREATE OR REPLACE FUNCTION fbm_test_order_set_display_id() RETURNS trigger AS $$
-        BEGIN
-          IF NEW.display_id IS NULL THEN
-            NEW.display_id := nextval(pg_get_serial_sequence('order_set', 'display_id'));
-          END IF;
-          RETURN NEW;
-        END
-        $$ LANGUAGE plpgsql;
-        DROP TRIGGER IF EXISTS fbm_test_order_set_display_id ON order_set;
-        CREATE TRIGGER fbm_test_order_set_display_id BEFORE INSERT ON order_set
-          FOR EACH ROW EXECUTE FUNCTION fbm_test_order_set_display_id();
-      `)
     })
 
     /**

@@ -2,11 +2,14 @@ import { createLogger } from "../../../shared/logger"
 import type { VendorRequest } from "../types"
 const log = createLogger("api/vendor/seller-products")
 import { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
-import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
+import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import { createProductsWorkflow } from "@medusajs/medusa/core-flows"
 import type { CreateProductWorkflowInputDTO } from "@medusajs/framework/types"
-import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { sellerIdForVendorActor } from "../../../shared/seller-actor"
+import { resolveAllowedListingType } from "../../../shared/listing-type-guard"
+import { linkProductListingType } from "../../../shared/listing-type-link"
+import { refuseOtherStoresRecords } from "../../../shared/vendor-product-body"
+import { forbidden } from "../../../shared/community-read-access"
 
 type VariantPrice = {
   amount?: number | string | null
@@ -75,52 +78,8 @@ function getErrorStatus(error) {
   return 500
 }
 
-async function linkSellerInventoryItems(
-  req: MedusaRequest,
-  sellerId: string,
-  productId: string
-) {
-  const query = req.scope.resolve(ContainerRegistrationKeys.QUERY)
-  const remoteLink = req.scope.resolve(ContainerRegistrationKeys.REMOTE_LINK)
-
-  const { data: variants } = await query.graph({
-    entity: "product_variant",
-    fields: ["inventory_items.inventory_item_id"],
-    filters: { product_id: productId },
-  })
-
-  const inventoryItemIds = [
-    ...new Set(
-      (variants || [])
-        .flatMap((variant) => variant.inventory_items || [])
-        .map((item) => item?.inventory_item_id)
-        .filter(Boolean)
-    ),
-  ]
-
-  await Promise.all(
-    inventoryItemIds.map(async (inventory_item_id) => {
-      try {
-        await remoteLink.create({
-          [SELLER_MODULE]: { seller_id: sellerId },
-          [Modules.INVENTORY]: { inventory_item_id },
-        })
-      } catch (error) {
-        const message = error?.message || ""
-        const isAlreadyLinked =
-          message.includes("already exists") || message.includes("duplicate")
-
-        if (!isAlreadyLinked) {
-          throw error
-        }
-      }
-    })
-  )
-}
-
 export async function POST(req: MedusaRequest, res: MedusaResponse) {
   const query = req.scope.resolve(ContainerRegistrationKeys.QUERY)
-  const remoteLink = req.scope.resolve(ContainerRegistrationKeys.REMOTE_LINK)
   const sellerId = (req as VendorRequest)._seller_id || (req as VendorRequest).auth_context?.actor_id
 
   if (!sellerId) {
@@ -151,27 +110,42 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       productData.variants = variants
     }
 
+    // Only the caller's own shipping profile and inventory items: the body
+    // goes to createProductsWorkflow as it is (shared/vendor-product-body.ts).
+    // 403 whether the record is another store's or names nothing, as every
+    // refusal of someone else's record here is.
+    const refusal = await refuseOtherStoresRecords(req.scope, resolvedSellerId, productData)
+    if (refusal) {
+      log.warn(`Refused a product for seller ${resolvedSellerId}: ${refusal}`)
+      return forbidden(res)
+    }
+
+    // The listing type the request names, or the seller's playbook's default
+    // (the vendor panel's form names none). The route middleware checked it
+    // too; read here as well so the link below records what was allowed.
+    const listingTypeId = await resolveAllowedListingType(req.scope, {
+      sellerId: resolvedSellerId,
+      additionalData: additional_data,
+    })
+
     const { result } = await createProductsWorkflow(req.scope).run({
       input: {
         products: [productData as CreateProductWorkflowInputDTO],
-        additional_data,
+        // The caller's own store, never one the body names. Mercur's
+        // productsCreated hook links the product, its inventory items and
+        // the store's default shipping profile to `additional_data.seller_id`,
+        // inside the workflow, as its own POST /vendor/products does. This
+        // route passed the body's additional_data through and linked the
+        // product and inventory itself afterwards, so the product got no
+        // shipping profile (Medusa's cart completion needs one), and a body
+        // naming another store's seller_id linked the product to that store.
+        additional_data: { ...additional_data, seller_id: resolvedSellerId },
       },
     })
 
     const createdProduct = result[0]
 
-    try {
-      await remoteLink.create({
-        [SELLER_MODULE]: { seller_id: resolvedSellerId },
-        [Modules.PRODUCT]: { product_id: createdProduct.id },
-      })
-
-      await linkSellerInventoryItems(req, resolvedSellerId, createdProduct.id)
-    } catch (linkError) {
-      log.warn(
-        `Could not create seller-product link for ${createdProduct.id}: ${linkError.message}`
-      )
-    }
+    await linkProductListingType(req.scope, createdProduct.id, listingTypeId)
 
     const { data: products } = await query.graph({
       entity: "product",
@@ -189,6 +163,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
         "images.*",
         "variants.*",
         "variants.prices.*",
+        "listing_type.catalog_id",
       ],
       filters: { id: createdProduct.id },
     })

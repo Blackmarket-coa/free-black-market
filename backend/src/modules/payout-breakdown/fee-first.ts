@@ -52,6 +52,50 @@
 export const DEFAULT_PROCESSING_PERCENT = 2.9
 export const DEFAULT_PROCESSING_FIXED_CENTS = 30
 
+/** The card-processing estimate a settlement charges with, and whether it is the documented default. */
+export type ProcessingEstimate = { percent: number; fixedCents: number; configFallback: boolean }
+
+/** The documented default estimate, flagged as a fallback. */
+export function documentedDefaultProcessingEstimate(): ProcessingEstimate {
+  return {
+    percent: DEFAULT_PROCESSING_PERCENT,
+    fixedCents: DEFAULT_PROCESSING_FIXED_CENTS,
+    configFallback: true,
+  }
+}
+
+/**
+ * The processing estimate a payout_config row gives, by the one rule the
+ * order.placed settlement (`subscribers/hawala-order-payment.ts`
+ * `readProcessingEstimate`) and the recipe costing's fee context
+ * (`shared/platform-fee.ts` `readSettlementProcessingEstimate`) both apply,
+ * so what a seller is quoted and what the seller is charged cannot read the
+ * same row two ways (PL-5 review round: the costing kept a copy of the rule,
+ * held to the settlement's by a spec that compared source text, and two
+ * divergent rules got past it).
+ *
+ * `payment_processing_percent` and `payment_processing_fixed` are each read
+ * with `Number()`, so text that reads as a number is taken and null or ""
+ * read as 0. Accepted: a finite percentage in 0..100 and a whole,
+ * non-negative, safe number of cents. Anything else is the documented
+ * default, `configFallback: true`. The row itself must be there: a caller
+ * that could not read one uses `documentedDefaultProcessingEstimate`.
+ */
+export function processingEstimateFromConfig(config: {
+  payment_processing_percent?: unknown
+  payment_processing_fixed?: unknown
+}): ProcessingEstimate {
+  const percent = Number(config.payment_processing_percent)
+  const fixedCents = Number(config.payment_processing_fixed)
+  if (
+    Number.isFinite(percent) && percent >= 0 && percent <= 100 &&
+    Number.isSafeInteger(fixedCents) && fixedCents >= 0
+  ) {
+    return { percent, fixedCents, configFallback: false }
+  }
+  return documentedDefaultProcessingEstimate()
+}
+
 /** One ten-thousandth of a percent. 2.9% → 29 000, 3% → 30 000, 100% → 1 000 000. */
 const PERCENT_SCALE = 10_000
 const WHOLE = 100 * PERCENT_SCALE

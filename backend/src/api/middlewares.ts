@@ -30,6 +30,7 @@ import {
   strictAuthRateLimiter,
   supplierWebhookRateLimiter,
   trustProxyMiddleware,
+  vendorProductionRecipesRateLimiter,
   vendorRegistrationRateLimiter,
   wholesaleApplicationRateLimiter,
 } from "../shared/rate-limiter";
@@ -39,7 +40,11 @@ import { refuseServerOwnedCustomerMetadata } from "./middlewares/server-owned-cu
 import { refuseUnfinishedCartCompletion } from "./middlewares/cart-completion-finished";
 import { refuseGuardedCartCompletion } from "./middlewares/cart-completion-guards";
 import { cartPaymentMiddlewareRoutes } from "./middlewares/cart-payment-refresh";
+import { paymentWebhookMiddlewareRoutes } from "./middlewares/payment-webhook-filter";
+import { manualPaymentSessionMiddlewareRoutes } from "./middlewares/manual-payment-session-guard";
+import { exceptCommunityReads } from "./middlewares/community-write-gate";
 import { refuseCoreStoreReturnCreate } from "./middlewares/refuse-core-store-return";
+import { refuseDeliveryWorkflowRun } from "./middlewares/refuse-delivery-workflow-run";
 import { refuseTakenEmailRegistration } from "./middlewares/refuse-taken-email-registration";
 import {
   refuseSharedPaymentOrderCancel,
@@ -55,10 +60,14 @@ import { ensureSellerContext } from "./vendor/_middlewares";
 import { deliveryMiddlewareRoutes } from "./deliveries/[id]/_middlewares";
 import { storeCollectiveMiddlewareRoutes } from "./store/collective/_middlewares";
 import { storeHawalaMiddlewareRoutes } from "./store/hawala/_middlewares";
+import { storePortalMiddlewareRoutes } from "./store/portal/_middlewares";
 import { mutualAidMiddlewareRoutes } from "./store/mutual-aid/_middlewares";
 import { storePublicFieldsMiddlewares } from "./middlewares/store-public-fields";
 import { vendorHawalaMiddlewareRoutes } from "./vendor/hawala/_middlewares";
 import { vendorWellnessMiddlewareRoutes } from "./vendor/wellness/_middlewares";
+import { vendorInventoryOwnershipMiddlewareRoutes } from "./vendor/inventory-items/_middlewares";
+import { vendorStockLocationOwnershipMiddlewareRoutes } from "./vendor/stock-locations/_middlewares";
+import { vendorReservationOwnershipMiddlewareRoutes } from "./vendor/reservations/_middlewares";
 import { requireSellerContextV1 } from "./middlewares/seller-context-v1";
 import { barePrefixAuthMiddlewareRoutes } from "./middlewares/bare-prefix-auth";
 import { CreateVenueSchema } from "./admin/venues/route";
@@ -67,6 +76,7 @@ import { GetTicketProductSeatsSchema } from "./store/ticket-products/[id]/seats/
 import { requireFeatureFlagMiddleware } from "../shared/runtime-module-gates";
 import { requirePlanFeature } from "./middlewares/require-plan-feature";
 import { enforceListingTypeAllowed } from "../shared/listing-type-guard";
+import { refuseOtherStoresVariantItems } from "../shared/vendor-product-body";
 import { enforceSameOriginForCookieAuth } from "../shared/csrf-guard";
 import { sanitizedErrorHandler } from "../shared/error-sanitizer";
 import { attachStorefrontContext, requireStorefrontContext } from "./middlewares/tenancy-context";
@@ -659,16 +669,23 @@ const COMMUNITY_WRITE_PREFIXES = [
   "/store/volunteer-logs",
   "/store/vendor-hype/markets",
 ]
+// A read sent as POST under one of these prefixes is not a write and does not
+// need a login: `COMMUNITY_WRITE_GATE_EXEMPT_READS` names each by method and
+// whole path (today only the storefront's delivery eligibility check, `POST
+// /store/delivery-zones/check`, which guests call while choosing delivery).
+// Every other write under the prefixes is gated as before.
+const communityWriteGate = () =>
+  exceptCommunityReads(authenticate(COMMUNITY_WRITE_ACTORS, ["bearer", "session"]))
 const communityWriteAuthMatchers = COMMUNITY_WRITE_PREFIXES.flatMap((prefix) => [
   {
     matcher: prefix,
     method: COMMUNITY_WRITE_VERBS,
-    middlewares: [authenticate(COMMUNITY_WRITE_ACTORS, ["bearer", "session"])],
+    middlewares: [communityWriteGate()],
   },
   {
     matcher: `${prefix}/**`,
     method: COMMUNITY_WRITE_VERBS,
-    middlewares: [authenticate(COMMUNITY_WRITE_ACTORS, ["bearer", "session"])],
+    middlewares: [communityWriteGate()],
   },
 ])
 
@@ -714,6 +731,21 @@ export default defineMiddlewares({
       middlewares: [
         trustProxyMiddleware,
         publicStoreCorsMiddleware,
+        publicCatalogRateLimiter,
+      ],
+    },
+    {
+      // Plates pilot, Phase 6: home-kitchen disclosures for up to 50 products
+      // at a time (allergens per product, what each seller published, and
+      // the reviewed rule text for their state). A public read that takes
+      // ids, so it is limited per visitor IP like the catalog. The flag goes
+      // first: with FF_PLATES_V1 off the route is a 404 that counts against
+      // no limit (the handler repeats the check).
+      matcher: "/store/cottage-food/disclosures",
+      method: "GET",
+      middlewares: [
+        requireFeatureFlagMiddleware("PLATES_V1"),
+        trustProxyMiddleware,
         publicCatalogRateLimiter,
       ],
     },
@@ -942,6 +974,13 @@ export default defineMiddlewares({
       matcher: "/vendor/seller-products",
       method: "POST",
       middlewares: [enforceListingTypeAllowed],
+    },
+    // Mercur's variant create: only inventory items of the caller's own store
+    // (the create routes check theirs in the handler; this one is Mercur's).
+    {
+      matcher: "/vendor/products/:id/variants",
+      method: "POST",
+      middlewares: [refuseOtherStoresVariantItems],
     },
     // Auth write routes - login and register (tighter rate limit)
     {
@@ -1265,23 +1304,54 @@ export default defineMiddlewares({
     // limits only (Mercur already requires seller auth on /vendor/*). Store
     // collective and mutual-aid: required customer on the writes (every handler
     // also 401s). Deliveries: the only auth `/deliveries/:id/*` has — it is
-    // outside every framework default.
+    // outside every framework default. Vendor inventory: Mercur's inventory-level
+    // and item writes, its stock-location DELETE and a reservation's line item
+    // refused unless every record named is the caller's store's (Mercur's own
+    // batch check compares two empty lists; the rest checked nothing that held).
     ...storeHawalaMiddlewareRoutes,
+    // The unified member portal (docs/contracts/unified-portal-v1.md):
+    // FF_UNIFIED_PORTAL_V1 first, then a customer bearer, then the live-login
+    // check, then the per-actor limiters (store/portal/_middlewares.ts).
+    ...storePortalMiddlewareRoutes,
     ...vendorHawalaMiddlewareRoutes,
     ...vendorWellnessMiddlewareRoutes,
+    ...vendorInventoryOwnershipMiddlewareRoutes,
+    ...vendorStockLocationOwnershipMiddlewareRoutes,
+    ...vendorReservationOwnershipMiddlewareRoutes,
     ...storeCollectiveMiddlewareRoutes,
     ...mutualAidMiddlewareRoutes,
     ...storePublicFieldsMiddlewares,
     ...deliveryMiddlewareRoutes,
+    // Medusa's payment webhook, POST /hooks/payment/:provider: the Stripe
+    // events its handler would act on (payment_intent created, processing,
+    // amount_capturable_updated, succeeded) are answered 200 and dropped
+    // before it runs, because its processPaymentWorkflow completes a cart
+    // Mercur already completed again and refunds it on the failure
+    // (src/api/middlewares/payment-webhook-filter.ts). Every other event, the
+    // failure, refund and dispute ones FBM's subscribers read included,
+    // reaches Medusa's route with its raw body untouched.
+    ...paymentWebhookMiddlewareRoutes,
+    // Medusa's POST /store/payment-collections/:id/payment-sessions: a session
+    // on Medusa's manual provider (pp_system_*), which charges nobody, is
+    // refused 400 manual_payment_not_allowed unless
+    // FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1. The completion guards alone could be
+    // raced at the main checkout: a manual session opened between the guard's
+    // read and Mercur's was paid on
+    // (src/api/middlewares/manual-payment-session-guard.ts).
+    ...manualPaymentSessionMiddlewareRoutes,
     // The main checkout, POST /store/carts/:id/complete (Mercur's route), has
     // three middlewares of FBM's, and they run in the order this file declares
     // them (one matcher and method: the route sorter keeps declaration order).
-    // 1. FBM's cart-completion guards, the tier, Coalition Credits and
-    //    order-cycle ones, which Mercur's workflow never runs (SD-54,
+    // 1. FBM's cart-completion guards, the tier, Coalition Credits,
+    //    order-cycle and manual-payment-provider ones, which Mercur's workflow
+    //    never runs (SD-54,
     //    SD-72 (a); src/api/middlewares/cart-completion-guards.ts). It also
     //    answers 409 itself for a cart Medusa's own workflow completed (which
-    //    Mercur's run would cancel the payment of) and for a cart it cannot
-    //    check. It only reads and refuses, so it goes first.
+    //    Mercur's run would cancel the payment of), a cart that owes nothing,
+    //    a cart holding a line from a seller that is not active, and a cart it
+    //    cannot check. It goes first: it writes nothing but, on the inactive
+    //    seller's refusal, the deletion of the cart's open payment sessions,
+    //    which releases the buyer's card hold.
     // 2. The payment-amount check, from the spread below (SD-115). It can
     //    write (it puts a refused cart's payment side right, and retires
     //    orphaned payments before a completion goes on), so it runs only for a
@@ -1426,6 +1496,19 @@ export default defineMiddlewares({
         requirePlanFeature("vendor.production_ledger"),
       ],
     },
+    // Recipe costing (Plates Phase 5, PL-5): the same kill switch and the
+    // same plan key as batch costing, so the two go on and off together.
+    // Then a budget per store (60 a minute, every route and verb): a costing
+    // is CPU-bound in its price search (PL-5 review, finding 3).
+    {
+      matcher: "/vendor/production-recipes*",
+      middlewares: [
+        authenticate("seller", "bearer"),
+        requireFeatureFlagMiddleware("PRODUCTION_COSTING_V1"),
+        requirePlanFeature("vendor.production_ledger"),
+        vendorProductionRecipesRateLimiter,
+      ],
+    },
     {
       matcher: "/vendor/funds*",
       middlewares: [
@@ -1455,6 +1538,16 @@ export default defineMiddlewares({
         authenticate("seller", "bearer"),
         requireFeatureFlagMiddleware("NURSERY_VERTICAL_V1"),
         requirePlanFeature("vendor.nursery"),
+      ],
+    },
+    // Plates pilot: what FBM's sources say about a state's home-based food
+    // rules, for the seller to read. Flag-gated (404 when off) and not
+    // plan-gated: this is information every seller is shown, on every plan.
+    {
+      matcher: "/vendor/plates*",
+      middlewares: [
+        authenticate("seller", "bearer"),
+        requireFeatureFlagMiddleware("PLATES_V1"),
       ],
     },
     // Plan self-service. Authenticated but deliberately NOT plan-gated: a
@@ -1685,6 +1778,14 @@ export default defineMiddlewares({
       matcher: "/admin/workflows-executions/:workflow_id/run",
       method: "POST",
       middlewares: [refuseSharedPaymentWorkflowRun],
+    },
+    // SD-148: the runner is the one way left to start handle-delivery-workflow,
+    // which turns a cart into an order with no payment, now that
+    // POST /store/deliveries is refused. 403 for that id; every other id passes.
+    {
+      matcher: "/admin/workflows-executions/:workflow_id/run",
+      method: "POST",
+      middlewares: [refuseDeliveryWorkflowRun],
     },
     // Ticket booking routes - admin venues
     {

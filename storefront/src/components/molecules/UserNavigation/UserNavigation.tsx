@@ -7,12 +7,19 @@ import {
   NavigationItem,
 } from "@/components/atoms"
 import { BugReportButton } from "@/components/molecules/BugReportButton/BugReportButton"
+import { PortalSignOutButton } from "@/components/sections/Portal/PortalSignOutButton"
 import { useMatrixChat } from "@/providers/MatrixChatProvider"
 import { usePathname } from "next/navigation"
 import { phase1ModuleFlags } from "@/lib/feature-flags"
 
 // Exported for its spec. Built once at module load from the build-time flags.
 export const navigationItems = [
+  // The unified member portal (NEXT_PUBLIC_FF_UNIFIED_PORTAL_V1) only: its
+  // home, which is `/user` itself, and the survey that builds it. Absent
+  // with the flag off, so the list is what it was before the portal.
+  ...(phase1ModuleFlags.unifiedPortal
+    ? [{ label: "Your portal", href: "/user" }]
+    : []),
   {
     label: "Orders",
     href: "/user/orders",
@@ -47,6 +54,9 @@ export const navigationItems = [
   ...(phase1ModuleFlags.consumerSubscriptions
     ? [{ label: "Subscriptions", href: "/user/subscriptions" }]
     : []),
+  ...(phase1ModuleFlags.unifiedPortal
+    ? [{ label: "Your build", href: "/user/build" }]
+    : []),
 ]
 
 export const UserNavigation = () => {
@@ -78,7 +88,13 @@ export const UserNavigation = () => {
         Settings
       </NavigationItem>
       <BugReportButton variant="menu-item" className="px-4" />
-      <LogoutButton className="w-full text-left" />
+      {/* With the portal flag on, a sign-out that takes the session lock and
+          says it is working; with it off, today's button. */}
+      {phase1ModuleFlags.unifiedPortal ? (
+        <PortalSignOutButton />
+      ) : (
+        <LogoutButton className="w-full text-left" />
+      )}
     </Card>
   )
 }

@@ -7,9 +7,15 @@ import { PAYOUT_BREAKDOWN_MODULE } from "../modules/payout-breakdown"
 import type PayoutBreakdownService from "../modules/payout-breakdown/service"
 import {
   ZERO_FEE_TRANSACTION_KINDS,
+  type PlatformFeeSource,
   type PlatformFeeTransactionKind,
   type ResolvedPlatformFee,
 } from "../modules/payout-breakdown/fee-resolution"
+import {
+  documentedDefaultProcessingEstimate,
+  processingEstimateFromConfig,
+  type ProcessingEstimate,
+} from "../modules/payout-breakdown/fee-first"
 
 const log = createLogger("shared/platform-fee")
 
@@ -165,4 +171,145 @@ export async function resolveSellerPlatformFeePercent(
  */
 export function feeFirstSplitEnabled(): boolean {
   return featureFlagState.isEnabled("FEE_FIRST_SPLIT_V1")
+}
+
+/**
+ * The fees a seller's sale is settled with, for showing a seller what a price
+ * would pay them (Plates Phase 5, PL-5: recipe costing and the batch rollup).
+ *
+ * It answers with what the order.placed settlement
+ * (`subscribers/hawala-order-payment.ts`) would use for the same seller at
+ * this moment, read the same way:
+ *
+ * - **model**: `fee_first` when `feeFirstSplitEnabled()`, else `absorbed`.
+ * - **commission**: `resolveSellerPlatformFee`, the call the settlement makes
+ *   (kind `sale`; override, then plan, then platform default).
+ * - **processing** (`fee_first` only): payout_config's
+ *   `payment_processing_percent` / `payment_processing_fixed`, accepted by
+ *   `processingEstimateFromConfig`, the function the settlement's
+ *   `readProcessingEstimate` calls (a percentage in 0..100 and a whole,
+ *   non-negative number of cents). A failed read or
+ *   unusable figures fall back to the documented default
+ *   (`DEFAULT_PROCESSING_*`, 2.9% + 30 cents) exactly as the settlement does,
+ *   and `processing_config_fallback` says so. `absorbed`: the seller is not
+ *   charged processing, so both figures are 0 and nothing is read.
+ *
+ * The first four fields are the arithmetic's inputs
+ * (`modules/production-costing/costing.ts` `PricingFees`); the rest say where
+ * each came from.
+ */
+export type SellerFeeContext = {
+  model: "fee_first" | "absorbed"
+  /** The platform fee rate on this seller's sales, 0..100. */
+  commission_percent: number
+  /** What the seller's leg is charged for card processing: 0 when absorbed. */
+  processing_percent: number
+  processing_fixed_cents: number
+
+  commission_source: PlatformFeeSource
+  /** The plan the rate was read from, or null when the plan could not be read. */
+  plan_code: string | null
+  /** True when an override existed but had expired, so the rate fell through. */
+  commission_override_expired: boolean
+  processing_borne_by: "seller" | "platform"
+  processing_source: "payout_config" | "documented_default" | "not_charged_to_seller"
+  /** True when payout_config could not be read (or was unusable) and the default was used. */
+  processing_config_fallback: boolean
+}
+
+/**
+ * The card-processing estimate as the settlement reads it. Never throws: a
+ * failed read or a row without usable figures gives the documented default
+ * and `configFallback: true`.
+ *
+ * Which figures are usable is `processingEstimateFromConfig`
+ * (`payout-breakdown/fee-first.ts`), the one function the settlement's
+ * `readProcessingEstimate` calls too, so the two cannot read the same row
+ * two ways. (Until the PL-5 review this file kept a copy of the rule.)
+ */
+export async function readSettlementProcessingEstimate(
+  container: MedusaContainer
+): Promise<ProcessingEstimate> {
+  try {
+    const payouts = container.resolve<PayoutBreakdownService>(PAYOUT_BREAKDOWN_MODULE)
+    const config = await payouts.getDefaultConfig()
+    const estimate = processingEstimateFromConfig(config)
+    if (!estimate.configFallback) return estimate
+    log.warn(
+      `[platform-fee] payout_config processing estimate unusable (${config.payment_processing_percent} / ` +
+        `${config.payment_processing_fixed}); using the documented default`
+    )
+  } catch (error) {
+    log.warn(
+      "[platform-fee] could not read payout_config for the processing estimate; using the documented default",
+      error
+    )
+  }
+  return documentedDefaultProcessingEstimate()
+}
+
+/**
+ * See {@link SellerFeeContext}.
+ *
+ * Throws when the commission cannot be resolved (the payout service is
+ * unreachable, or hands back a rate outside 0..100). There is no documented
+ * default to fall back to for a seller's own rate, and the settlement has
+ * none either, so a caller answers "unavailable" and quotes no price; it
+ * must not put a rate of its own in its place.
+ */
+export async function resolveSellerFeeContext(
+  container: MedusaContainer,
+  sellerId: string
+): Promise<SellerFeeContext> {
+  const fee = await resolveSellerPlatformFee(container, sellerId)
+  if (typeof fee.percent !== "number" || !Number.isFinite(fee.percent) || fee.percent < 0 || fee.percent > 100) {
+    throw new Error(`[platform-fee] resolved platform fee for ${sellerId} is not a percentage: ${fee.percent}`)
+  }
+  const commission = {
+    commission_percent: fee.percent,
+    commission_source: fee.source,
+    plan_code: fee.plan_code,
+    commission_override_expired: fee.override_expired,
+  }
+
+  if (!feeFirstSplitEnabled()) {
+    return {
+      model: "absorbed",
+      ...commission,
+      processing_percent: 0,
+      processing_fixed_cents: 0,
+      processing_borne_by: "platform",
+      processing_source: "not_charged_to_seller",
+      processing_config_fallback: false,
+    }
+  }
+
+  const processing = await readSettlementProcessingEstimate(container)
+  return {
+    model: "fee_first",
+    ...commission,
+    processing_percent: processing.percent,
+    processing_fixed_cents: processing.fixedCents,
+    processing_borne_by: "seller",
+    processing_source: processing.configFallback ? "documented_default" : "payout_config",
+    processing_config_fallback: processing.configFallback,
+  }
+}
+
+/**
+ * `resolveSellerFeeContext`, or null when the fees cannot be resolved. For a
+ * route that shows a seller a price: null is handed on as "unavailable", the
+ * costs are still stated, and no price is quoted. The failure is logged here
+ * so the route does not need its own catch.
+ */
+export async function sellerFeeContextOrNull(
+  container: MedusaContainer,
+  sellerId: string
+): Promise<SellerFeeContext | null> {
+  try {
+    return await resolveSellerFeeContext(container, sellerId)
+  } catch (error) {
+    log.warn(`[platform-fee] fee context unavailable for ${sellerId}; no price will be quoted`, error)
+    return null
+  }
 }

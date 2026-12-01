@@ -292,6 +292,26 @@ const PAID_WITH: ReadonlySet<string> = new Set<string>([
   PaymentSessionStatus.CAPTURED,
 ])
 
+/** Whether a completion would pay with a session of this status (`PAID_WITH`). */
+export const completionPaysWith = (status: unknown): boolean => PAID_WITH.has(String(status ?? ""))
+
+/**
+ * What a cart's total says the cart owes, by the test Medusa's
+ * `validateCartPaymentsStep` makes before it asks for a payment session: at a
+ * total of zero or less it skips payment, so no session is used whatever the
+ * cart holds. `unknown` when the total is missing or not a number, never
+ * `nothing`: Medusa's own arithmetic counts a missing total as zero, and no
+ * caller here may tell a buyer, or itself, that a cart owes nothing on a
+ * total it could not read.
+ */
+export type CartOwes = "something" | "nothing" | "unknown"
+
+export function whatCartTotalOwes(total: unknown): CartOwes {
+  const amount = amountOf(total)
+  if (amount === null) return "unknown"
+  return amount <= 0 ? "nothing" : "something"
+}
+
 type Session = { id?: string | null; amount?: unknown; status?: string | null }
 
 /** A payment on the cart's collection, as far as the decision and `paymentsLeftWithoutSession` read it. */
@@ -446,6 +466,26 @@ export function sessionsNotForCartTotal(cart: CartPaymentAmounts): string[] {
     .filter((row) => !row.matches && !row.captured)
     .map((row) => row.session.id)
     .filter((id): id is string => typeof id === "string" && id.length > 0)
+}
+
+/**
+ * The sessions to delete when a completion is refused for a reason the
+ * buyer's payment cannot fix, so that a hold the storefront's card
+ * confirmation placed is released at once instead of lapsing days later:
+ * every session a completion would pay with (`PAID_WITH`), whatever its
+ * amount, except a captured one (by its status, or by its payment's
+ * `captured_at` when the payments were read), which cannot be cancelled and
+ * is left for a person. Deleting a session cancels its intent with the
+ * provider. Empty for a completed cart.
+ */
+export function sessionsToRelease(cart: CartPaymentAmounts): string[] {
+  if (cart.completed_at) return []
+  const captured = sessionsWithCapturedPayment(cart)
+  return (cart.payment_collection?.payment_sessions ?? [])
+    .filter((session): session is Session => !!session && completionPaysWith(session.status))
+    .filter((session) => String(session.status) !== PaymentSessionStatus.CAPTURED && !(isId(session.id) && captured.has(session.id)))
+    .map((session) => session.id)
+    .filter(isId)
 }
 
 /**

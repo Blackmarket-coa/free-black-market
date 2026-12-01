@@ -695,6 +695,13 @@ export async function setAddresses(
  *   `cart_completion_check_failed`, a guard's 400): nothing was placed. The
  *   response is returned for the button to show its message, and the cart is
  *   kept so that the buyer can try again.
+ *
+ * The cart's cache tag is revalidated on every answer, so the page this was
+ * called from comes back rendered again with the answer. When the refusal
+ * deleted the cart's payment sessions (409 `cart_seller_inactive`,
+ * `cart_payment_amount_mismatch`) that page has none, and the button that
+ * called this is unmounted: it keeps the message outside its own state
+ * (lib/helpers/place-order-refusal.ts).
  * @param cartId - optional - The ID of the cart to place an order for.
  * @returns The completion response when the buyer is not sent anywhere.
  */

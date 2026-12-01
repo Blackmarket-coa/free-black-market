@@ -447,9 +447,10 @@ describe("the pay button on a card session Stripe has already confirmed", () => 
       await h.payButton.props?.onClick?.()
 
       expect(h.placeOrder).toHaveBeenCalledTimes(1)
-      // `submitting` set, and nothing else, while the order was being placed:
-      // the button is loading, so disabled (atoms/Button).
-      expect(whilePlacing).toEqual([true])
+      // `submitting` set, and the card's last error cleared, and nothing
+      // else, while the order was being placed: the button is loading, so
+      // disabled (atoms/Button).
+      expect(whilePlacing).toEqual([true, null])
       const after = h.stateUpdates.slice(updatesAtClick)
       // Cleared once the order has come back, and Stripe's complaint about
       // the second confirmation was never put in front of the buyer.
@@ -468,7 +469,8 @@ describe("the pay button on a card session Stripe has already confirmed", () => 
     await h.payButton.props?.onClick?.()
 
     expect(h.placeOrder).not.toHaveBeenCalled()
-    expect(h.stateUpdates.slice(updatesAtClick)).toEqual([true, "Your card was declined.", false])
+    // Submitting, the card's last error cleared at the press, Stripe's, idle.
+    expect(h.stateUpdates.slice(updatesAtClick)).toEqual([true, null, "Your card was declined.", false])
   })
 })
 

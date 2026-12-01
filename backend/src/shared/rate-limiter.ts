@@ -5,6 +5,7 @@ import type {
 } from "@medusajs/framework/http"
 import { createClient, RedisClientType } from "redis"
 import { createLogger } from "./logger"
+import { sellerIdForVendorActor } from "./seller-actor"
 import { getSellerPlanLimits } from "./seller-plan"
 
 const logger = createLogger("RateLimiter")
@@ -295,8 +296,11 @@ export interface RateLimiterOptions {
   fallbackMax?: number
   /** Key prefix for namespacing different rate limiters */
   keyPrefix?: string
-  /** Custom key generator function */
-  keyGenerator?: (req: MedusaRequest) => string
+  /**
+   * Custom key generator function. It may be async, for a key that has to be
+   * looked up (the store a vendor request acts for).
+   */
+  keyGenerator?: (req: MedusaRequest) => string | Promise<string>
 }
 
 /**
@@ -338,7 +342,7 @@ export function createRateLimiter(options: RateLimiterOptions) {
       }
     }
 
-    const ip = keyGenerator ? keyGenerator(req) : clientIp(req)
+    const ip = keyGenerator ? await keyGenerator(req) : clientIp(req)
 
     const key = `${keyPrefix}:${ip}`
 
@@ -754,6 +758,28 @@ export const storeHawalaReadRateLimiter = createRateLimiter({
   keyGenerator: actorPathRateLimitKey,
 })
 
+/**
+ * The unified member portal (docs/contracts/unified-portal-v1.md §1): the
+ * context and the build, 120 per minute per actor per endpoint. The key is the
+ * path, so `GET` and `PUT /store/portal/build` share one bucket. Every portal
+ * route requires a customer, so the key is always the actor, never the
+ * storefront server's address (SD-58).
+ */
+export const storePortalRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 120,
+  keyPrefix: "store-portal",
+  keyGenerator: actorPathRateLimitKey,
+})
+
+/** Applying a portal build (`POST /store/portal/build/apply`): 10 per minute per actor. */
+export const storePortalApplyRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 10,
+  keyPrefix: "store-portal-apply",
+  keyGenerator: actorPathRateLimitKey,
+})
+
 /** Vendor payouts, advances, payments and pool withdrawals: 5 per minute. */
 export const vendorHawalaMoneyRateLimiter = createRateLimiter({
   windowMs: 60_000,
@@ -792,4 +818,49 @@ export const vendorWellnessReadRateLimiter = createRateLimiter({
   max: 60,
   keyPrefix: "wellness-read",
   keyGenerator: actorPathRateLimitKey,
+})
+
+/**
+ * `store:<seller id>` for a vendor request whose store is known, else
+ * `actorOrIp`. The store is the one the routes themselves act for
+ * (`sellerIdForVendorActor`, SD-145: a member id resolved to its live
+ * store), so every member of one store, and every recipe of it, spends one
+ * budget: a store with several members, or a script spreading requests over
+ * its recipes, buys no more than a store of one. A failed lookup falls back
+ * to the actor; the route answers 401 for it anyway.
+ */
+export async function vendorStoreRateLimitKey(req: MedusaRequest): Promise<string> {
+  const r = req as {
+    scope: MedusaRequest["scope"]
+    auth_context?: { actor_id?: string; auth_identity_id?: string }
+    _seller_id?: string
+    _sellerContextResolved?: boolean
+  }
+  try {
+    const store = await sellerIdForVendorActor(r, r._seller_id || r.auth_context?.actor_id)
+    if (store) return `store:${store}`
+  } catch (error) {
+    logger.warn("Could not resolve the store for a rate-limit key; keying by the actor", error as Error)
+  }
+  return actorOrIp(req)
+}
+
+/**
+ * Recipe costing (`/vendor/production-recipes*`, Plates Phase 5, PL-5): 60
+ * requests a minute per store, over every route and verb under the matcher.
+ *
+ * A costing request is CPU-bound in the price search, and the review measured
+ * 50 of the worst at once taking 5.2 s while another seller's list waited
+ * 4.5 s. The search is bounded too (`PRICE_SEARCH_MAX_STEPS`); this bounds
+ * how often one store can ask. 60 a minute is a save and a fresh costing
+ * every two seconds, which an editor that saves as the seller types stays
+ * under once it waits for a pause; a 429 says when to try again
+ * (`Retry-After`). Keyed by store, never by IP: sellers behind one address
+ * do not share a budget.
+ */
+export const vendorProductionRecipesRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: 60,
+  keyPrefix: "vendor-production-recipes",
+  keyGenerator: vendorStoreRateLimitKey,
 })

@@ -14,6 +14,7 @@ import {
   requireMutualAidAccountId,
   shouldRouteToMutualAid,
 } from "../lib/surplus-redirect"
+import { assertFundedLaunchesLive } from "../modules/hawala-ledger/vendor-transfer-switches"
 
 /**
  * Platform's cut of a creator sponsorship, in percent. Unlike order platform
@@ -219,7 +220,13 @@ export class CollectiveHawalaService {
   // ──────────────────────────────────────────────────────────────────────────
 
   /**
-   * Escrow bounty funds when a buyer creates a demand bounty.
+   * Escrow a bounty's funds into its pool's escrow account.
+   *
+   * Its one caller is the seller launch's bounty step, so it is a funded
+   * launch: off unless FBM_FUNDED_LAUNCHES_LIVE=1
+   * (modules/hawala-ledger/vendor-transfer-switches.ts), refused before any
+   * account is read or made. The wallet and its balance are checked before
+   * the pool's escrow account is made, so a refusal leaves no empty account.
    */
   async escrowBountyFunds(input: {
     demand_post_id: string
@@ -227,9 +234,7 @@ export class CollectiveHawalaService {
     contributor_id: string
     amount: number
   }) {
-    const escrowAccount = await this.getOrCreateDemandEscrow(
-      input.demand_post_id
-    )
+    assertFundedLaunchesLive()
 
     const contributorAccounts =
       await this.hawalaService.listLedgerAccounts({
@@ -245,6 +250,10 @@ export class CollectiveHawalaService {
     if (Number(contributorAccount.available_balance) < input.amount) {
       throw new Error("Insufficient balance for bounty escrow")
     }
+
+    const escrowAccount = await this.getOrCreateDemandEscrow(
+      input.demand_post_id
+    )
 
     const entry = await this.hawalaService.createTransfer({
       debit_account_id: contributorAccount.id,
@@ -466,9 +475,22 @@ export class CollectiveHawalaService {
   }
 
   /**
-   * Refund the un-paid remainder of a bounty's escrow back to its
-   * contributor (e.g. when the demand pool is cancelled or expires).
-   * No-op (returns null) if the bounty is already fully paid out.
+   * Refund the un-paid remainder of a bounty's own escrow back to its
+   * contributor (when the demand pool expires, or a launch fails).
+   *
+   * Only what this bounty put in comes back out. `escrowBountyFunds`,
+   * `escrowParticipantFunds` and every other bounty's escrow credit the SAME
+   * per-pool ESCROW account, so a refund sized by `amount` alone pays an
+   * unescrowed bounty out of the participants' purchase money: measured in
+   * the SD-63 re-review, a $60 bounty added with nothing escrowed beside a
+   * participant's $100 took $60 of it on expiry. The same guard as
+   * `completeAndPayMilestone`'s, on the way out:
+   *
+   * - a bounty that never escrowed gets nothing; it is cancelled, as every
+   *   bounty this is called for is (its pool is ending), and null is returned;
+   * - an escrowed bounty gets back at most what its escrow entry moved, less
+   *   what its milestones already paid out of it;
+   * - null when nothing is left.
    */
   async refundBountyEscrow(input: {
     demand_post_id: string
@@ -482,8 +504,39 @@ export class CollectiveHawalaService {
     }
     const bounty = bounties[0]
 
+    if (!bounty.escrowed) {
+      if (
+        bounty.status === BountyStatus.ACTIVE ||
+        bounty.status === BountyStatus.MILESTONE_PARTIAL
+      ) {
+        await this.demandPoolService.updateDemandBounties({
+          id: input.bounty_id,
+          status: BountyStatus.CANCELLED,
+        })
+      }
+      return null
+    }
+
+    // What this bounty's escrow entry moved into the pool. Without it (or with
+    // an entry that is not this bounty's escrow) there is no amount this
+    // bounty can be shown to own, so nothing moves.
+    const escrowEntryId = bounty.escrow_ledger_entry_id as string | null
+    const [escrowEntry] = escrowEntryId
+      ? await this.hawalaService.listLedgerEntries({ id: escrowEntryId })
+      : []
+    if (
+      !escrowEntry ||
+      escrowEntry.reference_type !== "DEMAND_BOUNTY" ||
+      escrowEntry.reference_id !== input.bounty_id
+    ) {
+      throw new Error(
+        `Bounty ${input.bounty_id} is marked escrowed but its escrow entry is missing; not refunding`
+      )
+    }
+
     const remainder =
-      Number(bounty.amount) - Number(bounty.amount_paid_out)
+      Math.min(Number(bounty.amount), Number(escrowEntry.amount)) -
+      Number(bounty.amount_paid_out)
     if (remainder <= 0) {
       return null
     }
@@ -575,15 +628,19 @@ export class CollectiveHawalaService {
    * Mirrors `escrowBountyFunds`: moves funds from the producer's wallet into a
    * per-sponsorship escrow account. Idempotent on `sponsorship-escrow-${id}`.
    * All amounts are in dollars (the ledger's working unit).
+   *
+   * A funded launch: off unless FBM_FUNDED_LAUNCHES_LIVE=1
+   * (modules/hawala-ledger/vendor-transfer-switches.ts), refused before any
+   * account is read or made. The wallet and its balance are checked before
+   * the escrow account is made, so a refusal leaves no empty account (before,
+   * every attempt without a wallet left one).
    */
   async escrowSponsorshipFunds(input: {
     sponsorship_id: string
     producer_id: string
     amount: number
   }) {
-    const escrowAccount = await this.getOrCreateSponsorshipEscrow(
-      input.sponsorship_id
-    )
+    assertFundedLaunchesLive()
 
     const producerAccounts = await this.hawalaService.listLedgerAccounts({
       owner_id: input.producer_id,
@@ -597,6 +654,10 @@ export class CollectiveHawalaService {
     if (Number(producerAccount.available_balance) < input.amount) {
       throw new Error("Insufficient balance for sponsorship escrow")
     }
+
+    const escrowAccount = await this.getOrCreateSponsorshipEscrow(
+      input.sponsorship_id
+    )
 
     return this.hawalaService.createTransfer({
       debit_account_id: producerAccount.id,
@@ -616,12 +677,17 @@ export class CollectiveHawalaService {
    * creator payout — each with a deterministic idempotency key so retries are
    * safe. The two legs always sum to the original amount (fee is rounded to the
    * cent, the creator gets the remainder).
+   *
+   * No caller today. A funded launch's payout, so off unless
+   * FBM_FUNDED_LAUNCHES_LIVE=1, like the escrow it pays out of.
    */
   async paySponsorship(input: {
     sponsorship_id: string
     creator_id: string
     amount: number
   }) {
+    assertFundedLaunchesLive()
+
     const escrowAccount = await this.getOrCreateSponsorshipEscrow(
       input.sponsorship_id
     )

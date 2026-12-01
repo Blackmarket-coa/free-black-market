@@ -2,6 +2,8 @@
 import { logger } from "@/lib/logger"
 
 import { medusaFetch, sdk } from "../config"
+import { phase1ModuleFlags } from "../feature-flags"
+import { formatSessionSince } from "../helpers/seller-token"
 import { VENDOR_PANEL_URL } from "@/const"
 import { HttpTypes } from "@medusajs/types"
 import { revalidateTag } from "next/cache"
@@ -13,8 +15,14 @@ import {
   getCartId,
   removeAuthToken,
   removeCartId,
+  removePortalSince,
   setAuthToken,
+  setPortalSince,
 } from "./cookies"
+import {
+  endPortalSideSessions,
+  type EndedSellerSession,
+} from "./portal-session"
 
 /* ---------------------------------------------
  * SAFE CUSTOMER FETCH (SERVER-COMPONENT SAFE)
@@ -144,6 +152,71 @@ function getErrorMessage(error: unknown): string {
   if (typeof error === "string") return error
   logger.error("Unhandled error:", error)
   return "An unexpected error occurred. Please try again."
+}
+
+/* ---------------------------------------------
+ * MEMBER PORTAL SESSION
+ *
+ * Behind the storefront's `unifiedPortal` flag
+ * (docs/UNIFIED_MEMBER_PORTAL_R1_PLAN.md §3). With the flag off both helpers
+ * return before they read or write anything, so sign-in, sign-out and account
+ * deletion do exactly what they did before.
+ * -------------------------------------------- */
+
+/**
+ * Record when the customer session started: the since-cookie that
+ * `refreshCustomerSession` measures the keepers' seven-day renewal limit
+ * from, written from the token a password has just been answered with. Only
+ * a sign-in writes it, never the keeper, so a session whose cookie is missing
+ * is not renewed rather than treated as new. It decides nothing about who
+ * may sign in.
+ */
+async function notePortalSignIn(token: string): Promise<void> {
+  if (!phase1ModuleFlags.unifiedPortal) return
+  try {
+    const since = formatSessionSince(token)
+    if (since) {
+      await setPortalSince(since)
+    } else {
+      await removePortalSince()
+    }
+  } catch {
+    // Without the cookie the session is never renewed and ends at the
+    // token's own expiry, as every session did before.
+    logger.warn("[portal] could not record when the session started")
+  }
+}
+
+/**
+ * What else ends on this device with the customer session
+ * (lib/data/portal-session.ts): the record of when it started, and a seller
+ * session of the SAME login. Another login's seller session is left alone.
+ *
+ * It reads the customer token to tell whose the seller session is, so it
+ * runs before that token is removed. It only clears cookies. Telling the push
+ * service is left to the caller, to do after every cookie is cleared
+ * (`detachDevice` on what this returns).
+ */
+async function endPortalSession(): Promise<EndedSellerSession | null> {
+  if (!phase1ModuleFlags.unifiedPortal) return null
+  try {
+    return await endPortalSideSessions()
+  } catch {
+    // Never block a sign-out on the seller side.
+    logger.warn("[portal] could not end the seller session of this login")
+    return null
+  }
+}
+
+/** This device's push token, when a caller passed one: as an argument, or as a form's `push_token` field. */
+const devicePushToken = (input: unknown): string | undefined => {
+  const value =
+    typeof input === "string"
+      ? input
+      : typeof (input as FormData | null)?.get === "function"
+        ? (input as FormData).get("push_token")
+        : undefined
+  return typeof value === "string" && value.length > 0 ? value : undefined
 }
 
 /* ---------------------------------------------
@@ -291,6 +364,7 @@ export async function signup(
     }
 
     await setAuthToken(token)
+    await notePortalSignIn(token)
 
     const customerCacheTag = await getCacheTag("customers")
     revalidateTag(customerCacheTag)
@@ -400,6 +474,7 @@ export async function login(formData: FormData): Promise<LoginResult> {
         return { error: profileCreateFailure(createError) }
       }
       await setAuthToken(refreshed)
+      await notePortalSignIn(refreshed)
       const customerCacheTag = await getCacheTag("customers")
       revalidateTag(customerCacheTag)
       try {
@@ -458,6 +533,8 @@ export async function login(formData: FormData): Promise<LoginResult> {
       // gracefully and retries on its own.
     }
 
+    await notePortalSignIn(token)
+
     const customerCacheTag = await getCacheTag("customers")
     revalidateTag(customerCacheTag)
   } catch (error) {
@@ -475,16 +552,31 @@ export async function login(formData: FormData): Promise<LoginResult> {
 /* ---------------------------------------------
  * SIGNOUT
  * -------------------------------------------- */
-export async function signout() {
+/**
+ * `input` is optional and only read with the portal flag on: this device's
+ * push token (a string, or a form with a `push_token` field). When ending the
+ * customer session also ends a seller session of the same login, the token
+ * is what lets this device's seller pushes be detached; with none, nothing
+ * is detached. A `<form action={signout}>` passes its FormData here.
+ */
+export async function signout(input?: FormData | string) {
   try {
     await sdk.auth.logout()
   } catch {}
+
+  // Flag on: clears the seller side. Reads the customer token, so it runs
+  // before the token is removed.
+  const endedSeller = await endPortalSession()
 
   await removeAuthToken()
   await removeCartId()
 
   revalidateTag(await getCacheTag("customers"))
   revalidateTag(await getCacheTag("carts"))
+
+  // Every cookie is cleared by now. This only tells the push service, for a
+  // bounded time, and nothing it answers changes the sign-out.
+  await endedSeller?.detachDevice(devicePushToken(input))
 
   redirect("/")
 }
@@ -524,9 +616,10 @@ export async function exportCustomerData(): Promise<
  * backend, then clears the local session so the account is fully signed out.
  * The caller redirects home on success.
  */
-export async function deleteCustomerAccount(): Promise<
-  { success: true } | { success: false; error: string }
-> {
+export async function deleteCustomerAccount(
+  /** This device's push token; only read with the portal flag on (see `signout`). */
+  pushToken?: string
+): Promise<{ success: true } | { success: false; error: string }> {
   const authHeaders = await getAuthHeaders()
   if (!authHeaders) return { success: false, error: "Not authenticated" }
 
@@ -557,10 +650,12 @@ export async function deleteCustomerAccount(): Promise<
   try {
     await sdk.auth.logout()
   } catch {}
+  const endedSeller = await endPortalSession()
   await removeAuthToken()
   await removeCartId()
   revalidateTag(await getCacheTag("customers"))
   revalidateTag(await getCacheTag("carts"))
+  await endedSeller?.detachDevice(devicePushToken(pushToken))
 
   return { success: true }
 }

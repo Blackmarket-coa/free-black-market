@@ -52,4 +52,12 @@ export const phase1ModuleFlags = {
   // Posture A rules out (docs/POSTURE_A_COMPLIANCE.md). Default off (operator
   // answer 2026-10-06); set only together with the API's flag.
   customerWallet: enabled(process.env.NEXT_PUBLIC_FF_CUSTOMER_WALLET_V1),
+  // Mirrors the API's FF_UNIFIED_PORTAL_V1: the unified member portal in
+  // /user (docs/UNIFIED_MEMBER_PORTAL_R1_PLAN.md, contract
+  // docs/contracts/unified-portal-v1.md). With it off the storefront calls no
+  // /store/portal route, refreshes no customer session, and sign-out and
+  // account deletion leave a seller session alone, as before. The API's flag
+  // is the other half and fails closed: its 404 `feature_disabled` renders
+  // today's /user. Default off; set only together with the API's flag.
+  unifiedPortal: enabled(process.env.NEXT_PUBLIC_FF_UNIFIED_PORTAL_V1),
 }

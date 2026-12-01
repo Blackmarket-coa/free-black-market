@@ -14,6 +14,16 @@ export const getAuthHeaders = async (): Promise<
   return { Authorization: `Bearer ${token}` };
 };
 
+/**
+ * Raw customer token, for the code that must read its claims: the session
+ * keeper (expiry, the login) and the same-login check against the seller
+ * token. Never returned to a caller outside the server.
+ */
+export const getAuthToken = async (): Promise<string | undefined> => {
+  const cookies = await nextCookies();
+  return cookies.get('_medusa_jwt')?.value;
+};
+
 export const getCacheTag = async (
   tag: string
 ): Promise<string> => {
@@ -115,6 +125,74 @@ export const removeSellerAuthToken = async () => {
     maxAge: -1,
   });
 };
+
+/**
+ * When each session started: what the keepers' seven-day renewal limit is
+ * measured from (`KEEPER_RENEWAL_LIMIT_MS`, lib/helpers/seller-token.ts).
+ *
+ * One cookie per session, because the two start at different moments and can
+ * belong to different logins: `_fbm_portal_since` for the customer session
+ * (`_medusa_jwt`), `_fbm_seller_since` for the seller session
+ * (`_fbm_seller_jwt`). One shared timestamp would let signing in again as a
+ * shopper move the seller session's start.
+ *
+ * The value is `<sign-in token's iat>.<auth_identity_id>`
+ * (`formatSessionSince`). It is written only where a token has just been
+ * issued for a password, and only read by the keepers: a keeper that could
+ * write it would turn "the cookie is missing" into "the session starts now".
+ * With no cookie, or one that does not parse or names another login, a
+ * session is simply not renewed.
+ *
+ * httpOnly like the tokens, and NOT signed: the storefront holds no secret to
+ * sign with. A member who edits this cookie moves the limit, and the backend
+ * renews any valid token whatever this says, so it limits only what the
+ * storefront's own keepers do in a browser nobody has edited. It is not a
+ * boundary on the session; that needs the backend (seller-token.ts says how).
+ *
+ * Seven days: after that the keepers have stopped and the cookie has nothing
+ * left to allow.
+ */
+const PORTAL_SINCE_COOKIE = '_fbm_portal_since';
+const SELLER_SINCE_COOKIE = '_fbm_seller_since';
+const SINCE_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
+
+const setSince = async (name: string, value: string) => {
+  const cookies = await nextCookies();
+  cookies.set(name, value, {
+    maxAge: SINCE_MAX_AGE_SECONDS,
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: process.env.NODE_ENV === 'production',
+    path: '/',
+  });
+};
+
+const removeSince = async (name: string) => {
+  const cookies = await nextCookies();
+  cookies.set(name, '', {
+    maxAge: -1,
+  });
+};
+
+export const getPortalSince = async (): Promise<string | undefined> => {
+  const cookies = await nextCookies();
+  return cookies.get(PORTAL_SINCE_COOKIE)?.value;
+};
+
+export const setPortalSince = async (value: string) =>
+  setSince(PORTAL_SINCE_COOKIE, value);
+
+export const removePortalSince = async () => removeSince(PORTAL_SINCE_COOKIE);
+
+export const getSellerSince = async (): Promise<string | undefined> => {
+  const cookies = await nextCookies();
+  return cookies.get(SELLER_SINCE_COOKIE)?.value;
+};
+
+export const setSellerSince = async (value: string) =>
+  setSince(SELLER_SINCE_COOKIE, value);
+
+export const removeSellerSince = async () => removeSince(SELLER_SINCE_COOKIE);
 
 export const getCartId = async () => {
   const cookies = await nextCookies();

@@ -21,6 +21,7 @@ import { VendorType } from "../modules/seller-extension/models/seller-metadata"
 import { SELLER_EXTENSION_MODULE } from "../modules/seller-extension"
 import type SellerExtensionService from "../modules/seller-extension/service"
 import {
+  createSellerMetadataRecord,
   listSellerMetadataRecords,
   updateSellerMetadataRecord,
 } from "../modules/seller-extension/metadata-service"
@@ -94,7 +95,7 @@ export interface RequestRejectionInput {
 /**
  * Seller request data structure
  */
-interface SellerRequestData {
+export interface SellerRequestData {
   auth_identity_id: string
   member: {
     name: string
@@ -144,9 +145,12 @@ export function maskName(name: string): string {
 }
 
 /**
- * Validates seller request data structure
+ * Validates seller request data structure, and returns the fields approval
+ * reads from it. A field left out here reaches approval as undefined:
+ * `node_operator_opt_in` was, so every applicant who ticked "Sign me up to
+ * carry deliveries" was approved with the flag off and never provisioned.
  */
-function validateSellerRequestData(data: unknown): SellerRequestData {
+export function validateSellerRequestData(data: unknown): SellerRequestData {
   if (!data || typeof data !== "object") {
     throw new Error("Invalid request data: expected object")
   }
@@ -189,6 +193,8 @@ function validateSellerRequestData(data: unknown): SellerRequestData {
       name: seller.name,
     },
     vendor_type: typeof d.vendor_type === "string" ? d.vendor_type : undefined,
+    // Only a stored `true` opts in: registration writes a boolean.
+    node_operator_opt_in: d.node_operator_opt_in === true,
     playbook: typeof d.playbook === "string" ? d.playbook : undefined,
     roles: Array.isArray(d.roles)
       ? d.roles.filter((r): r is string => typeof r === "string")
@@ -202,16 +208,60 @@ function validateSellerRequestData(data: unknown): SellerRequestData {
 }
 
 /**
+ * The playbook assignment an approved application records: its primary
+ * playbook (or the legacy vendor_type's, or stall), the full role set, what
+ * the quiz recommended, and the resources it reported; plus, for a seller
+ * with more than one role, the union of the roles' features that approval
+ * writes to the seller's metadata. Approval assigns this, and
+ * `shared/approved-playbook-backfill.ts` assigns the same thing to sellers
+ * approved while the playbook registry was empty.
+ */
+export function playbookAssignmentFor(data: SellerRequestData): {
+  recipe_id: PlaybookId
+  recommended_recipe_id?: PlaybookId
+  metadata: { roles: PlaybookId[]; resources?: string[] }
+  enabled_extensions: string[] | null
+} {
+  const isPlaybookId = (value: unknown): value is PlaybookId =>
+    typeof value === "string" && (PLAYBOOK_IDS as string[]).includes(value)
+  const vendorType = data.vendor_type || VendorType.GENERAL
+  const primary: PlaybookId = isPlaybookId(data.playbook)
+    ? data.playbook
+    : LEGACY_VENDOR_TYPE_TO_PLAYBOOK[vendorType] ?? "stall"
+  const selectedRoles = Array.isArray(data.roles) ? data.roles.filter(isPlaybookId) : []
+  const roles = Array.from(new Set<PlaybookId>([primary, ...selectedRoles]))
+  return {
+    recipe_id: primary,
+    recommended_recipe_id: isPlaybookId(data.recommended_playbook)
+      ? data.recommended_playbook
+      : undefined,
+    metadata: {
+      roles,
+      ...(data.resources?.length ? { resources: data.resources } : {}),
+    },
+    enabled_extensions: roles.length > 1 ? unionFeatureKeys(roles) : null,
+  }
+}
+
+/**
  * Sanitizes input to prevent XSS and injection attacks
  * Removes HTML tags and trims whitespace
+ *
+ * The tag removal repeats until it changes nothing, and every angle bracket
+ * left is then removed, so the result holds neither `<` nor `>`. One pass
+ * already left nothing a second could match (after it, no `<` has a `>`
+ * anywhere to its right), so the output is what it was; the loop makes that
+ * hold by construction, not by argument (`sanitize-input.unit.spec.ts`).
  */
 export function sanitizeInput(input: string | undefined | null): string {
   if (!input) return ""
-  // Remove HTML tags and trim
-  return input
-    .replace(/<[^>]*>/g, "")
-    .replace(/[<>]/g, "")
-    .trim()
+  let stripped = input
+  let before: string
+  do {
+    before = stripped
+    stripped = stripped.replace(/<[^>]*>/g, "")
+  } while (stripped !== before)
+  return stripped.replace(/[<>]/g, "").trim()
 }
 
 /**
@@ -506,18 +556,8 @@ export class SellerApprovalService {
 
       // Resolve the primary playbook + the full role set the seller chose,
       // plus the feature-union override applied for multi-role sellers.
-      const primaryPlaybook: PlaybookId =
-        data.playbook && (PLAYBOOK_IDS as string[]).includes(data.playbook)
-          ? (data.playbook as PlaybookId)
-          : LEGACY_VENDOR_TYPE_TO_PLAYBOOK[vendorType] ?? "stall"
-      const selectedRoles: PlaybookId[] = Array.isArray(data.roles)
-        ? (data.roles.filter((r) => (PLAYBOOK_IDS as string[]).includes(r)) as PlaybookId[])
-        : []
-      const roles: PlaybookId[] = Array.from(
-        new Set<PlaybookId>([primaryPlaybook, ...selectedRoles])
-      )
-      const enabledExtensions: string[] | null =
-        roles.length > 1 ? unionFeatureKeys(roles) : null
+      const playbook = playbookAssignmentFor(data)
+      const enabledExtensions = playbook.enabled_extensions
 
       // Step 5: Create seller metadata with vendor_type
       try {
@@ -548,25 +588,16 @@ export class SellerApprovalService {
       // on the assignment. Non-blocking: a vendor without an assignment is
       // offered the picker during onboarding.
       try {
-        const recommendedPlaybook: PlaybookId | undefined =
-          data.recommended_playbook &&
-          (PLAYBOOK_IDS as string[]).includes(data.recommended_playbook)
-            ? (data.recommended_playbook as PlaybookId)
-            : undefined
-
         await assignPlaybookWorkflow.run({
           container: this.container,
           input: {
             seller_id: seller.id,
-            recipe_id: primaryPlaybook,
-            recommended_recipe_id: recommendedPlaybook,
-            metadata: {
-              roles,
-              ...(data.resources?.length ? { resources: data.resources } : {}),
-            },
+            recipe_id: playbook.recipe_id,
+            recommended_recipe_id: playbook.recommended_recipe_id,
+            metadata: playbook.metadata,
           },
         })
-        log.info(`[SellerApproval] Playbook assigned: ${primaryPlaybook} (roles: ${roles.join(", ")})`)
+        log.info(`[SellerApproval] Playbook assigned: ${playbook.recipe_id} (roles: ${playbook.metadata.roles.join(", ")})`)
       } catch (playbookError: any) {
         // Non-critical: vendor can pick a playbook during onboarding.
         log.warn(`[SellerApproval] Playbook assignment failed (onboarding picker will handle it): ${playbookError.message}`)
@@ -652,51 +683,75 @@ export class SellerApprovalService {
         log.warn(`[SellerApproval] Failed to send vendor acceptance notification: ${notificationError.message}`)
       }
 
+      // The deliveries answer, recorded on its own before provisioning, so
+      // nothing provisioning does or throws can lose it. Step 5 sets it when
+      // it creates the metadata row, but step 5 can fail (a `logistics`
+      // vendor type does: the Postgres enum has no such value), or find a row
+      // already there (seller_id is unique: an approval resumed onto its
+      // store, or a route that wrote one first, keeps its defaults). Without
+      // this the settings page would read back "off" for a seller who said
+      // yes. When there is no row it creates one, as the Settings route does.
+      // Not the sellerCreated subscriber, which this used to rely on: it
+      // listens for an event named "sellerCreated" that nothing emits
+      // (Mercur's createSellerWorkflow declares a workflow hook of that name,
+      // not an event), so it never runs.
+      const optedIn = data.node_operator_opt_in === true
+      if (optedIn) {
+        try {
+          const sellerExtension = this.container.resolve<SellerExtensionService>(
+            SELLER_EXTENSION_MODULE
+          )
+          const [meta] = await listSellerMetadataRecords(sellerExtension, {
+            seller_id: seller.id,
+          })
+          if (!meta) {
+            await createSellerMetadataRecord(sellerExtension, [
+              { seller_id: seller.id, node_operator_opt_in: true },
+            ])
+          } else if (!meta.node_operator_opt_in) {
+            await updateSellerMetadataRecord(sellerExtension, [
+              { id: meta.id, node_operator_opt_in: true },
+            ])
+          }
+        } catch (flagError: any) {
+          log.warn(
+            `[SellerApproval] Could not record node operator opt-in for ${seller.id}: ${flagError.message}`
+          )
+        }
+      }
+
       try {
-        // A logistics seller also becomes a Blackstar node operator. Best
-        // effort: the bridge retries on its own, and an outage over there must
-        // never fail or roll back an approval over here.
+        // An applicant who answered yes to carrying deliveries becomes a
+        // Blackstar node operator. Only that answer decides it: not the
+        // playbook, the resources or the vendor type (`vendor_type ===
+        // "logistics"` used to, with the question answered no). Best effort:
+        // the bridge retries on its own, and an outage over there must never
+        // fail or roll back an approval over here.
+        //
+        // What happens to the credential's secret, which approval has no one
+        // to show to (no response field, no mail):
+        // - Blackstar's emit not configured: nothing is issued and nothing is
+        //   queued. The opt-in recorded above stands, and the vendor issues
+        //   the credential from Settings (POST /vendor/node-operator), which
+        //   shows it once.
+        // - configured: a credential is issued (stored encrypted, readable by
+        //   no route) and its plaintext leaves in the `node.operator.approved`
+        //   delivery; the delivery row holds it until Blackstar accepts it,
+        //   then clears it, and the admin deliveries routes redact it. The
+        //   vendor still gets a secret of their own only from Settings, which
+        //   re-issues.
         const provisioned = await provisionNodeOperator(this.container, {
           sellerId: seller.id,
           sellerName: seller.name,
           memberEmail: data.member.email,
           memberName: data.member.name,
-          vendorType,
-          // Captured by the onboarding survey at registration. The flag is the
-          // real gate now; vendor_type only still counts for sellers who
-          // registered under the old logistics-archetype rule.
-          optedIn: data.node_operator_opt_in === true,
+          // Captured by the onboarding survey at registration.
+          optedIn,
         })
-
-        // Reconcile the metadata flag with what actually happened. Step 5 sets
-        // it when it creates the row, but step 5 can fail, or find a row
-        // already there (seller_id is unique: an approval resumed onto its
-        // store, or a route that wrote one first, keeps its defaults), and
-        // vendor_type === logistics provisions without the survey flag at all.
-        // Either way the settings page would read back "off" for a seller who
-        // holds a credential, and the next toggle would try to issue a second
-        // one. Not the sellerCreated subscriber, which this used to blame: it
-        // listens for an event named "sellerCreated" that nothing emits
-        // (Mercur's createSellerWorkflow declares a workflow hook of that name,
-        // not an event), so it never runs.
-        if (provisioned.emitted) {
-          try {
-            const sellerExtension = this.container.resolve<SellerExtensionService>(
-              SELLER_EXTENSION_MODULE
-            )
-            const [meta] = await listSellerMetadataRecords(sellerExtension, {
-              seller_id: seller.id,
-            })
-            if (meta && !meta.node_operator_opt_in) {
-              await updateSellerMetadataRecord(sellerExtension, [
-                { id: meta.id, node_operator_opt_in: true },
-              ])
-            }
-          } catch (flagError: any) {
-            log.warn(
-              `[SellerApproval] Could not record node operator opt-in for ${seller.id}: ${flagError.message}`
-            )
-          }
+        if (optedIn && !provisioned.emitted) {
+          log.info(
+            `[SellerApproval] ${seller.id} opted in to carry deliveries; no credential was issued (${provisioned.reason}). The opt-in is recorded and the vendor issues the credential from Settings.`
+          )
         }
       } catch (provisionError: any) {
         log.warn(

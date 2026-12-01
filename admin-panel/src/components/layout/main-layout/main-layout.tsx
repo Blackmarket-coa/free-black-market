@@ -13,6 +13,7 @@ import {
   MinusMini,
   OpenRectArrowOut,
   ReceiptPercent,
+  ShieldCheck,
   Shopping,
   ShoppingCart,
   SquaresPlus,
@@ -264,6 +265,11 @@ const useCoreRoutes = (): Omit<INavItem, "pathname">[] => {
       icon: <CurrencyDollar />,
       label: "Chargeback fees",
       to: "/dispute-fees",
+    },
+    {
+      icon: <ShieldCheck />,
+      label: "Jurisdiction rules",
+      to: "/jurisdiction-rules",
     },
     {
       icon: <Sun />,

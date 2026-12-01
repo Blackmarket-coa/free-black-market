@@ -45,12 +45,12 @@ jest.setTimeout(240 * 1000)
  * fulfillment, seller, marketplace and order-cycle modules, and the
  * `order.placed` subscriber that records a cycle's sale.
  *
- * Two fixtures are not FBM's behaviour, and say so: the `order_set.display_id`
- * trigger (cart-completion-refuses.spec.ts explains it: Mercur 1.5.0's model
- * writes NULL into its own serial column on a migrated database), and the
- * cycle's product row written with SQL (complete-cart-validate-guards.spec.ts
- * explains it: the ORM insert names a column the migrations never created,
- * SD-72 (d)).
+ * No fixture here stands in for FBM's behaviour. The cycle's product row,
+ * written with SQL until SD-63's order-cycle migration added the
+ * `raw_override_price` column the ORM insert names (SD-72 (d)), now goes
+ * through `createOrderCycleProducts`; Mercur's order set is written through
+ * FBM's own `order_set.display_id` migration (cart-completion-refuses.spec.ts
+ * explains why it exists).
  */
 medusaIntegrationTestRunner({
   inApp: true,
@@ -98,26 +98,6 @@ medusaIntegrationTestRunner({
     })
     afterEach(() => {
       jest.restoreAllMocks()
-    })
-
-    // Mercur 1.5.0's model writes NULL into its own serial column (see
-    // cart-completion-refuses.spec.ts): give the row the sequence's next
-    // value instead, as the column's default would. A test-database fixture.
-    beforeAll(async () => {
-      const pg = container().resolve(ContainerRegistrationKeys.PG_CONNECTION)
-      await pg.raw(`
-        CREATE OR REPLACE FUNCTION fbm_test_order_set_display_id() RETURNS trigger AS $$
-        BEGIN
-          IF NEW.display_id IS NULL THEN
-            NEW.display_id := nextval(pg_get_serial_sequence('order_set', 'display_id'));
-          END IF;
-          RETURN NEW;
-        END
-        $$ LANGUAGE plpgsql;
-        DROP TRIGGER IF EXISTS fbm_test_order_set_display_id ON order_set;
-        CREATE TRIGGER fbm_test_order_set_display_id BEFORE INSERT ON order_set
-          FOR EACH ROW EXECUTE FUNCTION fbm_test_order_set_display_id();
-      `)
     })
 
     /**
@@ -207,12 +187,12 @@ medusaIntegrationTestRunner({
 
     /**
      * An order cycle in `status`, offering `variantId` with the given capacity
-     * (`available: null` is unlimited). The product row is written with SQL
-     * (see the header).
+     * (`available: null` is unlimited).
      */
     async function makeCycle(variantId: string, spec: { status: string; available: number | null; sold: number }) {
       const now = Date.now()
-      const cycle = await container().resolve(ORDER_CYCLE_MODULE).createOrderCycles({
+      const cycles = container().resolve(ORDER_CYCLE_MODULE)
+      const cycle = await cycles.createOrderCycles({
         name: `Week ${uid()}`,
         opens_at: new Date(now - 86_400_000),
         closes_at: new Date(now + 86_400_000),
@@ -220,11 +200,13 @@ medusaIntegrationTestRunner({
         status: spec.status,
         coordinator_seller_id: `sel_${uid()}`,
       })
-      await container().resolve(ContainerRegistrationKeys.PG_CONNECTION).raw(
-        `INSERT INTO order_cycle_product (id, order_cycle_id, variant_id, seller_id, available_quantity, sold_quantity)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [`ocp_${uid()}`, cycle.id, variantId, `sel_${uid()}`, spec.available, spec.sold]
-      )
+      await cycles.createOrderCycleProducts({
+        order_cycle_id: cycle.id,
+        variant_id: variantId,
+        seller_id: `sel_${uid()}`,
+        available_quantity: spec.available,
+        sold_quantity: spec.sold,
+      })
       return cycle as { id: string; name: string }
     }
 

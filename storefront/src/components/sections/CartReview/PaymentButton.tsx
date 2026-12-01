@@ -9,10 +9,18 @@ import {
 } from "@/lib/data/cart"
 import { HttpTypes } from "@medusajs/types"
 import { useElements, useStripe } from "@stripe/react-stripe-js"
-import React, { useContext, useEffect, useState } from "react"
+import React, { useContext, useEffect, useState, useSyncExternalStore } from "react"
 import { Button } from "@/components/atoms"
 import { StripeContext } from "../../organisms/PaymentContainer/StripeWrapper"
 import { orderErrorFormatter } from "@/lib/helpers/order-error-formatter"
+import {
+  clearPlaceOrderRefusal,
+  currentPlaceOrderRefusal,
+  placeOrderRefusalFor,
+  recordPlaceOrderRefusal,
+  serverPlaceOrderRefusal,
+  subscribePlaceOrderRefusal,
+} from "@/lib/helpers/place-order-refusal"
 import { cardChargeMatchesCartTotal } from "@/lib/helpers/card-charge"
 import {
   canPlaceWithoutPayment,
@@ -55,15 +63,79 @@ type PaymentButtonProps = {
  * Returns true when it handled the cart; with the flag off it never does, so
  * every other cart completes exactly as before.
  */
-const completeIfSubscription = async (
-  cart: HttpTypes.StoreCart,
-  setErrorMessage: (message: string | null) => void
-): Promise<boolean> => {
+const completeIfSubscription = async (cart: HttpTypes.StoreCart): Promise<boolean> => {
   const checkout = subscriptionCheckoutOf(cart, phase1ModuleFlags.consumerSubscriptions)
   if (!checkout) return false
   const res = await completeSubscriptionCheckout(cart.id, checkout)
-  if (!res.ok) setErrorMessage(res.error)
+  if (!res.ok) recordPlaceOrderRefusal(cart, res.error)
   return true
+}
+
+const MIXED_TICKETS =
+  "Tickets must be checked out on their own. Please purchase the tickets in your cart separately from other items."
+
+/** What `placeOrder` and `placeTicketOrder` answer when they do not redirect. */
+type CompletionAnswer = {
+  ok: boolean
+  error?: Parameters<typeof orderErrorFormatter>[0] | null
+}
+
+/**
+ * Runs a Place order and records why it placed no order, from what it
+ * answered or threw; a redirect is the order placed. Recorded in
+ * lib/helpers/place-order-refusal.ts, not in the button's state: the page
+ * the refusal comes back with can unmount the button (see there), and
+ * `PaymentButton` shows it wherever it is mounted.
+ */
+const attemptOrder = async (
+  cart: HttpTypes.StoreCart,
+  attempt: () => Promise<CompletionAnswer | void>
+): Promise<void> => {
+  try {
+    const res = await attempt()
+    if (res && !res.ok && res.error) {
+      recordPlaceOrderRefusal(cart, orderErrorFormatter(res.error))
+    }
+  } catch (error: any) {
+    if (error?.message !== "NEXT_REDIRECT") {
+      recordPlaceOrderRefusal(
+        cart,
+        orderErrorFormatter({
+          ...error,
+          message: error?.message?.replace("Error setting up the request: ", ""),
+        })
+      )
+    }
+  }
+}
+
+/**
+ * Place order on a card or the manual provider, once it is pressed (and, for
+ * a card, once Stripe has confirmed it): a subscription cart through its own
+ * checkout, an all-ticket cart through the ticket checkout, every other cart
+ * through the main one.
+ */
+const completeOrder = (cart: HttpTypes.StoreCart): Promise<void> =>
+  attemptOrder(cart, async () => {
+    if (await completeIfSubscription(cart)) return
+    const ticketMode = cartTicketMode(cart)
+    if (ticketMode === "mixed") {
+      recordPlaceOrderRefusal(cart, MIXED_TICKETS)
+      return
+    }
+    return ticketMode === "all-tickets" ? placeTicketOrder() : placeOrder()
+  })
+
+/** Why the last Place order on this cart was refused, while that is still about the cart on the page. */
+const usePlaceOrderRefusal = (cart: HttpTypes.StoreCart): string | null => {
+  // A server render reads none (lib/helpers/place-order-refusal.ts); the
+  // page a refused Place order sends back is rendered here, in the browser.
+  const refusal = useSyncExternalStore(
+    subscribePlaceOrderRefusal,
+    currentPlaceOrderRefusal,
+    serverPlaceOrderRefusal
+  )
+  return placeOrderRefusalFor(refusal, cart)
 }
 
 /** The customer's recorded auto-renew answer, restated beside the final button. */
@@ -106,13 +178,17 @@ const ShippingIncompleteNote = ({
   )
 }
 
-const PaymentButton: React.FC<PaymentButtonProps> = (props) => (
-  <>
-    <SubscriptionCheckoutNote cart={props.cart} />
-    <ShippingIncompleteNote cart={props.cart} shippingOptions={props.shippingOptions} />
-    <PaymentButtonForProvider {...props} />
-  </>
-)
+const PaymentButton: React.FC<PaymentButtonProps> = (props) => {
+  const refusal = usePlaceOrderRefusal(props.cart)
+  return (
+    <>
+      <SubscriptionCheckoutNote cart={props.cart} />
+      <ShippingIncompleteNote cart={props.cart} shippingOptions={props.shippingOptions} />
+      <PaymentButtonForProvider {...props} />
+      <ErrorMessage error={refusal} data-testid="place-order-refusal" />
+    </>
+  )
+}
 
 const PaymentButtonForProvider: React.FC<PaymentButtonProps> = ({
   cart,
@@ -143,7 +219,7 @@ const PaymentButtonForProvider: React.FC<PaymentButtonProps> = ({
   // `cart_nothing_to_pay`), so that is said here, not after a click.
   if (cartOwesNothing(cart)) {
     return canPlaceWithoutPayment(cart) ? (
-      <NothingToPayButton notReady={notReady} data-testid={dataTestId} />
+      <NothingToPayButton cart={cart} notReady={notReady} data-testid={dataTestId} />
     ) : (
       <>
         <Button disabled className="w-full">
@@ -224,33 +300,14 @@ const StripePaymentButton = ({
   "data-testid"?: string
 }) => {
   const [submitting, setSubmitting] = useState(false)
+  // What Stripe said about the card. Why an order was not placed is not kept
+  // here (`completeOrder`).
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [disabled, setDisabled] = useState(true)
 
   const onPaymentCompleted = async () => {
     try {
-      if (await completeIfSubscription(cart, setErrorMessage)) return
-      const ticketMode = cartTicketMode(cart)
-      if (ticketMode === "mixed") {
-        setErrorMessage(
-          "Tickets must be checked out on their own. Please purchase the tickets in your cart separately from other items."
-        )
-        return
-      }
-      const res =
-        ticketMode === "all-tickets" ? await placeTicketOrder() : await placeOrder()
-      if (!res.ok && res.error) {
-        setErrorMessage(orderErrorFormatter(res.error))
-      }
-    } catch (error: any) {
-      if (error?.message !== "NEXT_REDIRECT") {
-        setErrorMessage(
-          orderErrorFormatter({
-            ...error,
-            message: error?.message?.replace("Error setting up the request: ", ""),
-          })
-        )
-      }
+      await completeOrder(cart)
     } finally {
       setSubmitting(false)
     }
@@ -303,6 +360,11 @@ const StripePaymentButton = ({
 
   const handlePayment = async () => {
     setSubmitting(true)
+    // A new press: neither an earlier refusal nor what Stripe said about the
+    // card the last time is about it, and the two would otherwise be read
+    // together when this press is refused with the session kept.
+    clearPlaceOrderRefusal()
+    setErrorMessage(null)
 
     if (!stripe || !elements || !card || !cart || !chargeIsCartTotal) {
       setSubmitting(false)
@@ -423,31 +485,21 @@ const StripePaymentButton = ({
  * with no payment session and nothing asked of Stripe.
  */
 const NothingToPayButton = ({
+  cart,
   notReady,
   "data-testid": dataTestId,
 }: {
+  cart: HttpTypes.StoreCart
   notReady: boolean
   "data-testid"?: string
 }) => {
   const [submitting, setSubmitting] = useState(false)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
   const handlePlaceOrder = async () => {
     setSubmitting(true)
+    clearPlaceOrderRefusal()
     try {
-      const res = await placeTicketOrder()
-      if (!res.ok && res.error) {
-        setErrorMessage(orderErrorFormatter(res.error))
-      }
-    } catch (error: any) {
-      if (error?.message !== "NEXT_REDIRECT") {
-        setErrorMessage(
-          orderErrorFormatter({
-            ...error,
-            message: error?.message?.replace("Error setting up the request: ", ""),
-          })
-        )
-      }
+      await attemptOrder(cart, () => placeTicketOrder())
     } finally {
       setSubmitting(false)
     }
@@ -467,10 +519,6 @@ const NothingToPayButton = ({
       >
         Place order
       </Button>
-      <ErrorMessage
-        error={errorMessage}
-        data-testid="nothing-to-pay-error-message"
-      />
     </>
   )
 }
@@ -483,40 +531,15 @@ const ManualTestPaymentButton = ({
   cart: HttpTypes.StoreCart
 }) => {
   const [submitting, setSubmitting] = useState(false)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
-  const onPaymentCompleted = async () => {
+  const handlePayment = async () => {
+    setSubmitting(true)
+    clearPlaceOrderRefusal()
     try {
-      if (await completeIfSubscription(cart, setErrorMessage)) return
-      const ticketMode = cartTicketMode(cart)
-      if (ticketMode === "mixed") {
-        setErrorMessage(
-          "Tickets must be checked out on their own. Please purchase the tickets in your cart separately from other items."
-        )
-        return
-      }
-      const res =
-        ticketMode === "all-tickets" ? await placeTicketOrder() : await placeOrder()
-      if (!res.ok && res.error) {
-        setErrorMessage(orderErrorFormatter(res.error))
-      }
-    } catch (error: any) {
-      if (error?.message !== "NEXT_REDIRECT") {
-        setErrorMessage(
-          orderErrorFormatter({
-            ...error,
-            message: error?.message?.replace("Error setting up the request: ", ""),
-          })
-        )
-      }
+      await completeOrder(cart)
     } finally {
       setSubmitting(false)
     }
-  }
-
-  const handlePayment = () => {
-    setSubmitting(true)
-    return onPaymentCompleted()
   }
 
   return (
@@ -529,10 +552,6 @@ const ManualTestPaymentButton = ({
       >
         Place order
       </Button>
-      <ErrorMessage
-        error={errorMessage}
-        data-testid="manual-payment-error-message"
-      />
     </>
   )
 }

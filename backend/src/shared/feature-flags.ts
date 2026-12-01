@@ -312,6 +312,47 @@ export const PHASE0_FEATURE_FLAGS = {
   // confirms the card, before this checkout runs (the storefront never sets
   // it).
   TICKET_ORDER_SETTLEMENT_V1: "FF_TICKET_ORDER_SETTLEMENT_V1",
+  // Plates pilot, South Carolina first (docs/PLATES_SC_PILOT_PLAN.md). Gates
+  // what sellers are shown from the jurisdiction-rule store: `/vendor/plates/*`
+  // answers 404 with it off. It does NOT gate the admin rule routes
+  // (`/admin/jurisdiction-rules`, `-sources`, `-coverage`): the rules have to
+  // be seeded and signed off before this is set, and a reviewed rule stays
+  // reviewed with it off. Rules are information only; with the flag on or off,
+  // nothing in the rule store blocks a sale or touches cart or checkout.
+  // Default off. BEFORE SETTING IT: run src/scripts/seed-jurisdiction-rules.ts,
+  // set JURISDICTION_RULE_REVIEWER_USER_IDS (unset means nobody can review), and
+  // have a reviewer sign off all sixteen South Carolina rules so coverage
+  // reads `covered`. The vendor-panel twin VITE_FF_PLATES_V1 arrives with the
+  // panel phases; set the backend flag first.
+  // Phase 4: it also decides whether the vendor cottage-food profile,
+  // onboarding and compliance answers carry the profile's `jurisdiction_code`
+  // (the seller's state as a code, derived from what they typed). Off, the
+  // key is left out and those answers are what they were before the column;
+  // the code is derived and stored either way, and nothing reads it to allow
+  // or refuse anything.
+  // Phase 6: it also decides whether the cottage-food routes read the rules
+  // (api/vendor/cottage-food/_rules.ts builds the view only with it on): the
+  // labels, checklist and compliance view for the seller, the Phase 6 fields
+  // and columns in and out, expiry read as a date, the store's batched
+  // GET /store/cottage-food/disclosures (404 off) and the producer
+  // disclosure's permit lines. Off, those answers are what they were before
+  // Phase 6, byte for byte (integration-tests/http/fixtures/cottage-food-flag-off-goldens.json).
+  PLATES_V1: "FF_PLATES_V1",
+  // The unified member portal's first release (R1) in the storefront's
+  // `/user`: GET /store/portal/context, GET/PUT /store/portal/build and
+  // POST /store/portal/build/apply (docs/contracts/unified-portal-v1.md,
+  // docs/UNIFIED_MEMBER_PORTAL_R1_PLAN.md). Default off. Off, each of those
+  // routes answers 404 `feature_disabled` BEFORE auth or a rate limiter runs,
+  // so a signed-out and a signed-in caller get the same answer, and the
+  // storefront renders today's `/user`. The `portal-build` module and its two
+  // tables load whatever this says: they hold only what a member saved through
+  // those routes, and are erased with the customer (lib/customer-data-registry).
+  // R1 writes only the member's portal composition: no store, no entitlement,
+  // no purchase or upgrade prompt, no XP. The storefront twin is
+  // NEXT_PUBLIC_FF_UNIFIED_PORTAL_V1 (plan phase S5); set both together.
+  // Before setting it: the playbook registry holds its 11 rows
+  // (`SELECT count(*) FROM playbook`) and SD-144's pre-deploy query has run.
+  UNIFIED_PORTAL_V1: "FF_UNIFIED_PORTAL_V1",
 } as const
 
 export type Phase0FeatureFlag = keyof typeof PHASE0_FEATURE_FLAGS

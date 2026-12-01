@@ -5,8 +5,8 @@ import path from "path"
  * /store/carts/:id/complete` (Mercur's route), and the order they run in.
  *
  * 1. `refuseGuardedCartCompletion` (SD-54, SD-72 (a)): the tier, Coalition
- *    Credits and order-cycle guards, which Mercur's `splitAndCompleteCartWorkflow`
- *    never runs. Read-only; it only refuses.
+ *    Credits, order-cycle and manual-payment-provider guards, which Mercur's
+ *    `splitAndCompleteCartWorkflow` never runs. Read-only; it only refuses.
  * 2. `refuseCompletionOnPaymentAmountMismatch` (SD-115), which can write: it
  *    puts a refused cart's payment side right, and retires orphaned payments
  *    before a completion goes on. After the guards, so that it acts only for

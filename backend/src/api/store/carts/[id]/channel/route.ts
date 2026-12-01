@@ -12,9 +12,18 @@ type Body = {
  * the affiliate attribution stamp (`/store/carts/:id/attribution`): the value
  * is written onto cart.metadata as `order_channel` so it propagates to
  * order.metadata at completion, where the `attribute-channel-on-placed`
- * subscriber records the first-class attribution row. POS / vending / pickup
+ * subscriber records the first-class attribution row. Vending / pickup
  * clients call this when they build the cart; the storefront never needs to
- * (unstamped orders default to `online`).
+ * (unstamped orders default to `online`). No first-party client calls it
+ * today.
+ *
+ * `pos` is refused: a counter sale is made by `POST /vendor/pos/orders`,
+ * never from a cart, and the hawala order-payment subscriber skips an order
+ * it takes for a counter sale. It no longer trusts this stamp alone (it also
+ * requires an order made without a cart), but a public route should not
+ * hand a buyer the stamp either. Cart metadata itself is still writable
+ * through Medusa's store cart routes; that is why the subscriber checks the
+ * cart link.
  *
  * Idempotent: re-stamping the same channel is a no-op.
  */
@@ -27,6 +36,11 @@ export async function POST(req: MedusaRequest<Body>, res: MedusaResponse) {
   if (!isValidChannel(raw)) {
     return res.status(400).json({
       message: `channel must be one of: ${Object.values(OrderChannel).join(", ")}`,
+    })
+  }
+  if (raw === OrderChannel.POS) {
+    return res.status(400).json({
+      message: "pos is the channel of a counter sale, which is made at the vendor's point of sale, not from a cart",
     })
   }
 
