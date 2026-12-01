@@ -4,7 +4,7 @@ on:
   schedule:
     - cron: '0 4 * * *'  # nightly 04:00 UTC
   push:
-    branches: ['release/**']
+    branches: ['release/**', 'diagnostic/storefront-region-routing-aebc1e26']
   workflow_dispatch:
     inputs:
       duration:
@@ -50,6 +50,54 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Diagnose storefront region routing
+        continue-on-error: true
+        run: |
+          docker compose exec -T storefront node - <<'JS'
+          async function trace(path, origin) {
+            let url = new URL(path, origin);
+            const hops = [];
+            for (let i = 0; i < 6; i++) {
+              const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+              hops.push(url.pathname + " " + res.status);
+              const location = res.headers.get("location");
+              await res.body?.cancel();
+              if (![301, 302, 303, 307, 308].includes(res.status) || !location) break;
+              const next = new URL(location, url);
+              if (next.origin !== origin) {
+                hops.push("redirect outside probe origin");
+                break;
+              }
+              url = next;
+            }
+            return hops.join(" -> ");
+          }
+
+          async function main() {
+            try {
+              const regions = new URL("/store/regions?fields=id,name,currency_code,countries.*",
+                                      process.env.MEDUSA_BACKEND_URL);
+              const res = await fetch(regions, {
+                headers: { "x-publishable-api-key": process.env.NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY || "" },
+                redirect: "manual", signal: AbortSignal.timeout(5000)
+              });
+              const data = await res.json().catch(() => null);
+              const count = Array.isArray(data?.regions) ? data.regions.length : "unavailable";
+              console.log("Region lookup HTTP", res.status, "| region count", count);
+            } catch (error) {
+              console.log("Region lookup unavailable:", error.name);
+            }
+            for (const path of ["/api/health", "/", "/shop", "/collections"]) {
+              try {
+                console.log(await trace(path, "http://localhost:3000"));
+              } catch (error) {
+                console.log(path, "probe unavailable:", error.name);
+              }
+            }
+          }
+          main().catch(error => { console.error(error.name); process.exitCode = 1; });
+          JS
 
       # k6 runs from the official image with the runner's network. The previous
       # grafana/k6-action@v0.3.1 is a Docker container action: inside it,
