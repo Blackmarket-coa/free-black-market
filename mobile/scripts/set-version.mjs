@@ -127,8 +127,10 @@ function main(argv) {
     )
   }
 
-  writeFileSync(GRADLE_PATH, bumpGradle(gradle, { version, build }))
-  writeFileSync(PBXPROJ_PATH, bumpPbxproj(pbxproj, { version, build }))
+  const updatedGradle = bumpGradle(gradle, { version, build })
+  const updatedPbxproj = bumpPbxproj(pbxproj, { version, build })
+  writeFileSync(GRADLE_PATH, updatedGradle)
+  writeFileSync(PBXPROJ_PATH, updatedPbxproj)
   console.log(
     `${current.version ?? "?"} (${current.build ?? "?"}) -> ${version} (${build})`
   )
