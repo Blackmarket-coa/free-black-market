@@ -19,7 +19,7 @@ wire schema).
 | `STRIPE_API_KEY` | for real payments | registers the `pp_stripe_stripe` payment provider |
 | `STRIPE_WEBHOOK_SECRET` | for `purchase.failed` / `purchase.chargebacked` | signing secret of the Stripe webhook endpoint pointed at Medusa's payment webhook (`/hooks/payment/stripe_stripe`); the same value the Stripe provider is configured with. Unset = those two events are never emitted. The endpoint must have `payment_intent.payment_failed`, `charge.dispute.created` and `charge.dispute.funds_withdrawn` enabled |
 | `STRIPE_PUBLISHABLE_KEY` | for the hosted checkout page | Stripe Elements on the W1b checkout page; without it the page falls back to a plain confirm button (dev providers) |
-| `FBM_SUBSCRIPTION_PAYMENT_PROVIDER_ID` | optional | payment provider for Blackout checkout + renewals (default `pp_stripe_stripe`; set `pp_system_default` in dev) |
+| `FBM_SUBSCRIPTION_PAYMENT_PROVIDER_ID` | optional | payment provider for Blackout checkout + renewals (default `pp_stripe_stripe`; set `pp_system_default` in dev, together with `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1`: without it the backend refuses to complete a cart on the manual provider, so the hosted checkout's completion answers 400 `manual_payment_not_allowed`. Renewals record their off-session charge on that provider and do not need it. Never set either in production) |
 | `FBM_SUBSCRIPTION_RENEWAL_LIVE=1` | go-live | renewal cron mints real orders + off-session charges; unset = legacy date-advance (grants WITHOUT charging — never enable paid tiers without this) |
 
 The outbound emitter also no-ops unless both `FREEBLACKMARKET_WEBHOOK_SECRET`
@@ -534,3 +534,9 @@ price + publish the Canopy plan listings seeded as drafts
 with Blackout's monetization gates, and verify during acceptance (with
 `BLACKOUT_BETA_UNLOCK_ALL` off) that the first checkout attaches a reusable
 payment method in the Stripe dashboard — off-session renewals depend on it.
+
+## Planned live commerce completion map — November 28, 2026
+
+The [FBM software map for Blackout live commerce](../BLACKOUT_LIVE_COMMERCE_MAP.md) extends planning for gifts, paid finite interactions, goal contributions, rewards and recorded-video offers. It distinguishes payment capture, Blackout effect execution, product entitlement/delivery and recipient settlement, with idempotency, expiry, refund and reconciliation acceptance.
+
+These are requirements for a future verified contract; they do not add endpoint/event support or change the historical implemented flows above. Preserve source/production evidence and existing financial records. New recurring memberships/platform tiers are not approved by the legacy subscription interfaces documented here.

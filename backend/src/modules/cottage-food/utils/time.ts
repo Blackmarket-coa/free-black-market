@@ -141,3 +141,44 @@ export function startOfPermitYearInZone(
 export function daysUntil(date: Date, now: Date = new Date()): number {
   return Math.floor((date.getTime() - now.getTime()) / MS_PER_DAY)
 }
+
+/**
+ * `timeZone` when `Intl` reads it as a zone, else null. A blank string, a
+ * typo ("Eastern") and a made-up zone are all null; nothing here throws.
+ */
+export function knownTimeZone(timeZone: unknown): string | null {
+  if (typeof timeZone !== "string" || !timeZone.trim()) return null
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timeZone.trim() })
+    return timeZone.trim()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The calendar date (`YYYY-MM-DD`) that `instant` falls on in `timeZone`.
+ * An unknown zone reads as UTC, as every other boundary here does, rather
+ * than throwing inside a compliance read.
+ */
+export function calendarDateInZone(instant: Date, timeZone: string): string {
+  return toWallClock(instant, timeZone).toISOString().slice(0, 10)
+}
+
+/**
+ * The calendar date a stored expiry stands for. The vendor routes store a
+ * date-only value ("2026-12-01") at UTC midnight, so a stored UTC midnight is
+ * that date, whatever the seller's zone; any other instant is the date it
+ * falls on in the seller's zone.
+ */
+export function expiryDateOf(stored: Date, timeZone: string): string {
+  const isUtcMidnight =
+    stored.getUTCHours() === 0 && stored.getUTCMinutes() === 0 && stored.getUTCSeconds() === 0 && stored.getUTCMilliseconds() === 0
+  return isUtcMidnight ? stored.toISOString().slice(0, 10) : calendarDateInZone(stored, timeZone)
+}
+
+/** Whole calendar days from `from` to `to`, both `YYYY-MM-DD`. Negative when `to` is earlier. */
+export function calendarDaysBetween(from: string, to: string): number {
+  const day = (iso: string) => Date.UTC(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10)))
+  return Math.round((day(to) - day(from)) / MS_PER_DAY)
+}

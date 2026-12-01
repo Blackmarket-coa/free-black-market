@@ -9,6 +9,7 @@ import WebhookDelivery, {
   WebhookDeliveryStatus,
 } from "./models/webhook-delivery"
 import { isBlackoutEventType } from "./models/blackout-events"
+import { hasClearedSecret, redactSecrets, scrubSecretsFrom } from "./redact"
 import {
   BLACK_MASK_CLAIM_LEASE_MS,
   BLACK_MASK_FETCH_TIMEOUT_MS,
@@ -28,6 +29,36 @@ import {
 
 const RETRY_BACKOFF_MINUTES = [1, 5, 30] as const
 const MAX_ATTEMPTS = RETRY_BACKOFF_MINUTES.length + 1
+
+/**
+ * A stored payload as plain JSON with its secrets redacted (`redact.ts`).
+ * Through JSON first, so whatever shape the row's json column comes back in,
+ * nothing is passed over for not being a plain object.
+ */
+const redactedPayload = (payload: unknown): unknown =>
+  payload === null || payload === undefined
+    ? payload
+    : redactSecrets(JSON.parse(JSON.stringify(payload)))
+
+/** Why a delivery whose secret was cleared before it was delivered is dead. */
+export const CLEARED_UNDELIVERED_REASON =
+  "Not sent: the credential secret in this delivery was cleared before it was delivered, so it cannot be sent. Issue a new credential from Settings."
+
+/**
+ * A delivery row as a caller may see it: the same row, with no secret in its
+ * payload, nor in the response body stored beside it. Rows written before
+ * the response body was scrubbed at write time can hold an echo of the
+ * secret there; their payload still holds the secret, so it is found and
+ * scrubbed on the way out.
+ */
+const withRedactedPayload = <T extends { payload?: unknown; response_body?: unknown }>(delivery: T): T =>
+  ({
+    ...delivery,
+    payload: redactedPayload(delivery.payload),
+    ...(typeof delivery.response_body === "string"
+      ? { response_body: scrubSecretsFrom(delivery.response_body, delivery.payload) }
+      : {}),
+  }) as T
 
 /**
  * Sentinel subscription id for the global Blackout outbound channel (§1).
@@ -257,6 +288,10 @@ class MarketplaceWebhooksService extends MedusaService({
    * one that was never meant to be. The inbound direction got a receipt table
    * and an ordering guard on 2026-09-03; this is the outbound direction
    * getting its first pair of eyes.
+   *
+   * Every row comes back with the secrets in its payload redacted: a
+   * `node.operator.approved` envelope carries the node credential's secret,
+   * and this is what `GET /admin/blackstar/deliveries` returns.
    */
   async listBlackstarDeliveries(args: {
     status?: WebhookDeliveryStatus | WebhookDeliveryStatus[]
@@ -266,10 +301,11 @@ class MarketplaceWebhooksService extends MedusaService({
       subscription_id: BLACKSTAR_SUBSCRIPTION_ID,
     }
     if (args.status) filters.status = args.status
-    return this.listWebhookDeliveries(filters, {
+    const deliveries = await this.listWebhookDeliveries(filters, {
       order: { created_at: "DESC" },
       take: Math.min(Math.max(1, args.limit ?? 50), 200),
     })
+    return deliveries.map(withRedactedPayload)
   }
 
   /**
@@ -285,7 +321,11 @@ class MarketplaceWebhooksService extends MedusaService({
    *
    * Refuses a SUCCEEDED delivery: replaying one that landed is not a retry,
    * it is a duplicate, and the fact that Blackstar would dedupe it is not a
-   * reason to send it.
+   * reason to send it. (Its payload's secrets were cleared when it landed, so
+   * there would be nothing whole to send either.)
+   *
+   * The delivery it returns, which the replay route answers with, has its
+   * payload's secrets redacted.
    */
   async replayBlackstarDelivery(
     deliveryId: string,
@@ -300,14 +340,18 @@ class MarketplaceWebhooksService extends MedusaService({
       throw new Error(`Delivery ${deliveryId} already succeeded; replaying it would duplicate it`)
     }
 
-    await (this as any).updateWebhookDeliveries({
-      id: delivery.id,
+    // Conditional, so a delivery that succeeds between the read above and
+    // this write (its secret already cleared) is not put back on the queue.
+    const reset = await this.setOutcomeUnlessSucceeded(delivery.id, {
       attempt: 0,
       status: WebhookDeliveryStatus.PENDING,
       next_attempt_at: new Date(),
       response_code: null,
       response_body: null,
     })
+    if (!reset) {
+      throw new Error(`Delivery ${deliveryId} already succeeded; replaying it would duplicate it`)
+    }
 
     let succeeded: boolean | null = null
     if (opts.attemptNow) {
@@ -315,7 +359,11 @@ class MarketplaceWebhooksService extends MedusaService({
     }
 
     const [fresh] = await this.listWebhookDeliveries({ id: delivery.id })
-    return { delivery: fresh, attempted: !!opts.attemptNow, succeeded }
+    return {
+      delivery: fresh ? withRedactedPayload(fresh) : fresh,
+      attempted: !!opts.attemptNow,
+      succeeded,
+    }
   }
 
   /**
@@ -670,6 +718,34 @@ class MarketplaceWebhooksService extends MedusaService({
    * config-driven destination. Shares the retry/backoff state machine.
    */
   private async attemptBlackstarDelivery(delivery: any): Promise<boolean> {
+    if (delivery.status === WebhookDeliveryStatus.SUCCEEDED) {
+      // Delivered already, and its payload's secrets were cleared when it
+      // landed: sending it again would send "[redacted]" as a credential.
+      return true
+    }
+    if (hasClearedSecret(delivery.payload)) {
+      // Never send "[redacted]" as a credential. A row that was delivered
+      // (`delivered_at` set) and had its secret cleared then, whatever its
+      // status says now, goes back to succeeded. One with no delivery behind
+      // it (cleared by hand, or by anything else) is not delivered and cannot
+      // be: it is dead, and says why.
+      if (delivery.delivered_at) {
+        await (this as any).updateWebhookDeliveries({
+          id: delivery.id,
+          status: WebhookDeliveryStatus.SUCCEEDED,
+          next_attempt_at: null,
+        })
+        return true
+      }
+      await this.setOutcomeUnlessSucceeded(delivery.id, {
+        attempt: delivery.attempt ?? 0,
+        status: WebhookDeliveryStatus.DEAD,
+        response_code: null,
+        response_body: CLEARED_UNDELIVERED_REASON,
+        next_attempt_at: null,
+      })
+      return false
+    }
     const cfg = blackstarEmitConfig()
     if (!cfg) {
       // Config went away after enqueue — stay pending for a later drain.
@@ -712,13 +788,19 @@ class MarketplaceWebhooksService extends MedusaService({
         body: rawBody,
       })
       responseCode = res.status
-      responseBody = (await res.text()).slice(0, 2000)
+      responseBody = await res.text()
       succeeded = res.ok
     } catch (err) {
-      responseBody = err instanceof Error ? err.message.slice(0, 2000) : "fetch_error"
+      responseBody = err instanceof Error ? err.message : "fetch_error"
     }
+    // What Blackstar answered is stored on the row and returned with it; an
+    // answer that echoes the request must not carry the secret back in.
+    // Scrubbed whole, then cut: cut first, a secret straddling the cut would
+    // leave its prefix behind, which matching the whole secret cannot find.
+    responseBody = scrubSecretsFrom(responseBody, delivery.payload)?.slice(0, 2000) ?? null
 
     if (succeeded) {
+      const cleared = redactedPayload(delivery.payload)
       await (this as any).updateWebhookDeliveries({
         id: delivery.id,
         attempt,
@@ -727,6 +809,11 @@ class MarketplaceWebhooksService extends MedusaService({
         response_body: responseBody,
         delivered_at: new Date(),
         next_attempt_at: null,
+        // Blackstar has it, and a succeeded delivery is never sent again, so
+        // a secret the envelope carried (a node credential's) has no reason
+        // to stay in the table. Until here it had to: a retry sends the same
+        // bytes.
+        ...(JSON.stringify(cleared) !== rawBody ? { payload: cleared } : {}),
       })
       return true
     }
@@ -879,10 +966,12 @@ class MarketplaceWebhooksService extends MedusaService({
     responseCode: number | null,
     responseBody: string | null
   ): Promise<void> {
+    // Conditional: a concurrent attempt of the same row may have succeeded
+    // (and cleared its secret) since this one read it. Marking that row
+    // failed or dead would queue "[redacted]" to be sent.
     const isFinalAttempt = attempt >= MAX_ATTEMPTS
     if (isFinalAttempt) {
-      await (this as any).updateWebhookDeliveries({
-        id: deliveryId,
+      await this.setOutcomeUnlessSucceeded(deliveryId, {
         attempt,
         status: WebhookDeliveryStatus.DEAD,
         response_code: responseCode,
@@ -893,14 +982,65 @@ class MarketplaceWebhooksService extends MedusaService({
     }
     const backoffMinutes = RETRY_BACKOFF_MINUTES[attempt - 1] ?? 30
     const next = new Date(Date.now() + backoffMinutes * 60_000)
-    await (this as any).updateWebhookDeliveries({
-      id: deliveryId,
+    await this.setOutcomeUnlessSucceeded(deliveryId, {
       attempt,
       status: WebhookDeliveryStatus.FAILED,
       response_code: responseCode,
       response_body: responseBody,
       next_attempt_at: next,
     })
+  }
+
+  /**
+   * Write a delivery's outcome unless it has succeeded, in one conditional
+   * statement (`... WHERE status <> 'succeeded'`), so it cannot land on top
+   * of a success written in between. Returns whether the row was written.
+   *
+   * Without a database connection to issue that statement on (the in-memory
+   * unit harnesses) it reads the status and then writes, which is the same
+   * rule without the atomicity; the Postgres path is pinned by
+   * integration-tests/http/vendor-onboarding-journey.spec.ts.
+   */
+  private async setOutcomeUnlessSucceeded(
+    deliveryId: string,
+    outcome: {
+      attempt: number
+      status: WebhookDeliveryStatus
+      response_code: number | null
+      response_body: string | null
+      next_attempt_at: Date | null
+    }
+  ): Promise<boolean> {
+    const pg = this.resolvePgConnection()
+    if (pg) {
+      const result = await pg.raw(
+        `UPDATE marketplace_webhook_delivery
+            SET attempt = ?,
+                status = ?,
+                response_code = ?,
+                response_body = ?,
+                next_attempt_at = ?,
+                updated_at = NOW()
+          WHERE id = ?
+            AND deleted_at IS NULL
+            AND status <> ?
+        RETURNING id`,
+        [
+          outcome.attempt,
+          outcome.status,
+          outcome.response_code,
+          outcome.response_body,
+          outcome.next_attempt_at,
+          deliveryId,
+          WebhookDeliveryStatus.SUCCEEDED,
+        ]
+      )
+      return Boolean(result?.rows?.length)
+    }
+    const [row] = await this.listWebhookDeliveries({ id: deliveryId })
+    if (!row || row.status === WebhookDeliveryStatus.SUCCEEDED) return false
+    await (this as any).updateWebhookDeliveries({ id: deliveryId, ...outcome })
+    return true
   }
 
   /**

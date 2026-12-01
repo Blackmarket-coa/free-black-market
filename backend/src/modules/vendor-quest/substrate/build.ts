@@ -451,7 +451,11 @@ async function buildPermits(
 ): Promise<PermitsSummary | null> {
   try {
     const svc: any = container.resolve(COTTAGE_FOOD_MODULE)
-    const snapshot = await svc.getComplianceSnapshot(sellerId)
+    // Counted as the dashboard counts it (Plates phase 6): expiry as a date in
+    // the seller's timezone with FF_PLATES_V1 on, as before with it off.
+    const snapshot = await svc.getComplianceSnapshot(sellerId, undefined, undefined, {
+      expiryAsDate: featureFlagState.isEnabled("PLATES_V1"),
+    })
     if (!snapshot?.has_profile) return null
     return {
       operation_type: snapshot.operation_type ?? null,

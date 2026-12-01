@@ -23,6 +23,7 @@ jest.mock("../validate-sliding-scale-tier", () => ({ validateSlidingScaleTier: j
 jest.mock("../../rental/hooks/validate-rental", () => ({ validateRentalOnCompleteCart: jest.fn() }))
 jest.mock("../validate-ccr-reservation", () => ({ validateCcrReservation: jest.fn() }))
 jest.mock("../validate-order-cycle", () => ({ validateOrderCycleOnCompleteCart: jest.fn() }))
+jest.mock("../validate-manual-payment-provider", () => ({ validateManualPaymentProvider: jest.fn() }))
 jest.mock("../validate-cart-payment-amount", () => ({ validateCartPaymentAmount: jest.fn() }))
 
 import {
@@ -37,6 +38,7 @@ import { validateSlidingScaleTier } from "../validate-sliding-scale-tier"
 import { validateRentalOnCompleteCart } from "../../rental/hooks/validate-rental"
 import { validateCcrReservation } from "../validate-ccr-reservation"
 import { validateOrderCycleOnCompleteCart } from "../validate-order-cycle"
+import { validateManualPaymentProvider } from "../validate-manual-payment-provider"
 import { validateCartPaymentAmount } from "../validate-cart-payment-amount"
 
 const GUARDS = {
@@ -44,6 +46,7 @@ const GUARDS = {
   rental: jest.mocked(validateRentalOnCompleteCart),
   ccr: jest.mocked(validateCcrReservation),
   "order-cycle": jest.mocked(validateOrderCycleOnCompleteCart),
+  "manual-payment": jest.mocked(validateManualPaymentProvider),
   "payment-amount": jest.mocked(validateCartPaymentAmount),
 }
 
@@ -60,13 +63,21 @@ function calls(): Array<{ guard: string; args: unknown; context: unknown }> {
 /** The hook's argument as Medusa passes it: `{ input, cart }`, `input` typed with Medusa's own `CompleteCartWorkflowInput`. */
 type MedusaValidateArgs = { input: CompleteCartWorkflowInput; cart: unknown }
 
-const CONTEXT = { container: { resolve: () => ({}) } }
 /**
- * SD-115: the payment-amount guard is last. It is handed the context as the
- * others are: it reads the collection's payments when a session is for
- * another amount, to tell whether that payment captured.
+ * The hook's context as the engine builds it for a nested completion: the
+ * container, and the key of the parent step the completion runs as, which the
+ * manual-payment guard reads to tell a renewal's completion from a store
+ * client's. Every guard is handed the same object, untouched.
  */
-const ALL_FIVE = ["sliding-scale", "rental", "ccr", "order-cycle", "payment-amount"]
+const CONTEXT = { container: { resolve: () => ({}) }, parentStepIdempotencyKey: "create-subscription-workflow:tx_1:complete-cart-as-step:invoke" }
+/**
+ * The two payment guards are last: whether the provider may be paid on at
+ * all, then (SD-115) whether the session is for the cart's total. The
+ * payment-amount guard is handed the context as the others are: it reads the
+ * collection's payments when a session is for another amount, to tell
+ * whether that payment captured.
+ */
+const ALL_SIX = ["sliding-scale", "rental", "ccr", "order-cycle", "manual-payment", "payment-amount"]
 
 beforeEach(() => {
   for (const fn of Object.values(GUARDS)) {
@@ -76,19 +87,19 @@ beforeEach(() => {
 })
 
 describe("runCompleteCartGuards", () => {
-  it("runs all five guards, in order, on a cart that has not completed, each with the hook's own argument and its context", async () => {
+  it("runs all six guards, in order, on a cart that has not completed, each with the hook's own argument and its context", async () => {
     const args: MedusaValidateArgs = { input: { id: "cart_1" }, cart: { id: "cart_1", completed_at: null } }
     await runCompleteCartGuards(args, CONTEXT)
-    expect(calls().map((c) => c.guard)).toEqual(ALL_FIVE)
+    expect(calls().map((c) => c.guard)).toEqual(ALL_SIX)
     for (const call of calls()) {
       expect(call.args).toBe(args)
       expect(call.context).toBe(CONTEXT)
     }
   })
 
-  it("runs all five when the hook carries no cart (nothing says it completed; the payment-amount guard refuses that itself)", async () => {
+  it("runs all six when the hook carries no cart (nothing says it completed; the payment-amount guard refuses that itself)", async () => {
     await runCompleteCartGuards({ input: { id: "cart_1" } }, CONTEXT)
-    expect(calls().map((c) => c.guard)).toEqual(ALL_FIVE)
+    expect(calls().map((c) => c.guard)).toEqual(ALL_SIX)
   })
 
   it.each([
@@ -132,10 +143,10 @@ describe("cartAlreadyCompleted", () => {
  * is `COMPLETE_CART_GUARDS` less the names in `NOT_RUN_ON_MAIN_CHECKOUT`. The
  * exact names are pinned below, so a guard added to the full list fails here
  * until whoever adds it decides, in this file, whether it runs at the main
- * checkout (add it to `MAIN_THREE`) or not (give it a reason in
+ * checkout (add it to `MAIN_FOUR`) or not (give it a reason in
  * `NOT_RUN_ON_MAIN_CHECKOUT`).
  */
-const MAIN_THREE = ["sliding-scale", "ccr", "order-cycle"]
+const MAIN_FOUR = ["sliding-scale", "ccr", "order-cycle", "manual-payment"]
 
 describe("the guard lists", () => {
   it("lists every guard once, in the hook's order", () => {
@@ -144,12 +155,18 @@ describe("the guard lists", () => {
       "rental",
       "ccr-reservation",
       "order-cycle",
+      "manual-payment-provider",
       "payment-amount",
     ])
   })
 
-  it("the main checkout runs the tier, Coalition Credits and order-cycle guards, and no other", () => {
-    expect(MAIN_CHECKOUT_GUARDS.map((g) => g.name)).toEqual(["sliding-scale-tier", "ccr-reservation", "order-cycle"])
+  it("the main checkout runs the tier, Coalition Credits, order-cycle and manual-payment guards, and no other", () => {
+    expect(MAIN_CHECKOUT_GUARDS.map((g) => g.name)).toEqual([
+      "sliding-scale-tier",
+      "ccr-reservation",
+      "order-cycle",
+      "manual-payment-provider",
+    ])
   })
 
   it("leaves out exactly the rental guard (operator decision pending) and the payment-amount guard (its own middleware on that route), each with a reason", () => {
@@ -169,10 +186,10 @@ describe("the guard lists", () => {
 })
 
 describe("runMainCheckoutGuards", () => {
-  it("runs the three, in order, on a cart that has not completed, each with the middleware's argument and its context; never the rental or payment-amount guard", async () => {
+  it("runs the four, in order, on a cart that has not completed, each with the middleware's argument and its context; never the rental or payment-amount guard", async () => {
     const args: MedusaValidateArgs = { input: { id: "cart_1" }, cart: { id: "cart_1", completed_at: null } }
     await runMainCheckoutGuards(args, CONTEXT)
-    expect(calls().map((c) => c.guard)).toEqual(MAIN_THREE)
+    expect(calls().map((c) => c.guard)).toEqual(MAIN_FOUR)
     for (const call of calls()) {
       expect(call.args).toBe(args)
       expect(call.context).toBe(CONTEXT)

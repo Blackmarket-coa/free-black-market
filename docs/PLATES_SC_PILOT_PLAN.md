@@ -33,7 +33,7 @@ This is a read-only plan; I edited nothing. It is based on HEAD b29db1db, the th
 
 **Traps the seed must avoid:**
 - **FAQ page 2 is a different legal path.** It lists exemptions from the *Retail Food Establishment permit* (jams, jellies, vinegars, popcorn), not foods allowed under the home-based law. Seeding it as cottage food would assert something neither source says.
-- **The fact sheet's allowed list is partial.** Its footnote points to the "Home-based Food Production Law Guidance" for a fuller list. A food missing from the list is "not covered by our sources", not "not allowed".
+- **Both of the fact sheet's food lists are partial.** "FOODS ALLOWED*" and "FOODS NOT ALLOWED*" carry the same asterisk, to a footnote pointing to the "Home-based Food Production Law Guidance" for a fuller list. For a food missing from both lists, the sources give only the FAQ's general description (generally baked goods without cream fillings, candies, cookies and most breads); they do not say whether that particular food may be sold, so it is neither "allowed" nor "not allowed". (Corrected in the PL-2 review, 2026-11-22: this line first said only the allowed list was partial.)
 - **The Home-based Food ID is not stated to be optional.** Neither PDF says it is optional or how to get one; they only say the label may carry it instead of the name and address.
 - **Gaps in both PDFs:**
   - no effective date
@@ -182,7 +182,7 @@ The FAQ page 2 exemption list is recorded in the FAQ's source note as a differen
 - `[id]/route.ts`: GET.
 - `[id]/review/route.ts`: POST with body `{ expected_content_sha256, note? }`.
   - The reviewer is taken from `auth_context.actor_id` through the user module, never from the body.
-  - The reviewer must be on an allowlist in env `JURISDICTION_RULE_REVIEWER_EMAILS`. If the variable is unset, nobody can review.
+  - The reviewer's admin user id must be on an allowlist in env `JURISDICTION_RULE_REVIEWER_USER_IDS`. If the variable is unset, nobody can review. (Built first as an email list, `JURISDICTION_RULE_REVIEWER_EMAILS`; changed in the PL-2 review because a deleted admin's email can be registered again by another admin, while a user id is never reused.)
   - A stale hash gets 409; an admin not on the list gets 403.
 - `[id]/withdraw/route.ts`.
 - `backend/src/api/admin/jurisdiction-sources/route.ts` and `backend/src/api/admin/jurisdiction-coverage/route.ts`.
@@ -220,7 +220,7 @@ The FAQ page 2 exemption list is recorded in the FAQ's source note as a differen
 
 **Risks**
 - Paraphrase drift: every rule keeps its verbatim quote alongside the display text.
-- The FAQ page 2 conflation and the partial allowed list (see §1).
+- The FAQ page 2 conflation and the two partial food lists (see §1).
 - Allowlist misconfiguration: unset means nobody can review.
 - Two reviewers at once: handled by the atomic update.
 - Typing the module key by hand instead of importing it.
@@ -253,6 +253,14 @@ The FAQ page 2 exemption list is recorded in the FAQ's source note as a differen
 - A migration for it.
 - `backend/src/api/vendor/cottage-food/_helpers.ts`: on write, derive the code from `state_code` with `normalizeUsJurisdiction`, and keep `state_code` as the seller typed it.
 - An operator-run backfill script, `src/scripts/backfill-cottage-food-jurisdiction.ts`.
+
+**As built (2026-11-29), where it differs from the list above**
+- The derivation is in the module service, not in `_helpers.ts`: `cottage-food/service.ts` overrides the generated `createCottageFoodProfiles` and `updateCottageFoodProfiles` (rule in `cottage-food/jurisdiction.ts`). A route helper covers only the routes that call it; other writers call the generated methods directly (`vendor-store-keying.spec.ts` does). `_helpers.ts` keeps the code off the body allowlist, and the service drops a passed-in value as well.
+- An id-keyed update that names a state locks the row before the ORM reads it. The ORM writes only the columns that differ from what it read, so without the lock two saves of one profile at once left one save's state beside the other's code (measured on Postgres).
+- The backfill is a service method, `backfillJurisdictionCodes`, which the script calls: the service is then the only writer of the column.
+- The vendor profile, onboarding and compliance responses carry `jurisdiction_code` only with `FF_PLATES_V1` on (section 2: with the flag off those responses are what they were). The code is derived and stored whatever the flag says.
+- After review (2026-11-29): the update override carries the generated method's decorators, so a profile update still emits `cottage-food-profile.updated` after its commit (the first cut silenced it); the module's index exports no derivation at run time, so an order subscriber cannot branch on a derived state through it; the readings a person could dispute (two-letter words, "Georgia", "Washington") are pinned in tests, not changed.
+- Deploying it: the migration must have run before the new code serves a profile save. With the code and no column (measured) reads still answer 200, but a first save and any later save that names `state_code` answers 400 and writes nothing, and the panel's profile page always sends `state_code`, so every profile-page save and every first save fails (the launch wizard's later save names no state and still answers 201, measured in review); `railway-start.js` starts the server even when `db:migrate` fails, so the column is checked after the deploy. The migration holds ACCESS EXCLUSIVE on the table from its `ADD COLUMN` through its index build, so reads wait as well as writes (53 ms on 200,000 rows, measured by the review). The operator reads the backfill's dry run, which shows each seller's text beside the code it would get, before `apply`.
 
 **Tests**
 - A unit test of the derivation.
@@ -365,6 +373,19 @@ The FAQ page 2 exemption list is recorded in the FAQ's source note as a differen
   - New batched `backend/src/api/store/cottage-food/disclosures/route.ts`, at most 50 ids, published products only. Its shape is `{products:{id:{seller_id, allergens[{key,label,detail}]}}, sellers:{id:{operation_type, business_name, address|null, jurisdiction{code,coverage}, statement{text, source{title,document_id,document_date,url}, reviewed_at}|null, seller_wording, sales_area, channels}}}`. Write "more than 50" in comments, never "exceed".
   - Update `producers/[handle]/disclosure/route.ts`: when the flag is on and the seller is in SC, no permit lines.
 - Module README: decision 1 ("ships no state-law table") changes to "reviewed rules for covered states; seller declarations everywhere else". The rule that it never blocks a sale stays.
+
+**As built (2026-11-29), where it differs from the list above or the list was silent**
+- **Flag scope.** With `FF_PLATES_V1` off every vendor cottage-food answer and the producer disclosure are byte for byte what they were at `aaecebf2` (status, content type, raw body; `integration-tests/http/fixtures/cottage-food-flag-off-goldens.json`, captured there with the rules as drafts and as reviewed, identical). So the expiry correction and dropping a timezone `Intl` cannot read ship with the flag: both change a successful answer. The expiry correction is an option of its own (`expiryAsDate`), not part of the rule view, and all three callers pass the flag in it (the dashboard, the botanical overview, the vendor-quest substrate behind the quest packet): the review measured the substrate a day apart from the dashboard while only the dashboard asked. What changes whatever the flag says changes only requests that failed or should never have succeeded, and no client sends any of them: a blank, whitespace or null timezone is dropped (500 before, on a first save and on an update); a label's `product_id` is checked on POST (another store's product, a missing one and a non-string, `0`, `true`, `false`, an object or an array, answered 201; now 404, nothing written); a whitespace-only id is no product (stored as typed before) and an own id with spaces is trimmed (stored with them before); the disclosures route's 404 is JSON (Express's HTML before). PATCH takes `product_id` only with the flag on (it ignored the field before), and the label's current product sent back is no change, not checked again. The Phase 6 profile and label fields are read only with the flag on and left out of every flag-off answer.
+- **The rule view** is built in `api/vendor/cottage-food/_rules.ts` (one `getRuleView` per state; a seller's view with drafts, a buyer's reviewed only; an unreadable store is `coverage: "unavailable"` and refuses nothing) and passed to the service; the module's reader is `modules/cottage-food/rules.ts`, pure. The guards list `_rules.ts` as the one new reader of the store and of the profile's code, and pin its importers.
+- **Printed output follows reviewed rules only, drafts included nowhere it prints.** A draft permit rule does not drop the permit line, a draft identity rule does not offer the ID line, a draft statement is not printed. The seller's checklist, missing list, advisories and statement offer show drafts, marked.
+- **A label composes from its own snapshot whatever the flag says,** so it reads as printed through a new version, a withdrawal and the flag going off again; a label that could be made with the flag off (no snapshot, no details) composes to its old text. A stored snapshot that is not the shape the service writes reads as none. `drift` reports rule changes (`changed`) and whether a refresh would change the text, profile edits included (`printed_text_would_change`); only a refresh rewrites, and a rename or any other plain edit leaves the snapshot as it was.
+- **FBM never prints a draft;** a seller may copy draft wording into their own sentence, which then prints and reaches buyers as `seller_wording`.
+- **Identity.** With a reviewed identity rule that offers an ID and the seller's `label_identity: "registration_id"`, the label prints the business name and "SCDA Home-based Food ID number: …" in place of the address.
+- **Missing list for a covered state** is built from the rules only, so "net weight" is not asked for there (no South Carolina rule names it).
+- **Checklist.** `read` items (the foods not allowed, sales within the state) are `done`, so `remaining` counts only things to fill in. Today's panel shows `done` as "Added"; Phase 9 renders `kind`.
+- **Store disclosures.** Adds to the planned shape `label_on_file` per product (an empty allergen list is otherwise ambiguous), `registration_id` per seller (published only), `jurisdiction.name`, and `sales_area` as `{within, text, source, reviewed_at}`. More than 50 ids, or none, is 400. Published means `visibleProductIds`: published and in one of the publishable key's sales channels, the rule `GET /store/products` follows. Limited per IP by `publicCatalogRateLimiter` (120 a minute), after the flag check so a flag-off 404 counts against nothing.
+- **Producer disclosure** nulls `permit_number` and `permit_type_label` (keys kept) for a seller whose state's reviewed permit rule says none is required. Its `jurisdiction_label` ("Permitted in:" on the storefront) is left for Phase 11's copy.
+- **Deploying it** (measured with the columns dropped): reads, later profile saves and label edits answer 200; a first profile save and every new label answer 400 until the migration has run.
 
 **Behaviour for SC with the flag on**
 - Labels:
@@ -596,7 +617,7 @@ The FAQ page 2 exemption list is recorded in the FAQ's source note as a differen
 
 1. Archive the PDFs.
 2. Run the seed in production.
-3. Set `JURISDICTION_RULE_REVIEWER_EMAILS`.
+3. Set `JURISDICTION_RULE_REVIEWER_USER_IDS` to the owner's admin user id.
 4. The owner or the named reviewer reviews all 16 rules, and coverage reads covered.
 5. Walk journey 9 on staging.
 6. Set `FF_PLATES_V1=true` on the backend first, then the `VITE_FF_PLATES_V1` repo variable and rebuild the panel.
@@ -640,7 +661,7 @@ Rows:
 
 Asked on 2026-11-17 (recorded in `docs/AUDIT_DEBT.md` SD-154):
 
-1. **Reviewer: the owner.** The owner reviews and signs off the 16 South Carolina rules. The operator adds the owner's admin login to `JURISDICTION_RULE_REVIEWER_EMAILS`; it is never set in code.
+1. **Reviewer: the owner.** The owner reviews and signs off the 16 South Carolina rules. The operator adds the owner's admin login to the reviewer allowlist, `JURISDICTION_RULE_REVIEWER_USER_IDS`, by its admin user id, which identifies that login exactly; it is never set in code. (The list was first keyed by email; the PL-2 review showed an email can be re-registered by another admin after the owner's user is deleted, so it is keyed by user id.)
 2. **Online orders and delivery within SC: launch saying "not addressed by our sources".** The pilot does not wait for the SCDA Law Guidance or SC Code §44-1-143; `sales.online_delivery` stays a reviewed `not_stated` rule until a source is added.
 
 Not asked; the plan's defaults stand unless the owner objects:

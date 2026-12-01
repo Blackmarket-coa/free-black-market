@@ -244,3 +244,16 @@ Start with the whitepaper; the rest are phase-specific deep dives.
 - End-to-end tests: `e2e/README.md`.
 - Repository overview and full layout: `README.md` (repo root).
 
+## Ecosystem gap register — November 28, 2026
+
+- [BMC ecosystem gaps and app ownership](BMC_ECOSYSTEM_GAPS_AND_APP_OWNERSHIP.md) — all ten gaps, existing foundations, primary/supporting apps, proposed entry points, completion criteria and delivery order.
+- [FBM responsibility map](FBM_PRODUCT_STRATEGY.md#ecosystem-business-and-organization-gaps--november-28-2026) — primary ownership of G01, G02, G03, G05, G06, G07, G08 plus explicit cross-app boundaries.
+
+The register is a planning snapshot. It does not promote partial or proposed capabilities to deployed or verified status.
+
+## Long-term problems and Coliseum integration — November 29, 2026
+
+- [FBM problem registry and long-term goals](FBM_PROBLEM_REGISTRY_AND_LONG_TERM_GOALS.md): 192 topics in 48 families, strategic alignment highlights, horizons and evidence-based attribution.
+- [Blackout Coliseum strategy](https://github.com/Blackmarket-coa/blackout/blob/develop/docs/coliseum/STRATEGY_AND_TOPIC_CATALOG.md): debate/evidence records, Armory, official source intake, topic watching and experiments.
+- [Global livestream and recorded-video research](https://github.com/Blackmarket-coa/blackout/blob/develop/docs/research/LIVESTREAM_CREATOR_INCOME_AND_RECORDED_VIDEO.md): income mechanisms, experience gaps and pilots.
+- [FBM live and recorded commerce map](BLACKOUT_LIVE_COMMERCE_MAP.md): transaction, offer validity, delivery and integration requirements.

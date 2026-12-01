@@ -7,6 +7,7 @@ import { addToCartWorkflow, createRegionsWorkflow, createShippingOptionsWorkflow
 import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { cardOrderFixtures } from "./helpers/card-orders"
 import { trackSubscribers } from "./helpers/drain-subscribers"
+import { allowManualPaymentCheckout } from "./helpers/manual-payment"
 import { clearStalledWorkflows } from "./helpers/stalled-workflows"
 
 jest.setTimeout(300 * 1000)
@@ -42,8 +43,15 @@ jest.setTimeout(300 * 1000)
  * (`storefront/src/lib/data/cart.ts`, `orders.ts`), so a change there is
  * tested here without anyone remembering to copy it.
  *
- * One fixture is not FBM's behaviour: the `order_set.display_id` trigger, for
- * the reason given in cart-completion-refuses.spec.ts.
+ * Mercur's order set is written through FBM's own `order_set.display_id`
+ * migration (cart-completion-refuses.spec.ts says why it exists), with no
+ * fixture of its own.
+ *
+ * The carts here are paid on Medusa's manual provider, `pp_system_default`,
+ * so that the path needs no card stub. FBM refuses a completion on that
+ * provider unless `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1`
+ * (`src/lib/manual-payment-provider.ts`), so this spec asks for it, in its
+ * own `beforeAll`; storefront-checkout.spec.ts pins the refusal.
  */
 
 const STOREFRONT_DATA = path.resolve(__dirname, "../../../storefront/src/lib/data")
@@ -110,31 +118,16 @@ medusaIntegrationTestRunner({
     const orderFields = ORDER_FIELDS as string
 
     let drainSubscribers: () => Promise<void> = async () => {}
+    let refuseManualPaymentAgain: () => void = () => {}
+    beforeAll(() => {
+      refuseManualPaymentAgain = allowManualPaymentCheckout()
+    })
+    afterAll(() => refuseManualPaymentAgain())
     beforeEach(() => {
       drainSubscribers = trackSubscribers(container)
     })
     afterEach(() => {
       jest.restoreAllMocks()
-    })
-
-    // Mercur 1.5.0's model writes NULL into its own serial column: give the
-    // row the sequence's next value, as the column's default would. A
-    // test-database fixture (see cart-completion-refuses.spec.ts).
-    beforeAll(async () => {
-      const pg = container().resolve(ContainerRegistrationKeys.PG_CONNECTION)
-      await pg.raw(`
-        CREATE OR REPLACE FUNCTION fbm_test_order_set_display_id() RETURNS trigger AS $$
-        BEGIN
-          IF NEW.display_id IS NULL THEN
-            NEW.display_id := nextval(pg_get_serial_sequence('order_set', 'display_id'));
-          END IF;
-          RETURN NEW;
-        END
-        $$ LANGUAGE plpgsql;
-        DROP TRIGGER IF EXISTS fbm_test_order_set_display_id ON order_set;
-        CREATE TRIGGER fbm_test_order_set_display_id BEFORE INSERT ON order_set
-          FOR EACH ROW EXECUTE FUNCTION fbm_test_order_set_display_id();
-      `)
     })
 
     /** Before the runner's teardown: subscribers finished, no execution left unfinished. */

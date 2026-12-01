@@ -178,3 +178,7 @@ A permanent **Forge — Build, customize & host** menu entry sits near Settings/
 
 Prioritize durable drafts, authenticated project handoff/return, and real signed artifact delivery/install before broader visual-editor scope. New kit/preview/remix/automation capabilities are planned rather than device or production readiness evidence.
 
+
+## Blackout live commerce software map — November 28, 2026
+
+The [live commerce map](BLACKOUT_LIVE_COMMERCE_MAP.md) assigns gift/support checkout, finite live interactions, capture/refund/settlement and digital-product delivery to FBM, while Blackout retains room state and permitted effect execution. It records event/retry/reconciliation requirements and separates community joining, points, money and contributor rank. Forge authors/configures compatible overlays and stream integrations; Blackmask retains relevant privacy. This is planned cross-app work, not new billing or a shipped live-room feature.

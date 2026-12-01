@@ -12,6 +12,14 @@ import { BountyObjective, BountyStatus, BountyVisibility } from "./models/demand
 import { ProposalStatus } from "./models/supplier-proposal"
 import { applyBuyerArchetypeDefaults } from "./buyer-archetype"
 
+/** A bounty on a pool in one of these cannot be claimed: not yet published, or over. */
+const POOL_STATUSES_CLOSED_TO_BOUNTY_CLAIMS: DemandPostStatus[] = [
+  DemandPostStatus.DRAFT,
+  DemandPostStatus.CANCELLED,
+  DemandPostStatus.EXPIRED,
+  DemandPostStatus.FULFILLED,
+]
+
 class DemandPoolModuleService extends MedusaService({
   DemandPost,
   DemandParticipant,
@@ -493,9 +501,10 @@ class DemandPoolModuleService extends MedusaService({
     // completion of a DIFFERENT index cannot clobber it via a whole-array
     // overwrite) and bumps milestones_completed / amount_paid_out with
     // `col = col + delta`. The WHERE guard makes double-completion of the same
-    // index a no-op (rowCount 0). demand_bounty stores amount_paid_out as a
-    // plain NUMERIC with no `raw_` sibling, so the raw-SQL increment is read
-    // back correctly by the ORM.
+    // index a no-op (rowCount 0). `amount_paid_out` is a bigNumber, so its
+    // `raw_amount_paid_out` companion (migrated by SD-63) is written in the
+    // same statement, from the same sum, in the form Medusa writes; left
+    // alone it kept its value from the insert ("0" beside a paid-out 100).
     //
     // `?::int` in the guard is load-bearing, not decoration. `->` is overloaded:
     // with an INTEGER it indexes into a jsonb array, with TEXT it looks up an
@@ -511,7 +520,8 @@ class DemandPoolModuleService extends MedusaService({
         `UPDATE demand_bounty
             SET milestones = jsonb_set(milestones, array[?::text, 'completed'], 'true'::jsonb),
                 milestones_completed = milestones_completed + 1,
-                amount_paid_out = amount_paid_out + ?,
+                amount_paid_out = amount_paid_out + ?::numeric,
+                raw_amount_paid_out = jsonb_build_object('value', trim_scale(amount_paid_out + ?::numeric)::text, 'precision', 20),
                 status = (CASE WHEN milestones_completed + 1 >= ? THEN 'COMPLETED' ELSE 'MILESTONE_PARTIAL' END)::bounty_status_enum,
                 updated_at = NOW()
           WHERE id = ?
@@ -522,6 +532,7 @@ class DemandPoolModuleService extends MedusaService({
         RETURNING milestones_completed, amount_paid_out, status`,
         [
           milestoneIndex,
+          payoutAmount,
           payoutAmount,
           totalMilestones,
           bountyId,
@@ -606,6 +617,14 @@ class DemandPoolModuleService extends MedusaService({
    * The claim is decided by a DB-atomic
    * `UPDATE ... SET assignee_id = :actor WHERE assignee_id IS NULL`, so
    * concurrent claimants cannot both win.
+   *
+   * Only an ACTIVE, PUBLIC bounty on a pool that is open for work can be
+   * claimed. Before, any unassigned bounty could: one cancelled with its pool
+   * (expiry, a failed launch), one on a pool that had expired, been cancelled
+   * or fulfilled, and a RESTRICTED one, which only its creator's
+   * `assignBounty` should hand out. The status and visibility are in the
+   * atomic UPDATE too, so a bounty cancelled between the read and the write
+   * is not claimed.
    */
   async claimBounty(
     bountyId: string,
@@ -627,6 +646,13 @@ class DemandPoolModuleService extends MedusaService({
     if (bounty.assignee_id) {
       throw new Error("Bounty already claimed")
     }
+    if (bounty.status !== BountyStatus.ACTIVE || bounty.visibility === BountyVisibility.RESTRICTED) {
+      throw new Error("Bounty is not open for claims")
+    }
+    const [post] = await this.listDemandPosts({ id: demandPostId })
+    if (!post || POOL_STATUSES_CLOSED_TO_BOUNTY_CLAIMS.includes(post.status as DemandPostStatus)) {
+      throw new Error("Bounty is not open for claims")
+    }
 
     // Atomic first-come claim. The read above only reports what was true a
     // moment ago, so the `assignee_id IS NULL` predicate is what actually
@@ -645,6 +671,8 @@ class DemandPoolModuleService extends MedusaService({
             AND demand_post_id = ?
             AND deleted_at IS NULL
             AND assignee_id IS NULL
+            AND status = 'ACTIVE'
+            AND visibility = 'PUBLIC'
         RETURNING id`,
         [actorId, actorType, bountyId, demandPostId]
       )

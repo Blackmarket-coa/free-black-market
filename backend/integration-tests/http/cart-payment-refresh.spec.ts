@@ -54,8 +54,10 @@ jest.setTimeout(300 * 1000)
  * checked too. So a write through one of those routes is accepted here with
  * either status, and what it did is asserted from the cart.
  *
- * One fixture is not FBM's behaviour: the `order_set.display_id` trigger,
- * for the reason given in cart-completion-refuses.spec.ts.
+ * Mercur's checkout runs here on the database the migrations built, with
+ * FBM's `order_set.display_id` trigger from `seller-extension`'s
+ * `Migration20261117OrderSetDisplayIdDefault` and no fixture of its own (see
+ * cart-completion-refuses.spec.ts for why the trigger exists).
  */
 
 const CARD = "pp_stripe_stripe"
@@ -88,22 +90,6 @@ medusaIntegrationTestRunner({
     }
     let stripe: Stripe
     let drainSubscribers: () => Promise<void> = async () => {}
-
-    beforeAll(async () => {
-      await container().resolve(ContainerRegistrationKeys.PG_CONNECTION).raw(`
-        CREATE OR REPLACE FUNCTION fbm_test_order_set_display_id() RETURNS trigger AS $$
-        BEGIN
-          IF NEW.display_id IS NULL THEN
-            NEW.display_id := nextval(pg_get_serial_sequence('order_set', 'display_id'));
-          END IF;
-          RETURN NEW;
-        END
-        $$ LANGUAGE plpgsql;
-        DROP TRIGGER IF EXISTS fbm_test_order_set_display_id ON order_set;
-        CREATE TRIGGER fbm_test_order_set_display_id BEFORE INSERT ON order_set
-          FOR EACH ROW EXECUTE FUNCTION fbm_test_order_set_display_id();
-      `)
-    })
 
     beforeEach(() => {
       drainSubscribers = trackSubscribers(container)

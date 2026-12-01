@@ -16,9 +16,11 @@ jest.mock("../../../shared/logger", () => ({
 // told when it fails.
 const refreshCartPaymentCollection = jest.fn()
 const retireOrphanedPayments = jest.fn()
+const recomputeCartTaxLines = jest.fn()
 jest.mock("../../../lib/cart-payment-refresh", () => ({
   refreshCartPaymentCollection: (...args: unknown[]) => refreshCartPaymentCollection(...args),
   retireOrphanedPayments: (...args: unknown[]) => retireOrphanedPayments(...args),
+  recomputeCartTaxLines: (...args: unknown[]) => recomputeCartTaxLines(...args),
 }))
 
 import type { MedusaNextFunction, MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
@@ -119,6 +121,8 @@ beforeEach(() => {
   refreshCartPaymentCollection.mockResolvedValue(undefined)
   retireOrphanedPayments.mockReset()
   retireOrphanedPayments.mockResolvedValue(undefined)
+  recomputeCartTaxLines.mockReset()
+  recomputeCartTaxLines.mockResolvedValue(undefined)
 })
 
 describe("the routes it sits in front of", () => {
@@ -151,8 +155,11 @@ describe("POST /store/carts/:id/shipping-methods: the payment collection is refr
     expect(t.sendJson).not.toHaveBeenCalled()
   })
 
-  it("the handler answers 200: the cart is refreshed, then read again, and only then is the answer sent, with the collection as the refresh left it", async () => {
+  it("the handler answers 200: the cart's tax lines are recomputed, its payment refreshed, then it is read again, and only then is the answer sent, with the collection as the refresh left it", async () => {
     const t = request({ methods: [{ id: "casm_a", cart_id: "cart_1" }], carts: { cart_1: fresh } }, { fields: ["id", "total", "*payment_collection"] })
+    recomputeCartTaxLines.mockImplementation(async () => {
+      t.events.push("taxes")
+    })
     refreshCartPaymentCollection.mockImplementation(async () => {
       t.events.push("refresh")
     })
@@ -160,25 +167,44 @@ describe("POST /store/carts/:id/shipping-methods: the payment collection is refr
     t.res.json(stale)
     await t.sent
 
+    expect(recomputeCartTaxLines).toHaveBeenCalledTimes(1)
+    expect(recomputeCartTaxLines).toHaveBeenCalledWith(t.req.scope, "cart_1")
     expect(refreshCartPaymentCollection).toHaveBeenCalledTimes(1)
     expect(refreshCartPaymentCollection).toHaveBeenCalledWith(t.req.scope, "cart_1")
-    expect(t.events).toEqual(["refresh", "read cart_1", "sent 200"])
+    // Taxes first, so that the collection takes the taxed total.
+    expect(t.events).toEqual(["taxes", "refresh", "read cart_1", "sent 200"])
     // The handler's own field list is the one the cart is read with again.
     expect(t.graph).toHaveBeenCalledWith({ entity: "cart", fields: ["id", "total", "*payment_collection"], filters: { id: "cart_1" } })
     expect(t.raw.body).toEqual({ cart: fresh })
     expect(t.raw.statusCode).toBe(200)
   })
 
-  it("a cart with no payment collection yet (a first pass through checkout) is sent as the handler read it: there was nothing to refresh", async () => {
-    const t = request({ methods: [], carts: {} })
+  it("a cart with no payment collection yet (a first pass through checkout) is read again too: its totals changed with its tax lines", async () => {
+    const taxed = { id: "cart_1", total: 35.2, tax_total: 3.2, payment_collection: null }
+    const t = request({ methods: [], carts: { cart_1: taxed } })
     await handler(t.req, t.res, t.next)
-    const firstPass = { cart: { id: "cart_1", total: 25, payment_collection: null } }
+    const firstPass = { cart: { id: "cart_1", total: 34.7, tax_total: 2.7, payment_collection: null } }
     t.res.json(firstPass)
     await t.sent
 
+    expect(recomputeCartTaxLines).toHaveBeenCalledTimes(1)
     expect(refreshCartPaymentCollection).toHaveBeenCalledTimes(1)
-    expect(t.graph).not.toHaveBeenCalled()
-    expect(t.raw.body).toBe(firstPass)
+    expect(t.graph).toHaveBeenCalledTimes(1)
+    expect(t.raw.body).toEqual({ cart: taxed })
+  })
+
+  it("a recompute of the tax lines that fails is logged with the cart; the payment is still refreshed, and the answer is the cart as it now stands", async () => {
+    const t = request({ methods: [], carts: { cart_1: fresh } })
+    recomputeCartTaxLines.mockRejectedValue(new Error("Failed to acquire lock for key cart_1"))
+    await handler(t.req, t.res, t.next)
+    t.res.json(stale)
+    await t.sent
+
+    expect(refreshCartPaymentCollection).toHaveBeenCalledWith(t.req.scope, "cart_1")
+    expect(t.raw.statusCode).toBe(200)
+    expect(t.raw.body).toEqual({ cart: fresh })
+    expect(logError).toHaveBeenCalledWith(expect.stringContaining("cart cart_1: its tax lines could not be recomputed"), { cart_id: "cart_1" })
+    expect(logError.mock.calls[0][0]).toContain("Failed to acquire lock")
   })
 
   it("the refresh fails: the caller is not told it worked. 500 cart_payment_refresh_failed, and the handler's body is not sent", async () => {
@@ -227,6 +253,7 @@ describe("POST /store/carts/:id/shipping-methods: the payment collection is refr
     t.res.status(500).json(error)
     await t.sent
 
+    expect(recomputeCartTaxLines).toHaveBeenCalledWith(t.req.scope, "cart_1")
     expect(refreshCartPaymentCollection).toHaveBeenCalledTimes(1)
     expect(refreshCartPaymentCollection).toHaveBeenCalledWith(t.req.scope, "cart_1")
     expect(t.raw.statusCode).toBe(500)
@@ -242,6 +269,7 @@ describe("POST /store/carts/:id/shipping-methods: the payment collection is refr
     t.res.status(400).json(error)
     await t.sent
 
+    expect(recomputeCartTaxLines).not.toHaveBeenCalled()
     expect(refreshCartPaymentCollection).not.toHaveBeenCalled()
     expect(t.raw.statusCode).toBe(400)
     expect(t.raw.body).toBe(error)
@@ -305,7 +333,22 @@ describe("DELETE /store/carts/:id/shipping-methods: the cart refreshed is the on
     await t.sent
 
     expect(refreshCartPaymentCollection.mock.calls.map((c) => c[1])).toEqual(["cart_1"])
+    // A removal leaves the other methods' tax lines as they were: nothing to recompute.
+    expect(recomputeCartTaxLines).not.toHaveBeenCalled()
     expect(t.raw.body).toEqual({ cart: world.carts.cart_1 })
+  })
+
+  it("a cart with no payment collection is sent as the handler read it: the removal changed nothing the refresh could", async () => {
+    const world: World = { methods: [{ id: "casm_a", cart_id: "cart_1" }], carts: {} }
+    const t = request(world, { method: "DELETE", body: { shipping_method_ids: ["casm_a"] } })
+    await handler(t.req, t.res, t.next)
+    world.methods = []
+    const body = { cart: { id: "cart_1", total: 20, payment_collection: null } }
+    t.res.json(body)
+    await t.sent
+
+    expect(t.graph).not.toHaveBeenCalled()
+    expect(t.raw.body).toBe(body)
   })
 
   it("a method of another cart, named through this cart's path: the cart that held it is refreshed, this one is not, and the answer is the handler's", async () => {
@@ -364,7 +407,24 @@ describe("DELETE /store/carts/:id/line-items/:line_id: refreshed after Mercur's 
     await t.sent
 
     expect(refreshCartPaymentCollection.mock.calls.map((c) => c[1])).toEqual(["cart_1"])
+    expect(recomputeCartTaxLines).not.toHaveBeenCalled()
     expect(t.graph).not.toHaveBeenCalled()
+    expect(t.raw.body).toBe(body)
+  })
+})
+
+describe("POST /store/carts/:id/taxes: refreshed after Medusa's handler, which computed the tax lines itself", () => {
+  const handler = handlerFor("/store/carts/:id/taxes", "POST")
+
+  it("refreshes the payment and recomputes nothing", async () => {
+    const t = request({ methods: [], carts: {} }, { path: "/store/carts/cart_1/taxes" })
+    await handler(t.req, t.res, t.next)
+    const body = { cart: { id: "cart_1", total: 16.5, payment_collection: null } }
+    t.res.json(body)
+    await t.sent
+
+    expect(refreshCartPaymentCollection.mock.calls.map((c) => c[1])).toEqual(["cart_1"])
+    expect(recomputeCartTaxLines).not.toHaveBeenCalled()
     expect(t.raw.body).toBe(body)
   })
 })

@@ -135,12 +135,15 @@ describe("Posture A: a refused cart completion cannot move Coalition Credits", (
     )
     expect(MAIN_CHECKOUT_GUARDS.map((g) => g.name)).toContain("ccr-reservation")
     // And the middleware run with the real guards behind it, on a cart that
-    // holds a reservation and has neither completed nor an order set. Query
-    // answers only under its real registration key; nothing else resolves.
+    // holds a reservation, owes money (a reservation does not change the
+    // cart's total; a cart that owes nothing is refused before the guards,
+    // as cart_nothing_to_pay) and has neither completed nor an order set.
+    // Query answers only under its real registration key; nothing else
+    // resolves.
     const graph = async ({ entity, filters }: { entity: string; filters: Record<string, unknown> }) => {
       if (entity === "order_set") return { data: [] }
       if (entity === "cart" && filters.id === "cart_1") {
-        return { data: [{ id: "cart_1", completed_at: null, metadata: { [CCR_RESERVATION_METADATA_KEY]: 2 }, items: [] }] }
+        return { data: [{ id: "cart_1", completed_at: null, total: 12, metadata: { [CCR_RESERVATION_METADATA_KEY]: 2 }, items: [] }] }
       }
       return { data: [] }
     }

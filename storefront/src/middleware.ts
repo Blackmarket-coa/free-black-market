@@ -3,6 +3,7 @@ import { HttpTypes } from "@medusajs/types"
 import { NextRequest, NextResponse } from "next/server"
 import { detectEmbedContext } from "./lib/runtime/embed-context"
 import { readConsent } from "./lib/consent"
+import { phase1ModuleFlags } from "./lib/feature-flags"
 
 const BACKEND_URL = process.env.MEDUSA_BACKEND_URL || process.env.NEXT_PUBLIC_MEDUSA_BACKEND_URL || ""
 const PUBLISHABLE_API_KEY = process.env.NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY
@@ -212,6 +213,34 @@ function applyEmbedHeaders(request: NextRequest, response: NextResponse) {
   response.headers.set("X-FBM-Embed-Origin-Echo", ctx.origin)
 }
 
+/**
+ * The unified member portal's own pages (NEXT_PUBLIC_FF_UNIFIED_PORTAL_V1):
+ * `/<locale>/user/build` and `/<locale>/user/stall`, and anything below them.
+ */
+const PORTAL_ONLY_PAGE = /^\/([^/]+)\/user\/(?:build|stall)(?:\/|$)/
+
+/**
+ * Where a request goes on. With the portal flag off, its two pages are not
+ * there, exactly as before the portal: they are rewritten to a path no route
+ * matches (a private, underscore-prefixed segment), which Next answers with
+ * the root not-found page, as it answered these URLs before. Served by their
+ * own routes instead, they would 404 from inside the (main) layout, after
+ * that layout had made its signed-in backend reads (three, measured in
+ * review), and with the portal's titles in the page data. Everything else,
+ * and everything with the flag on, goes on unchanged.
+ */
+function onward(request: NextRequest): NextResponse {
+  if (!phase1ModuleFlags.unifiedPortal) {
+    const match = PORTAL_ONLY_PAGE.exec(request.nextUrl.pathname)
+    if (match) {
+      const hidden = request.nextUrl.clone()
+      hidden.pathname = `/${match[1]}/user/_portal-off`
+      return NextResponse.rewrite(hidden)
+    }
+  }
+  return NextResponse.next()
+}
+
 export async function middleware(request: NextRequest) {
   // Short-circuit static assets
   if (request.nextUrl.pathname.includes(".")) {
@@ -226,13 +255,13 @@ export async function middleware(request: NextRequest) {
   // Still apply creator attribution cookies so /r/* redirects through the
   // backend redirector or any direct ?fbm_ref= param keeps attributing.
   if (looksLikeLocale && cacheIdCookie) {
-    const fastResponse = NextResponse.next()
+    const fastResponse = onward(request)
     applyAttributionCookies(request, fastResponse)
     applyEmbedHeaders(request, fastResponse)
     return fastResponse
   }
 
-  let response = NextResponse.next()
+  let response = onward(request)
 
   // Ensure cache id cookie exists (set without redirect)
   const cacheId = cacheIdCookie?.value || crypto.randomUUID()
@@ -252,8 +281,11 @@ export async function middleware(request: NextRequest) {
 
   const countryCode = await getCountryCode(request, regionMap)
 
+  // The first segment must BE the country code. A containment check took
+  // "/user" (which contains "us") as already prefixed, so it was served as the
+  // locale "user" and a member signing in landed on the home page.
   const urlHasCountryCode =
-    countryCode && request.nextUrl.pathname.split("/")[1].includes(countryCode)
+    countryCode && request.nextUrl.pathname.split("/")[1] === countryCode
 
   // If no country code in URL but we can resolve one, redirect to locale-prefixed path
   if (!urlHasCountryCode && countryCode) {

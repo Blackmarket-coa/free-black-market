@@ -4,6 +4,8 @@ import type CottageFoodModuleService from "../../../../../../modules/cottage-foo
 import { FOOD_DISTRIBUTION_MODULE } from "../../../../../../modules/food-distribution"
 import type FoodDistributionService from "../../../../../../modules/food-distribution/service"
 import type { MajorAllergen } from "../../../../../../modules/cottage-food"
+import { reviewedNoPermit } from "../../../../../../modules/cottage-food/rules"
+import { buyerRuleView } from "../../../../../vendor/cottage-food/_rules"
 
 /**
  * GET /store/cottage-food/producers/:handle/disclosure
@@ -21,6 +23,13 @@ import type { MajorAllergen } from "../../../../../../modules/cottage-food"
  *
  * No compliance meters, ledger figures, or cap positions are exposed here —
  * a seller's revenue against their cap is nobody's business but theirs.
+ *
+ * Plates pilot, Phase 6: with FF_PLATES_V1 on, a seller whose state has a
+ * reviewed rule saying its home-based food needs no retail food permit (South
+ * Carolina, once signed off) is shown with no permit lines:
+ * `permit_number` and `permit_type_label` are null, the keys kept. Buyers are
+ * shown reviewed rules only (`buyerRuleView`), so a draft changes nothing
+ * here. With the flag off the answer is what it was before Phase 6.
  */
 /**
  * Resolve a handle to a seller id.
@@ -83,6 +92,8 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
     .filter((a): a is MajorAllergen => a in ALLERGEN_LABELS)
     .map((a) => ({ key: a, label: ALLERGEN_LABELS[a] }))
 
+  const permitLines = !reviewedNoPermit(await buyerRuleView(req.scope, profile))
+
   res.json({
     disclosure: {
       operation_type: profile.operation_type,
@@ -91,8 +102,8 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
       // Withheld unless explicitly published.
       address: profile.show_address_publicly ? profile.label_address : null,
       jurisdiction_label: profile.jurisdiction_label,
-      permit_number: profile.permit_number,
-      permit_type_label: profile.permit_type_label,
+      permit_number: permitLines ? profile.permit_number : null,
+      permit_type_label: permitLines ? profile.permit_type_label : null,
       allergens,
       channels: {
         pickup: profile.allows_pickup,

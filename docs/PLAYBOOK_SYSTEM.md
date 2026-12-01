@@ -204,15 +204,39 @@ type PlaybookRecipe = {
   member_model: 'solo' | 'flat' | 'sociocratic' | 'multi_stakeholder' | 'federation'
   default_features: Partial<VendorFeatures>
   allowed_listing_types: ListingTypeId[]
+  default_listing_type: ListingTypeId // what an untyped product takes; one of the allowed types
   storefront_blurb_default: string
 }
 ```
 
-Recipes are seeded at first boot via
-`backend/src/scripts/seed-playbooks.ts`. Editing a recipe requires a
-migration if the change affects denormalized caches (commission_rate,
-allow_credits_payout) or a non-breaking re-seed if it only changes display
-copy.
+The `playbook` table is seeded on every boot by the playbook module's loader
+(`backend/src/modules/playbook/loaders/seed-registry.ts`; the listing-type
+module seeds `listing_type` the same way). It inserts the recipes the table
+lacks, matched by `recipe_id` (a soft-deleted row counts as present), and never
+changes a row that is there, so an operator's edit survives restarts. Before
+this loader nothing ran the seed: the only writer was
+`backend/src/scripts/seed-playbooks.ts`, which neither the start script nor
+the seed calls, so a fresh database had no playbooks, approval silently
+dropped the applicant's playbook and `POST /vendor/playbook/assign` answered
+500. The loader also runs at the end of `db:migrate` (its migration-scripts
+step loads the app after migrating). Medusa 2.14 runs module loaders, not the project's `src/loaders/`
+directory, which is why this lives in the module.
+
+Check it: `SELECT count(*) FROM playbook WHERE deleted_at IS NULL;` should be
+11 (one per recipe) after the backend has started once.
+
+Editing a recipe in code reaches a database that already has the row only
+through `medusa exec ./src/scripts/seed-playbooks.ts`, which overwrites every
+row with the code's values (operator edits included). A change that affects
+denormalized caches (commission_rate, allow_credits_payout) also needs a
+migration.
+
+Sellers approved while the registry was empty have no assignment (their
+multi-role features were written regardless).
+`medusa exec ./src/scripts/backfill-approved-seller-playbooks.ts` lists each
+approved application, the store it made and the playbook it recorded, and
+writes with `apply`; it refuses a seller who already has an assignment, so a
+second run writes nothing.
 
 ## VendorFeatures extension key defaults
 

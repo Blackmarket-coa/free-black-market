@@ -216,6 +216,10 @@ const financialModules = [
 // FreeBlackMarket.com feature modules
 const marketplaceModules = [
   { resolve: './src/modules/sell-signup' },
+  // The unified member portal's builds: a member's private survey draft and
+  // the immutable versions apply writes (docs/contracts/unified-portal-v1.md).
+  // Its routes stay behind FF_UNIFIED_PORTAL_V1; the module loads regardless.
+  { resolve: './src/modules/portal-build' },
   { resolve: './src/modules/vendor-verification' },
   { resolve: './src/modules/impact-metrics' },
   { resolve: './src/modules/progression' },
@@ -259,6 +263,9 @@ const communityModules = [
   { resolve: './src/modules/volunteer' },
   { resolve: './src/modules/food-distribution' },
   { resolve: './src/modules/cottage-food' },
+  // Plates pilot: sourced, reviewed rule text per state (South Carolina
+  // first). Information only; see the module's index.ts.
+  { resolve: './src/modules/jurisdiction-rules' },
 ]
 
 // Collective purchasing & bargaining modules

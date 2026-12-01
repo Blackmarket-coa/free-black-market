@@ -19,12 +19,13 @@ jest.mock("@medusajs/medusa/core-flows", () => {
     refreshPaymentCollectionForCartWorkflow: workflow("refresh-payment-collection"),
     refreshCartItemsWorkflow: workflow("refresh-cart-items"),
     deletePaymentSessionsWorkflow: workflow("delete-payment-sessions"),
+    updateTaxLinesWorkflow: workflow("update-tax-lines"),
   }
 })
 
 import type { MedusaContainer } from "@medusajs/framework/types"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
-import { refreshCartAfterReprice, refreshCartPaymentCollection } from "../cart-payment-refresh"
+import { recomputeCartTaxLines, refreshCartAfterReprice, refreshCartPaymentCollection, releaseCartPaymentSessions } from "../cart-payment-refresh"
 
 /**
  * SD-115: what runs after a write that changed a cart's total, and after a
@@ -248,5 +249,90 @@ describe.each([
       await settle(t.scope, "cart_1")
       expect(t.calls).toEqual([])
     })
+  })
+})
+
+describe("recomputeCartTaxLines (after Mercur's add, whose re-added shipping methods carry no tax lines)", () => {
+  type TaxCart = { id: string; completed_at?: unknown; region?: { automatic_taxes?: unknown } | null; shipping_methods?: Array<{ id: string }> | null }
+  function taxScope(cart: TaxCart | undefined, opts: { readThrows?: boolean } = {}) {
+    const graph = jest.fn(async (_args: { entity: string; fields: string[]; filters: { id: string } }) => {
+      if (opts.readThrows) throw new Error("query unavailable")
+      return { data: cart ? [cart] : [] }
+    })
+    const resolve = jest.fn((key: string) => {
+      if (key === ContainerRegistrationKeys.QUERY) return { graph }
+      throw new Error(`unexpected resolve ${key}`)
+    })
+    return { scope: { resolve } as unknown as MedusaContainer, graph }
+  }
+  const twoSellers: TaxCart = {
+    id: "cart_1",
+    completed_at: null,
+    region: { automatic_taxes: true },
+    shipping_methods: [{ id: "casm_b" }, { id: "casm_a" }],
+  }
+
+  it("runs Medusa's cart tax-lines workflow for the cart, once, in a region with automatic taxes", async () => {
+    const t = taxScope(twoSellers)
+    await recomputeCartTaxLines(t.scope, "cart_1")
+    expect(runs).toEqual([{ workflow: "update-tax-lines", input: { cart_id: "cart_1" } }])
+    expect(t.graph).toHaveBeenCalledWith({
+      entity: "cart",
+      fields: ["id", "completed_at", "region.automatic_taxes", "shipping_methods.id"],
+      filters: { id: "cart_1" },
+    })
+  })
+
+  it.each([
+    ["automatic taxes off (the workflow without force would delete lines computed on demand)", { ...twoSellers, region: { automatic_taxes: false } }],
+    ["no region read", { ...twoSellers, region: null }],
+    ["no shipping method on the cart", { ...twoSellers, shipping_methods: [] }],
+    ["a completed cart", { ...twoSellers, completed_at: "2026-11-17T12:00:00.000Z" }],
+    ["a cart that is not there", undefined],
+  ])("does nothing for %s", async (_label, cart) => {
+    await recomputeCartTaxLines(taxScope(cart as TaxCart | undefined).scope, "cart_1")
+    expect(runs).toEqual([])
+  })
+
+  it("throws when the workflow fails, and when the cart cannot be read", async () => {
+    failing.set("update-tax-lines", new Error("Failed to acquire lock for key cart_1"))
+    await expect(recomputeCartTaxLines(taxScope(twoSellers).scope, "cart_1")).rejects.toThrow("Failed to acquire lock")
+    await expect(recomputeCartTaxLines(taxScope(twoSellers, { readThrows: true }).scope, "cart_1")).rejects.toThrow("query unavailable")
+  })
+})
+
+describe("releaseCartPaymentSessions (a completion refused for a reason the payment cannot fix: an inactive seller)", () => {
+  it("deletes every open session, for the total or not, and leaves a captured one; no Medusa refresh runs", async () => {
+    const t = scopeWith(
+      cartWith(32, [
+        { id: "payses_card", amount: 32, status: "pending" },
+        { id: "payses_auth", amount: 32, status: "authorized" },
+        { id: "payses_taken", amount: 32, status: "captured" },
+      ])
+    )
+    await releaseCartPaymentSessions(t.scope, "cart_1")
+    expect(runs).toEqual([{ workflow: "delete-payment-sessions", input: { ids: ["payses_card", "payses_auth"] } }])
+    for (const call of t.graph.mock.calls) expect(call[0]).toEqual({ entity: "cart", fields: FIELDS, filters: { id: "cart_1" } })
+  })
+
+  it("does nothing to a cart with no open session, and retires a payment a deleted session left", async () => {
+    const empty = scopeWith(cartWith(32, []))
+    await releaseCartPaymentSessions(empty.scope, "cart_1")
+    expect(runs).toEqual([])
+    const orphaned = scopeWith(withOrphans([{ id: "pay_left", payment_session_id: "payses_gone", captured_at: null, canceled_at: null }]))
+    await releaseCartPaymentSessions(orphaned.scope, "cart_1")
+    expect(orphaned.calls).toEqual(["cancel pay_left", "soft-delete pay_left"])
+  })
+
+  it("a deletion that fails throws while the session still stands; one another request already made is not an error", async () => {
+    failing.set("delete-payment-sessions", new Error("stripe unreachable"))
+    await expect(releaseCartPaymentSessions(scopeWith(cartWith(32, [{ id: "payses_card", amount: 32, status: "pending" }])).scope, "cart_1")).rejects.toThrow(
+      "stripe unreachable"
+    )
+    // The second read finds the session gone: someone else deleted it first.
+    const t = scopeWith(cartWith(32, [{ id: "payses_card", amount: 32, status: "pending" }]))
+    let reads = 0
+    t.graph.mockImplementation(async () => ({ data: [reads++ === 0 ? cartWith(32, [{ id: "payses_card", amount: 32, status: "pending" }]) : cartWith(32, [])] }))
+    await expect(releaseCartPaymentSessions(t.scope, "cart_1")).resolves.toBeUndefined()
   })
 })

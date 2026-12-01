@@ -2,8 +2,10 @@ import { medusaIntegrationTestRunner } from "@medusajs/test-utils"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { completeCartWorkflow } from "@medusajs/medusa/core-flows"
 import { CCR_RESERVATION_METADATA_KEY } from "../../src/lib/ccr-checkout"
+import { MANUAL_PAYMENT_NOT_ALLOWED, MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE } from "../../src/lib/manual-payment-provider"
 import { ORDER_CYCLE_MODULE } from "../../src/modules/order-cycle"
 import { trackSubscribers } from "./helpers/drain-subscribers"
+import { allowManualPaymentCheckout, withManualPaymentCheckoutRefused } from "./helpers/manual-payment"
 import { clearStalledWorkflows } from "./helpers/stalled-workflows"
 import { cartCompletionStallRetry } from "./helpers/cart-completion-stall"
 import { createPublishableKeyToken, pakHeaders } from "./_publishable-key"
@@ -26,7 +28,12 @@ jest.setTimeout(240 * 1000)
  * store route that nests it) on a cart, and reads what was written.
  *
  * The cart is paid through Medusa's built-in system provider, so a refusal can
- * be shown to land before the card step: no payment exists afterwards.
+ * be shown to land before the card step: no payment exists afterwards. That
+ * provider charges nobody, and FBM refuses a completion on it unless
+ * `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1` (`src/lib/manual-payment-provider.ts`),
+ * so this spec asks for it in its own `beforeAll`. Its last block takes the
+ * switch away again, as production runs, and pins that refusal on the hook:
+ * the same guard list, the same fixture.
  */
 medusaIntegrationTestRunner({
   inApp: true,
@@ -36,6 +43,11 @@ medusaIntegrationTestRunner({
     const uid = () => `${Date.now().toString(36)}${(++n).toString(36)}`
 
     let drainSubscribers: () => Promise<void> = async () => {}
+    let refuseManualPaymentAgain: () => void = () => {}
+    beforeAll(() => {
+      refuseManualPaymentAgain = allowManualPaymentCheckout()
+    })
+    afterAll(() => refuseManualPaymentAgain())
     beforeEach(() => {
       drainSubscribers = trackSubscribers(container)
     })
@@ -93,18 +105,12 @@ medusaIntegrationTestRunner({
      * An order cycle in `status`, offering `variantId` with the given capacity
      * (`available: null` is unlimited).
      *
-     * One fixture is not FBM's behaviour, and says so. The cycle's product row
-     * is written with SQL, not `createOrderCycleProducts`: on a database built
-     * by the migrations, as this one is, that insert fails with
+     * The cycle's product row goes through `createOrderCycleProducts`. It was
+     * written with SQL until SD-63's order-cycle migration, because on a
+     * database built from the migrations that insert failed with
      * `column "raw_override_price" of relation "order_cycle_product" does not
-     * exist` (seen here first). `override_price` is a `model.bigNumber()`, whose
-     * raw column Medusa names `raw_override_price`; `Migration20251227015616`
-     * created the pair as `price_override` / `raw_price_override`, and
-     * `Migration20251227174700` renamed only the first. Reads are not affected
-     * (the guard's `listOrderCycleProducts` read of a row written this way
-     * works: the capacity test below is refused by it), so the guard's checks
-     * do not depend on it. The drift is reported separately (SD-54 follow-up);
-     * whether production's table has the column is not visible from the tree.
+     * exist` (`Migration20251227174700` renamed only the NUMERIC half of
+     * `price_override` / `raw_price_override`).
      */
     async function makeCycle(variantId: string, spec: { status: string; available: number | null; sold: number }) {
       const cycles = container().resolve(ORDER_CYCLE_MODULE)
@@ -117,17 +123,21 @@ medusaIntegrationTestRunner({
         status: spec.status,
         coordinator_seller_id: `sel_${uid()}`,
       })
-      await container().resolve(ContainerRegistrationKeys.PG_CONNECTION).raw(
-        `INSERT INTO order_cycle_product (id, order_cycle_id, variant_id, seller_id, available_quantity, sold_quantity)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [`ocp_${uid()}`, cycle.id, variantId, `sel_${uid()}`, spec.available, spec.sold]
-      )
+      await cycles.createOrderCycleProducts({
+        order_cycle_id: cycle.id,
+        variant_id: variantId,
+        seller_id: `sel_${uid()}`,
+        available_quantity: spec.available,
+        sold_quantity: spec.sold,
+      })
       return cycle as { id: string; name: string }
     }
 
     /**
-     * A customer's cart holding `quantity` of one product at $5.00, with a
-     * system-provider payment session opened for its total. With `cycle`, the
+     * A customer's cart holding `quantity` of one product at $5.00 (or
+     * `unitPrice`), with a system-provider payment session opened for its
+     * total (`session: false` leaves the cart with no payment collection at
+     * all). With `cycle`, the
      * product is offered in a new order cycle and the line carries that
      * cycle's id in `metadata.order_cycle_id`, as the storefront's cycle
      * add-to-cart writes it (`storefront/src/lib/data/order-cycles.ts`).
@@ -135,12 +145,14 @@ medusaIntegrationTestRunner({
      */
     async function makeCart(opts: {
       quantity?: number
+      unitPrice?: number
+      session?: boolean
       cartMetadata?: Record<string, unknown>
       cycle?: { status: string; available: number | null; sold: number }
     } = {}) {
       const id = uid()
       const quantity = opts.quantity ?? 1
-      const unitPrice = 5
+      const unitPrice = opts.unitPrice ?? 5
       const [channel] = await container().resolve(Modules.SALES_CHANNEL).createSalesChannels([{ name: `Storefront ${id}` }])
       const product = await makeProduct(channel.id)
       const cycle = opts.cycle ? await makeCycle(product.variants[0].id, opts.cycle) : null
@@ -168,6 +180,7 @@ medusaIntegrationTestRunner({
         },
       ])
       const total = unitPrice * quantity
+      if (opts.session === false) return { cart, customer, collection: null as unknown as { id: string }, cycle }
       const payments = container().resolve(Modules.PAYMENT)
       const [collection] = await payments.createPaymentCollections([{ currency_code: "usd", amount: total }])
       await container().resolve(ContainerRegistrationKeys.LINK).create({
@@ -370,6 +383,84 @@ medusaIntegrationTestRunner({
         const again = await completeCart(cart.id)
         expect(messages(again.errors)).toBe("")
         expect(again.orderId).toBe(first.orderId)
+      })
+    })
+
+    /**
+     * Medusa's manual payment provider authorizes anything and charges
+     * nobody, and a store client can open a session on it for any cart
+     * (`src/lib/manual-payment-provider.ts`). Every test above completes on
+     * it under the switch this spec set. Here the switch is unset for each
+     * completion, as production runs, on the same fixture: the guard from the
+     * one list refuses on Medusa's hook, so on every checkout built on
+     * `completeCartWorkflow`. storefront-checkout.spec.ts pins the same
+     * refusal at the main checkout, and subscription-order-settlement.spec.ts
+     * runs the renewal, which may pay on the provider, with the switch unset.
+     */
+    describe("the manual payment provider at Medusa's completion, with FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT unset", () => {
+      afterEach(settleBeforeTeardown)
+
+      it("a cart paying on the manual provider is refused by completeCartWorkflow before any order or payment exists", async () => {
+        const { cart, customer, collection } = await makeCart()
+
+        const { orderId, errors } = await withManualPaymentCheckoutRefused(() => completeCart(cart.id))
+        expect(orderId).toBeUndefined()
+        expect(messages(errors)).toBe(MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE)
+        expect((errors[0] as { error?: { code?: string; type?: string } }).error).toEqual(
+          expect.objectContaining({ code: MANUAL_PAYMENT_NOT_ALLOWED, type: "not_allowed" })
+        )
+        expect(await ordersOf(customer.id)).toEqual([])
+        expect(await paymentsOf(collection.id)).toEqual([])
+        expect((await container().resolve(Modules.CART).retrieveCart(cart.id)).completed_at ?? null).toBeNull()
+        // The session is left as it was: nothing authorized it.
+        const sessions = await container().resolve(Modules.PAYMENT).listPaymentSessions({ payment_collection_id: collection.id })
+        expect(sessions.map((s: { provider_id: string; status: string }) => [s.provider_id, s.status])).toEqual([["pp_system_default", "pending"]])
+      })
+
+      it("an FBM store checkout built on it refuses the same cart: POST /store/carts/:id/complete-tickets answers 400 manual_payment_not_allowed", async () => {
+        const pak = pakHeaders(await createPublishableKeyToken(getContainer))
+        const { cart, customer, collection } = await makeCart()
+
+        const response = await withManualPaymentCheckoutRefused<any>(() =>
+          api.post(`/store/carts/${cart.id}/complete-tickets`, {}, pak).catch((e: any) => e.response)
+        )
+        expect(response.status).toBe(400)
+        expect(response.data).toEqual({ code: MANUAL_PAYMENT_NOT_ALLOWED, type: "not_allowed", message: MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE })
+        expect(await ordersOf(customer.id)).toEqual([])
+        expect(await paymentsOf(collection.id)).toEqual([])
+      })
+
+      stallRetry.it("the same cart completes once the switch is set, recorded as paid with nobody charged: what the refusal stops", async () => {
+        const { cart, customer, collection } = await makeCart()
+
+        // Refused first, then allowed: one cart, so the switch is the only difference.
+        const refused = await withManualPaymentCheckoutRefused(() => completeCart(cart.id))
+        expect(messages(refused.errors)).toBe(MANUAL_PAYMENT_NOT_ALLOWED_MESSAGE)
+        const { orderId, errors } = await completeCart(cart.id)
+        expect(messages(errors)).toBe("")
+        expect(orderId).toBeTruthy()
+        expect((await ordersOf(customer.id)).map((o: { id: string }) => o.id)).toEqual([orderId])
+        const payments = await paymentsOf(collection.id)
+        expect(payments.map((p: { provider_id: string; amount: unknown }) => [p.provider_id, Number(p.amount)])).toEqual([["pp_system_default", 5]])
+      })
+
+      stallRetry.it("a cart that owes nothing still completes with the switch unset: with no payment session at all, as a free ticket order has", async () => {
+        const { cart, customer } = await makeCart({ unitPrice: 0, session: false })
+
+        const { orderId, errors } = await withManualPaymentCheckoutRefused(() => completeCart(cart.id))
+        expect(messages(errors)).toBe("")
+        expect(orderId).toBeTruthy()
+        expect((await ordersOf(customer.id)).map((o: { id: string }) => o.id)).toEqual([orderId])
+      })
+
+      stallRetry.it("and with a manual session it never pays on: Medusa skips payment at a total of 0, so no payment is recorded", async () => {
+        const { cart, customer, collection } = await makeCart({ unitPrice: 0 })
+
+        const { orderId, errors } = await withManualPaymentCheckoutRefused(() => completeCart(cart.id))
+        expect(messages(errors)).toBe("")
+        expect(orderId).toBeTruthy()
+        expect((await ordersOf(customer.id)).map((o: { id: string }) => o.id)).toEqual([orderId])
+        expect(await paymentsOf(collection.id)).toEqual([])
       })
     })
   },

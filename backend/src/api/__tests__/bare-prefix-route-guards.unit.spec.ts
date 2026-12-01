@@ -346,6 +346,12 @@ const BARE_MATCHERS = [
   "/deliveries/:id/ready",
   "/deliveries/:id/subscribe",
   "/driver/*", // driver auth for a prefix with no route files
+  // Medusa's own payment webhook route (not an FBM route file): POST only.
+  // Answers 200 itself for the four Stripe payment_intent events Medusa's
+  // handler would complete and refund a Mercur cart on, reading the request
+  // and writing nothing; every other request goes on to Medusa's route
+  // untouched (middlewares/payment-webhook-filter.ts).
+  "/hooks/payment/:provider",
   "/product-feed",
   "/restaurants",
   "/tickets",

@@ -7,9 +7,34 @@ import {
 import { StepResponse, createStep } from "@medusajs/framework/workflows-sdk";
 import { DELIVERY_MODULE } from "../../../modules/delivery";
 
+/**
+ * Off, and only a code change turns it on (SD-148). This step is the one place
+ * a restaurant delivery's order is written: `createOrders` from the cart's
+ * lines, with no payment collection or payment, none of the cart-completion
+ * guards, no seller, and the cart left open to be checked out and paid again.
+ *
+ * Nothing can start a new run (shared/store-deliveries.ts), but a run started
+ * before that is finished by the restaurant's accept and any driver's claim,
+ * and by an admin alone through Medusa's `steps/success` or through the runner
+ * with update-delivery-workflow and claim-delivery-workflow (each measured in
+ * the SD-148 review). So the step refuses as its first statement, before it
+ * reads or writes anything; the run then compensates and ends `reverted`, and
+ * the call that resumed it gets 400 with this message.
+ *
+ * Kept in this file: shared/store-deliveries.ts imports the workflow that
+ * imports this step, so this file cannot import it back.
+ */
+export const DELIVERY_ORDERS_TAKE_PAYMENT = false as boolean
+export const DELIVERY_ORDER_REFUSAL =
+  "Restaurant delivery orders are not available: this order would be placed with no payment."
+
 export const createOrderStep = createStep(
   "create-order-step",
   async function (deliveryId: string, { container }) {
+    if (!DELIVERY_ORDERS_TAKE_PAYMENT) {
+      throw new MedusaError(MedusaError.Types.NOT_ALLOWED, DELIVERY_ORDER_REFUSAL)
+    }
+
     const query = container.resolve(ContainerRegistrationKeys.QUERY);
 
     const { data: [delivery] } = await query.graph({

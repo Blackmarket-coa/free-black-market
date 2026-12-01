@@ -18,6 +18,7 @@ import {
   minorUnitDigits,
   paymentsLeftWithoutSession,
   sessionsNotForCartTotal,
+  sessionsToRelease,
   toMinorUnits,
 } from "../cart-payment-amount"
 
@@ -271,6 +272,38 @@ describe("a session whose payment captured, though Medusa stores it as authorize
   it("without the payments read, the status alone decides, as before", () => {
     expect(judgeCartPaymentAmount(cart({ total: 36 }, [{ amount: 32, status: "authorized" }]))).toMatchObject({ reason: "session_amount_mismatch" })
     expect(judgeCartPaymentAmount(cart({ total: 36 }, [{ amount: 32, status: "captured" }]))).toMatchObject({ reason: "captured_amount_mismatch" })
+  })
+})
+
+describe("sessionsToRelease: what a refusal the buyer's payment cannot fix deletes, so that a card hold is released at once", () => {
+  it("names every session a completion would pay with, whatever its amount: pending, requires more and authorized", () => {
+    const held = cart({ total: 32 }, [
+      { id: "payses_card", amount: 32, status: "pending" },
+      { id: "payses_more", amount: 32, status: "requires_more" },
+      { id: "payses_auth", amount: 30, status: "authorized" },
+    ])
+    expect(sessionsToRelease(held)).toEqual(["payses_card", "payses_more", "payses_auth"])
+  })
+
+  it("never names a captured session, by its status or by its payment's captured_at: it cannot be cancelled", () => {
+    const taken = {
+      ...cart({ total: 32 }, []),
+      payment_collection: {
+        payment_sessions: [
+          { id: "payses_captured", amount: 32, status: "captured" },
+          { id: "payses_auth_paid", amount: 32, status: "authorized" },
+          { id: "payses_card", amount: 32, status: "pending" },
+        ],
+        payments: [{ id: "pay_1", payment_session_id: "payses_auth_paid", captured_at: new Date() }],
+      },
+    } as CartPaymentAmounts
+    expect(sessionsToRelease(taken)).toEqual(["payses_card"])
+  })
+
+  it("names no session no completion pays with (cancelled, failed), none without an id, and none on a completed cart", () => {
+    expect(sessionsToRelease(cart({}, [{ status: "canceled" }, { status: "error" }, { id: null, status: "pending" }]))).toEqual([])
+    expect(sessionsToRelease(cart({ completed_at: "2026-11-22T00:00:00.000Z" }, [{ amount: 32, status: "pending" }]))).toEqual([])
+    expect(sessionsToRelease(cart({ payment_collection: null }))).toEqual([])
   })
 })
 

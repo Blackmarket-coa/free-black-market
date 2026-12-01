@@ -351,3 +351,47 @@ html[data-blackout-night] body {
     animation: none !important;
   }
 }
+
+/*
+ * Toasts. The layout's Toaster is @medusajs/ui's (lib/helpers/toast.ts), and
+ * its card is styled with @medusajs/ui's own Tailwind preset, which this
+ * storefront does not load (tailwind.config.ts): `bg-ui-bg-component` and
+ * `shadow-elevation-flyout` do not exist here, so the card was transparent
+ * and its text sat straight on the page under it (measured in a browser).
+ * The storefront's own surface, edge and shadow, for that card only: the
+ * selector is the class @medusajs/ui gives it.
+ */
+[data-sonner-toast] > .bg-ui-bg-component {
+  background-color: rgba(var(--bg-component-primary));
+  color: rgba(var(--content-primary));
+  box-shadow:
+    0 0 0 1px rgba(var(--border-primary)),
+    0 4px 16px rgba(22, 68, 41, 0.12);
+}
+
+/*
+ * Inside the card, the other classes of @medusajs/ui's that do not exist
+ * here: the icon beside the text rather than above it, red for an error and
+ * green for a success rather than black, and a title that reads as one over
+ * a smaller description (measured in a browser in review, 288 x 69 at 360 px
+ * wide). An info toast's icon keeps @medusajs/ui's own base colour, the
+ * card's text colour: its `text-ui-tag-blue-icon` class is the loading
+ * spinner's, which the helper never sends.
+ */
+[data-sonner-toast] > .bg-ui-bg-component .grid-cols-\[20px_1fr\] {
+  grid-template-columns: 20px 1fr;
+  column-gap: 0.5rem;
+}
+[data-sonner-toast] > .bg-ui-bg-component .txt-compact-small-plus {
+  font-weight: 600;
+}
+[data-sonner-toast] > .bg-ui-bg-component .txt-small {
+  font-size: 0.875rem;
+  color: rgba(var(--content-secondary));
+}
+[data-sonner-toast] > .bg-ui-bg-component .text-ui-tag-red-icon {
+  color: rgba(var(--content-negative-primary));
+}
+[data-sonner-toast] > .bg-ui-bg-component .text-ui-tag-green-icon {
+  color: rgba(var(--content-positive-primary));
+}

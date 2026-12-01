@@ -4,6 +4,7 @@ import { createTicketProductsStep } from "./steps/create-ticket-products"
 import { useQueryGraphStep, createProductsWorkflow, createRemoteLinkStep, createInventoryItemsWorkflow } from "@medusajs/medusa/core-flows"
 import { CreateProductWorkflowInputDTO, CreateMoneyAmountDTO } from "@medusajs/framework/types"
 import { Modules } from "@medusajs/framework/utils"
+import { SELLER_MODULE } from "@mercurjs/b2c-core/modules/seller"
 import { TICKET_BOOKING_MODULE } from "../modules/ticket-booking"
 import { RowType } from "../modules/ticket-booking/models/venue-row"
 import { createTicketProductVariantsStep } from "./steps/create-ticket-product-variants"
@@ -195,6 +196,7 @@ export const createTicketProductWorkflow = createWorkflow(
       medusaProduct,
       ticket_products,
       ticket_product_variants,
+      inventoryItems,
       input
     }, (data) => {
       // Create links between ticket product and Medusa product
@@ -219,7 +221,7 @@ export const createTicketProductWorkflow = createWorkflow(
 
       // Create seller_product link if seller_id is provided
       const sellerLinks = data.input.seller_id ? [{
-        "seller": {
+        [SELLER_MODULE]: {
           seller_id: data.input.seller_id
         },
         [Modules.PRODUCT]: {
@@ -227,7 +229,24 @@ export const createTicketProductWorkflow = createWorkflow(
         }
       }] : []
 
-      return [...productLinks, ...variantLinks, ...sellerLinks]
+      // And the seller's link to each ticket inventory item, the way Mercur
+      // links a vendor product's items. Without it the items were nobody's:
+      // the store's own panel could not stock them, and Mercur's patched
+      // check let any other store rename or delete them (measured). Their
+      // stock stays at the platform's default location (an open question for
+      // the owner, not changed here).
+      const sellerItemLinks = data.input.seller_id
+        ? data.inventoryItems.map((item: { id: string }) => ({
+            [SELLER_MODULE]: {
+              seller_id: data.input.seller_id
+            },
+            [Modules.INVENTORY]: {
+              inventory_item_id: item.id
+            }
+          }))
+        : []
+
+      return [...productLinks, ...variantLinks, ...sellerLinks, ...sellerItemLinks]
     })
 
     // Step 11: Create remote links

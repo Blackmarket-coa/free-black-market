@@ -48,6 +48,13 @@ to the `/us` country segment (the storefront's live routing); the seeded region
 is EUR-only, so the region-fallback path is expected to trip — that is a finding
 the harness reports, not a harness bug.
 
+The seeded region lists only Medusa's manual payment provider (`pp_system_default`),
+and the backend refuses both a session on it and a checkout on it (400
+`manual_payment_not_allowed`) unless it runs with `FBM_ALLOW_MANUAL_PAYMENT_CHECKOUT=1`
+(`docker-compose.override.yml.example` sets it for the local stack; production never
+does). The `returning-buyer` persona, which places an order through the UI, and the
+stress swarm need it; without it they stop at the payment step.
+
 Env overrides (all must stay loopback): `STOREFRONT_URL`, `BACKEND_URL`,
 `ADMIN_URL`, `VENDOR_URL`, `STORE_PUBLISHABLE_KEY`, `STORE_REGION_ID`.
 

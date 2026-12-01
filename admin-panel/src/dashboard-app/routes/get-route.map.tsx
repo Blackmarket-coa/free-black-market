@@ -809,6 +809,23 @@ export function getRouteMap({
               ],
             },
             {
+              path: "/jurisdiction-rules",
+              errorElement: <ErrorBoundary />,
+              handle: {
+                breadcrumb: () => "Jurisdiction rules",
+              },
+              children: [
+                {
+                  path: "",
+                  lazy: () => import("@routes/jurisdiction-rules/rule-list"),
+                },
+                {
+                  path: ":id",
+                  lazy: () => import("@routes/jurisdiction-rules/rule-detail"),
+                },
+              ],
+            },
+            {
               path: "/dispute-fees",
               errorElement: <ErrorBoundary />,
               handle: {

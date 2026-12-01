@@ -33,6 +33,7 @@ import { GOVERNANCE_MODULE } from "../../../modules/governance"
 import { HARVEST_MODULE } from "../../../modules/harvest"
 import { SEASON_MODULE } from "../../../modules/season"
 import { FOOD_DISTRIBUTION_MODULE } from "../../../modules/food-distribution"
+import { STORE_DELIVERIES_REFUSAL } from "../../../shared/store-deliveries"
 
 const mockCreateDeliveryRun = jest.fn()
 const mockHandleDeliveryRun = jest.fn()
@@ -1603,7 +1604,7 @@ describe("POST /store/food-producers/:id/orders — the order's customer comes f
 // Restaurant deliveries
 // ---------------------------------------------------------------------------
 
-describe("POST /store/deliveries — the caller's own cart", () => {
+describe("POST /store/deliveries — refused for every caller (SD-148)", () => {
   beforeEach(() => {
     mockCreateDeliveryRun.mockReset().mockResolvedValue({ result: { id: "del_1" } })
     mockHandleDeliveryRun.mockReset().mockResolvedValue({ transaction: { id: "tx_1" } })
@@ -1616,37 +1617,30 @@ describe("POST /store/deliveries — the caller's own cart", () => {
     ],
   }
 
+  // The owner first: before SD-148 it was the caller this route served, and
+  // its delivery became an order with no payment once a driver claimed it.
   it.each([
-    ["someone else's cart", "cus_stranger", "cart_mine"],
-    ["a cart with no customer", "cus_me", "cart_guest"],
-    ["a cart that does not exist", "cus_me", "cart_missing"],
-  ])("refuses %s", async (_label, actorId, cartId) => {
+    ["the cart's own customer", CUSTOMER("cus_me"), "cart_mine"],
+    ["someone else's customer", CUSTOMER("cus_stranger"), "cart_mine"],
+    ["a customer, on a cart with no customer", CUSTOMER("cus_me"), "cart_guest"],
+    ["a customer, on a cart that does not exist", CUSTOMER("cus_me"), "cart_missing"],
+    ["a seller", SELLER("sel_1"), "cart_mine"],
+    ["a driver", { id: "drv_1", type: "driver" as const }, "cart_mine"],
+  ])("refuses %s with 403 and the reason, and starts nothing", async (_label, actor, cartId) => {
     const res = await call(
       createRestaurantDelivery,
-      makeReq({
-        actor: CUSTOMER(actorId),
-        body: { cart_id: cartId, restaurant_id: "rest_1" },
-        rows: carts,
-      })
+      makeReq({ actor, body: { cart_id: cartId, restaurant_id: "rest_1" }, rows: carts })
     )
     expect(res.statusCode).toBe(403)
+    expect(res.body).toEqual(STORE_DELIVERIES_REFUSAL)
     expect(mockCreateDeliveryRun).not.toHaveBeenCalled()
     expect(mockHandleDeliveryRun).not.toHaveBeenCalled()
   })
 
-  it("starts a delivery for the owner's cart", async () => {
-    const res = await call(
-      createRestaurantDelivery,
-      makeReq({
-        actor: CUSTOMER("cus_me"),
-        body: { cart_id: "cart_mine", restaurant_id: "rest_1" },
-        rows: carts,
-      })
-    )
-    expect(res.statusCode).toBe(200)
-    expect(mockCreateDeliveryRun).toHaveBeenCalledWith({
-      input: { cart_id: "cart_mine", restaurant_id: "rest_1" },
-    })
+  it("refuses before it reads the body: an empty one gets the same 403, not a parse error", async () => {
+    const res = await call(createRestaurantDelivery, makeReq({ actor: CUSTOMER("cus_me"), body: {}, rows: carts }))
+    expect(res.statusCode).toBe(403)
+    expect(res.body).toEqual(STORE_DELIVERIES_REFUSAL)
   })
 })
 

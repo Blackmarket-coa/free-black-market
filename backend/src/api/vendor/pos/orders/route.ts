@@ -4,6 +4,8 @@ import { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { z } from "zod"
 import { getSellerId } from "../../quests/_helpers"
 import { createPosOrderWorkflow } from "../../../../workflows/pos/create-pos-order"
+import { forbidden } from "../../../../shared/community-read-access"
+import { linesForWorkflow, productsNamed, storeOwnsProducts, storeOwnsVariants } from "./_ownership"
 
 const ItemSchema = z
   .object({
@@ -22,7 +24,6 @@ const Schema = z.object({
   currency_code: z.string().length(3).optional(),
   region_id: z.string().optional(),
   sales_channel_id: z.string().optional(),
-  customer_id: z.string().optional(),
   email: z.string().email().optional(),
   payment_method: z.enum(["cash", "manual", "card", "other"]).default("cash"),
   note: z.string().max(2000).optional(),
@@ -47,6 +48,19 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     return res.status(401).json({ message: "Unauthorized", type: "unauthorized" })
   }
 
+  // A counter sale is not attached to a customer account. The panel's POS
+  // never sends one; with it, a vendor gave any customer, or an id naming
+  // nobody, its entitlements, XP for any total, and an FBM confirmation
+  // keyed to that customer (measured in review). `email` stays, for the
+  // receipt.
+  const body = req.body
+  if (body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "customer_id")) {
+    return res.status(400).json({
+      message: "A counter sale is not attached to a customer account: customer_id is not accepted. Send email for the receipt.",
+      type: "invalid_request",
+    })
+  }
+
   const parsed = Schema.safeParse(req.body ?? {})
   if (!parsed.success) {
     return res.status(400).json({
@@ -57,14 +71,23 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
   }
 
   try {
+    // Only the store's own variants, stock and products, before anything is
+    // written (see _ownership.ts): 403 for another store's and a missing one.
+    const variantIds = parsed.data.items.map((i) => i.variant_id).filter((id): id is string => !!id)
+    if (!(await storeOwnsVariants(req, sellerId, variantIds))) {
+      return forbidden(res)
+    }
+    if (!(await storeOwnsProducts(req, sellerId, productsNamed(parsed.data.items)))) {
+      return forbidden(res)
+    }
+
     const { result } = await createPosOrderWorkflow(req.scope).run({
       input: {
         seller_id: sellerId,
-        items: parsed.data.items,
+        items: linesForWorkflow(parsed.data.items),
         currency_code: parsed.data.currency_code,
         region_id: parsed.data.region_id,
         sales_channel_id: parsed.data.sales_channel_id,
-        customer_id: parsed.data.customer_id,
         email: parsed.data.email,
         payment_method: parsed.data.payment_method,
         note: parsed.data.note,

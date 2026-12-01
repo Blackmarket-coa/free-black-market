@@ -24,6 +24,7 @@
 // pure vocabulary helper has no business dragging in (and which would make
 // this module un-unit-testable without a container).
 import { playbookForVendorType, unionFeatureKeys } from "../modules/playbook/features"
+import { PLAYBOOK_IDS } from "../modules/playbook/recipes"
 import type {
   PlaybookFeatureDefaults,
   PlaybookId,
@@ -200,4 +201,61 @@ export function materializeExtensionsForAppend(
     return stored.filter((k): k is string => typeof k === "string")
   }
   return [...defaultFeatureKeysForSeller(meta)]
+}
+
+/**
+ * The dashboard feature keys a seller's vendor panel turns on, resolved as the
+ * panel's `PlaybookProvider` resolves them
+ * (vendor-panel/src/providers/playbook-provider/playbook-context.tsx, as of
+ * SD-151 (4), commit bcae2b23 on the main work branch):
+ *
+ * - a stored `enabled_extensions` array decides alone, and only the feature
+ *   keys in it count (`buildFeaturesFromExtensions`), so an array of only
+ *   plugin slugs turns every feature off, and an empty array is the vendor's
+ *   own "everything off";
+ * - otherwise the defaults of the playbook the panel resolves: the seller's
+ *   playbook assignment (`playbook_assignment.recipe_id`, which the panel reads
+ *   from `GET /vendor/playbook/assign`) when it names one of the eleven, else
+ *   the legacy `vendor_type` through LEGACY_VENDOR_TYPE_MAP, which
+ *   `defaultFeatureKeysForSeller` mirrors. (The panel also tries
+ *   `seller.playbook` between the two; `/vendor/sellers/me` never returns
+ *   that field.)
+ *
+ * So an approved single-role seller, whose `enabled_extensions` approval
+ * leaves null, gets its assigned playbook's tools, and a seller with several
+ * roles gets the union approval wrote.
+ *
+ * A panel older than bcae2b23 skipped the assignment and resolved by
+ * `vendor_type` alone: there, a single-role seller filed with no vendor_type
+ * ("general") saw Stall's tools whatever it was assigned.
+ * `effective-feature-keys.unit.spec.ts` reads the panel's source and says
+ * which of the two it is checking against.
+ *
+ * One known difference from the panel: a `vendor_type` the panel's map lacks
+ * (`logistics`) gets the panel's own "default" (products and inventory) there
+ * and Stall's tools here. Ordered as `UI_FEATURE_KEYS`.
+ *
+ * Used by the unified portal's context (`shared/portal-context.ts`).
+ */
+export function effectiveFeatureKeysForSeller(
+  meta:
+    | { enabled_extensions?: unknown; vendor_type?: string | null; playbook?: string | null }
+    | null
+    | undefined,
+  assignedPlaybook?: string | null
+): UiFeatureKey[] {
+  const assigned =
+    typeof assignedPlaybook === "string" && (PLAYBOOK_IDS as string[]).includes(assignedPlaybook)
+      ? (assignedPlaybook as PlaybookId)
+      : null
+  // The final filter keeps only feature keys, so a stored array's plugin
+  // slugs and junk entries drop out here.
+  const keys = new Set<unknown>(
+    Array.isArray(meta?.enabled_extensions)
+      ? meta?.enabled_extensions
+      : assigned
+        ? defaultFeatureKeysForPlaybook(assigned)
+        : defaultFeatureKeysForSeller(meta)
+  )
+  return UI_FEATURE_KEYS.filter((key) => keys.has(key))
 }

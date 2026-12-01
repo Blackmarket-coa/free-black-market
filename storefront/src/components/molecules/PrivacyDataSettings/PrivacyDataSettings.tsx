@@ -7,6 +7,7 @@ import {
   deleteCustomerAccount,
   exportCustomerData,
 } from "@/lib/data/customer"
+import { signOutPushToken, withSessionLock } from "@/lib/helpers/session-lock"
 
 /**
  * Account-settings controls for a person's data rights (CCPA/CPRA):
@@ -54,7 +55,16 @@ export const PrivacyDataSettings = () => {
     setError(null)
     setMessage(null)
     startDelete(async () => {
-      const result = await deleteCustomerAccount()
+      // Ends the session too, so it is made like a sign-out: under the
+      // cross-tab session lock and with this device's push token when the
+      // member portal's flag is on, and as `deleteCustomerAccount()` when
+      // it is off.
+      const result = await withSessionLock(() => {
+        const pushToken = signOutPushToken()
+        return pushToken === undefined
+          ? deleteCustomerAccount()
+          : deleteCustomerAccount(pushToken)
+      })
       if (!result.success) {
         setError(result.error)
         setConfirmingDelete(false)
