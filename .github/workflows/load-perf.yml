@@ -5,6 +5,9 @@ on:
     - cron: '0 4 * * *'  # nightly 04:00 UTC
   push:
     branches: ['release/**']
+  pull_request:
+    paths:
+      - '.github/workflows/load-perf.yml'
   workflow_dispatch:
     inputs:
       duration:
@@ -29,27 +32,73 @@ jobs:
         env:
           NODE_ENV: development
           MEDUSA_ADMIN_PASSWORD: perfadmin1234
-          NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY: pk_perf_publishable_placeholder
         run: |
-          docker compose up -d --build backend storefront
-          # Fail here, with the service's logs, when the stack never becomes
-          # healthy. The loop used to fall through after five minutes either
-          # way, so a stack that never came up was reported as a k6 threshold
-          # failure (or, with the old check, as nothing at all).
-          for svc in backend storefront; do
-            status=starting
-            for i in $(seq 1 60); do
-              status=$(docker inspect --format '{{.State.Health.Status}}' "free-black-market-$svc-1" 2>/dev/null || echo "starting")
-              if [ "$status" = "healthy" ]; then break; fi
-              echo "waiting for $svc ($i/60) — current status: $status"
-              sleep 5
-            done
-            if [ "$status" != "healthy" ]; then
-              echo "::error::$svc never became healthy (last status: $status)"
-              docker compose logs --tail 200 "$svc"
-              exit 1
-            fi
-          done
+          set -euo pipefail
+          docker compose up -d --build --wait --wait-timeout 300 backend
+
+          # Next.js inlines NEXT_PUBLIC_* during the build. Use the key issued
+          # by this job's seeded backend for both build args and runtime env.
+          key=$(curl -fsS --max-time 10 http://127.0.0.1:9000/key-exchange |
+            jq -er '.publishableApiKey | strings | select(test("^pk_[A-Za-z0-9_-]+$"))')
+          echo "::add-mask::$key"
+          export NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY="$key"
+          docker compose up -d --no-deps --build --wait --wait-timeout 300 storefront
+
+      - name: Verify storefront fixture
+        run: |
+          docker compose exec -T storefront node - <<'JS'
+          const assert = require("node:assert/strict");
+
+          async function main() {
+            const backend = process.env.MEDUSA_BACKEND_URL;
+            assert.equal(new URL(backend).origin, "http://backend:9000", "Unexpected CI backend");
+            const key = process.env.NEXT_PUBLIC_MEDUSA_PUBLISHABLE_KEY || "";
+            assert.ok(/^pk_[A-Za-z0-9_-]+$/.test(key), "A CI publishable key is required");
+            const response = await fetch(new URL("/store/regions?fields=id,name,currency_code,countries.*", backend), {
+              headers: { "x-publishable-api-key": key }, redirect: "manual", signal: AbortSignal.timeout(10000)
+            });
+            assert.equal(response.status, 200, "CI region lookup must return HTTP 200");
+            const body = await response.json();
+            assert.ok(Array.isArray(body.regions) && body.regions.length > 0, "CI needs a seeded region");
+            const countries = new Set(body.regions.flatMap(region =>
+              Array.isArray(region?.countries) ? region.countries : []
+            ).map(country => String(country?.iso_2 || "").toLowerCase()).filter(code => /^[a-z]{2}$/.test(code)));
+            assert.ok(countries.size > 0, "CI region needs a usable country");
+            console.log("CI regions HTTP 200 | region count", body.regions.length, "| country count", countries.size);
+
+            const origin = "http://localhost:3000";
+            for (const path of ["/api/health", "/", "/shop", "/collections"]) {
+              let url = new URL(path, origin);
+              const chain = [];
+              let reachedPage = false;
+              for (let hop = 0; hop < 6; hop++) {
+                const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10000) });
+                const location = res.headers.get("location");
+                chain.push(url.pathname + " " + res.status);
+                await res.body?.cancel();
+                if ([301, 302, 303, 307, 308].includes(res.status) && location) {
+                  const next = new URL(location, url);
+                  assert.equal(next.origin, origin, "CI route redirected outside the storefront");
+                  url = next;
+                  continue;
+                }
+                assert.equal(res.status, 200, "CI route must reach HTTP 200: " + path);
+                if (path === "/api/health") {
+                  assert.equal(url.pathname, path, "Health route changed");
+                } else {
+                  const parts = url.pathname.replace(/\/$/, "").split("/");
+                  assert.ok(countries.has(parts[1]), "CI route needs a seeded country prefix");
+                  assert.equal("/" + parts.slice(2).join("/"), path, "CI route reached the wrong page");
+                }
+                reachedPage = true;
+                break;
+              }
+              assert.ok(reachedPage, "Too many CI redirects: " + path);
+              console.log(chain.join(" -> "));
+            }
+          }
+          main().catch(error => { console.error(error.message); process.exitCode = 1; });
+          JS
 
       # k6 runs from the official image with the runner's network. The previous
       # grafana/k6-action@v0.3.1 is a Docker container action: inside it,
