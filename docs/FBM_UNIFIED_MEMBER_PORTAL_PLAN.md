@@ -676,3 +676,36 @@ Links refer to the inspected commit, not a moving branch. Path existence and rev
 - **BC07** — [blackout/apps/blackout-client/src/app/features/coalition/coalitionClient.ts](https://github.com/Blackmarket-coa/blackout/blob/66523abd9f066a96508832f4731ec387e06846d6/apps/blackout-client/src/app/features/coalition/coalitionClient.ts)
 - **BC08** — [blackout/packages/api/src/routes/coalition.ts](https://github.com/Blackmarket-coa/blackout/blob/66523abd9f066a96508832f4731ec387e06846d6/packages/api/src/routes/coalition.ts)
 - **BC09** — [blackout/packages/core/src/coalition/place.ts](https://github.com/Blackmarket-coa/blackout/blob/66523abd9f066a96508832f4731ec387e06846d6/packages/core/src/coalition/place.ts)
+
+## Care packages and local business signup
+
+**Product direction, December 16, 2026.** Make care packages a first-class signup choice and a primary way local businesses join FBM. An individual can run a drive for one household. An organization can run recurring drives across several sites and delegate work. Use the same account and portal for both.
+
+### Signup and the first useful action
+
+Show **Organize or help with care packages** in the signup survey and accessible list view. Allow several choices, editable later. “Organize a drive” opens a draft kit for an individual or an organization they can represent. “Supply items as a local business” opens nearby outstanding requests. “Host a pickup or drop-off” collects site hours, capacity and access instructions. “Help pack or deliver” shows open shifts. Existing members can enter through the same links.
+
+Give each drive and each unfilled line a shareable link and printable QR code. A business can preview the item, outstanding quantity, approximate area, deadline and whether the organizer accepts donations, paid offers or both. Preserve the request through registration and sign-in. The first business action is to offer a specific quantity and pickup window. Request seller onboarding when a paid sale requires it. After the first confirmed handoff, let the business reuse its item and hours, opt into nearby recurring requests, or open its FBM stall. Count invited businesses that complete a first handoff and fulfill a second drive.
+
+### From wishlist to confirmed handoff
+
+1. **Build the kit.** Set the number of packages, contents and units per package, approved substitutes, optional extras, deadline and visibility. Support catalog items and free-text needs. Save the kit as a reusable template. Show requested, still open, committed, received, packed and handed-off quantities separately.
+2. **Publish demand and match supply.** In reverse fulfillment, the organizer posts the need first. Nearby merchants can offer part of a line or a complete kit from available stock. Show location, quantity, freshness of availability, price or in-kind terms, and earliest pickup. Several merchants can fill one line. The organizer can accept, decline or approve a substitute. Acceptance must reserve only the remaining need and available stock, including when two people act at once. Expired or withdrawn commitments reopen the shortage. Route purchases through FBM checkout and donations through in-kind intake.
+3. **Schedule sites and people.** Select pickup, packing and drop-off sites separately. Offer time windows with capacity, accessibility, storage and contact instructions. Assign a shift lead, packers, drivers and receiving contacts. Let volunteers claim open shifts and get changes or reminders. A closed site or missed pickup reopens the shift and alerts affected participants. Show public site details only with permission. Limit private addresses to the assigned people who need them.
+4. **Pack and close.** Record what arrived, calculate how many complete kits the required items support, and let packers record actual kits assembled. A driver claims a pickup and the receiving person or site confirms the count by code or manual receipt. Partial delivery leaves the balance open. Retrying a receipt must never double-count goods. Give the organizer a record of remaining needs, deliveries and discrepancies.
+
+### Reuse across BMC
+
+| Existing component or planned integration | Use in a care-package drive |
+| --- | --- |
+| FBM shopper wishlist and catalog | Reuse product lookup and saved items. The current shopper wishlist item stores a product ID. Keep private favorites private and give shared drive lines their own quantities, permissions and commitments. |
+| FBM aid-network module | Reuse physical hubs, lot-level stock, in-kind intake receipts, approved transfers and local-first allocation. Respect expiry, cold storage and the existing AID_NETWORK_V1 rollout gate. A suggested allocation still requires approval. |
+| FBM commerce and scheduling | Use seller offers, checkout and order references for purchases, and evaluate existing booking and box scheduling for site windows and recurring kits. Preserve the existing fee policy on sales. |
+| Blackout Coalition | Use projects, needs, tasks, rooms and the consent-aware map for community coordination. Link each task back to its drive. Keep recipient details out of public maps and invitation links. |
+| Blackstar | Use eligible operator claims, shipment legs and physical handoffs for transport. A merchant preparing goods and a receiving site confirming arrival are separate events. |
+
+Use this operation for pantry boxes, school supply drives, postpartum support, shelter move-in kits and storm recovery. A pantry can repeat a template weekly. A school can accept donated supplies from several stores and assign packing shifts. A shelter can share a public supply request while keeping household destinations private.
+
+### Pilot acceptance
+
+Run a ten-kit drive requiring one soap and one toothbrush per kit. Two newly invited merchants split the soap line six and four. One donates and one supplies a paid order. Eight toothbrushes arrive. The dashboard shows eight kits ready to pack and two toothbrushes outstanding. A volunteer claims a pickup, the receiving site confirms seven of eight packed kits, and the eighth stays in transit or is explicitly reconciled. Verify invitation continuity through signup, concurrent last-unit claims, a rescheduled site window, repeat confirmations and private address visibility. Track complete kits delivered on time, unfilled lines by reason, first merchant handoffs and repeat merchant participation. Release the signup journey after the end-to-end pilot passes.
