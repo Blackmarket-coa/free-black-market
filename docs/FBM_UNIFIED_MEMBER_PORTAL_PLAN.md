@@ -694,6 +694,23 @@ Give each drive and each unfilled line a shareable link and printable QR code. A
 3. **Schedule sites and people.** Select pickup, packing and drop-off sites separately. Offer time windows with capacity, accessibility, storage and contact instructions. Assign a shift lead, packers, drivers and receiving contacts. Let volunteers claim open shifts and get changes or reminders. A closed site or missed pickup reopens the shift and alerts affected participants. Show public site details only with permission. Limit private addresses to the assigned people who need them.
 4. **Pack and close.** Record what arrived, calculate how many complete kits the required items support, and let packers record actual kits assembled. A driver claims a pickup and the receiving person or site confirms the count by code or manual receipt. Partial delivery leaves the balance open. Retrying a receipt must never double-count goods. Give the organizer a record of remaining needs, deliveries and discrepancies.
 
+### Funding a wishlist and releasing payment
+
+The organizer builds the wishlist first. Each required line specifies an item and units per package. Local businesses respond to those lines with quantities, prices and pickup or delivery windows. The organizer accepts local offers to establish the current price of a complete package. A donor can then choose either of two purchase paths on the same wishlist.
+
+| Donor choice | What FBM reserves and shows |
+| --- | --- |
+| Fund care packages | Choose a number of complete packages or contribute an amount toward them. At a confirmed all-in price of $20 per kit, $50 covers two kits and puts $10 toward the next if the donor agrees to partial funding. Show the breakdown before payment. Count only kits for which every required line has sufficient funding and reserved supply. |
+| Buy specific items | Choose a line and quantity, such as four toothbrushes at the local shop’s accepted price. Apply that purchase only to the selected line. Reduce its remaining need immediately when the reservation succeeds. |
+
+Use one allocation record across both paths and in-kind commitments. If toothbrushes are already covered, show the cost of the missing items to finish a kit. Reserve against the latest outstanding quantities at checkout. If an offer expires or the total changes, show the revised amount and obtain agreement before charging. Show donor-funded, merchant-reserved, received and packed counts independently.
+
+**Payment release requirement.** Hold paid funds through the payment provider until the corresponding order is fulfilled. For a merchant supplying items to a packing hub, fulfillment means the designated receiver confirms the agreed items and quantities at the agreed handoff. For a merchant contracted to deliver a complete package, it means confirmed receipt of the complete package at its destination. A merchant marking an order ready or a driver claiming a pickup does not release funds. Show the release milestone to the donor, organizer and merchant before purchase.
+
+Link each contribution to its merchant orders and receipt records. Where several shops supply a kit, show each shop’s order and release its allocated proceeds only after that order is fulfilled. A partially received order stays on hold pending completion or an agreed adjustment and refund. Record release and refund once even if confirmation is retried. For expired drives, unavailable items or unresolved shortages, return unapplied or unfulfilled amounts under the terms shown at checkout. Obtain donor consent before substituting items or redirecting funds.
+
+**Pilot gate.** Verify a provider-supported hold and release flow for the expected drive duration, including cancellation, refunds and disputes, before accepting paid contributions. Keep funds out of organizer and Blackstar accounts. Test a $50 package contribution at $20 per kit, a line-item purchase racing for the last toothbrushes, and two local suppliers where only one has a confirmed receipt. Verify that only the fulfilled order is payable and that the donor can trace every dollar to an order, an outstanding balance or a refund.
+
 ### Reuse across BMC
 
 | Existing component or planned integration | Use in a care-package drive |
