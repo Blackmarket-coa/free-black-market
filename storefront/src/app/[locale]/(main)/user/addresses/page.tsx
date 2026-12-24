@@ -13,7 +13,6 @@ export const metadata: Metadata = {
 
 export default async function Page() {
   const { customer, isAuthenticated } = await retrieveCustomerContext()
-  const regions = await listRegions()
 
   if (!customer) {
     if (!isAuthenticated) {
@@ -21,6 +20,8 @@ export default async function Page() {
     }
     return <AccountLoadingState title="Addresses" />
   }
+
+  const regions = await listRegions()
 
   return (
     <main className="container">
