@@ -26,7 +26,30 @@ export default async function Wishlist() {
     return <AccountLoadingState title="Wishlist" />
   }
 
-  const response = await getUserWishlists()
+  const response = await getUserWishlists().catch((error: unknown) => {
+    const failure = error as {
+      status?: number
+      statusCode?: number
+      response?: { status?: number }
+      cause?: { status?: number }
+    } | null | undefined
+    const status =
+      failure?.status ??
+      failure?.statusCode ??
+      failure?.response?.status ??
+      failure?.cause?.status
+    if (
+      status !== undefined &&
+      status !== 429 &&
+      !(typeof status === "number" && status >= 500 && status <= 599)
+    ) {
+      throw error
+    }
+    return null
+  })
+  if (response === null) {
+    return <AccountLoadingState title="Wishlist" description="We couldn't load your wishlist. Please try again in a moment." />
+  }
   const wishlist: WishlistType[] = response.wishlists
   const count = wishlist?.[0]?.products?.length || 0
 
