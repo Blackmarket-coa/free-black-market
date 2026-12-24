@@ -18,7 +18,30 @@ export default async function Page() {
     return <AccountLoadingState title="Reviews" />
   }
 
-  const orders = await listOrders()
+  const orders = await listOrders().catch((error: unknown) => {
+    const failure = error as {
+      status?: number
+      statusCode?: number
+      response?: { status?: number }
+      cause?: { status?: number }
+    } | null | undefined
+    const status =
+      failure?.status ??
+      failure?.statusCode ??
+      failure?.response?.status ??
+      failure?.cause?.status
+    if (
+      status !== undefined &&
+      status !== 429 &&
+      !(typeof status === "number" && status >= 500 && status <= 599)
+    ) {
+      throw error
+    }
+    return null
+  })
+  if (orders === null) {
+    return <AccountLoadingState title="Reviews" description="We couldn't load your reviews. Please try again in a moment." />
+  }
 
   if (!orders) return null
 

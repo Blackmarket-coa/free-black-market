@@ -26,7 +26,30 @@ export default async function UserPage({
     return <AccountLoadingState title="Orders" />
   }
 
-  const orders = await listOrders()
+  const orders = await listOrders().catch((error: unknown) => {
+    const failure = error as {
+      status?: number
+      statusCode?: number
+      response?: { status?: number }
+      cause?: { status?: number }
+    } | null | undefined
+    const status =
+      failure?.status ??
+      failure?.statusCode ??
+      failure?.response?.status ??
+      failure?.cause?.status
+    if (
+      status !== undefined &&
+      status !== 429 &&
+      !(typeof status === "number" && status >= 500 && status <= 599)
+    ) {
+      throw error
+    }
+    return null
+  })
+  if (orders === null) {
+    return <AccountLoadingState title="Orders" description="We couldn't load your orders. Please try again in a moment." />
+  }
 
   const { page } = await searchParams
 
