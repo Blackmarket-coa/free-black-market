@@ -48,13 +48,21 @@ export async function GET(req: MedusaRequest, res: MedusaResponse) {
       filters.q = q
     }
 
+    const requestedOrder = typeof order === "string" ? order : ""
+    const descendingOrder = requestedOrder.startsWith("-")
+    const orderKey = descendingOrder ? requestedOrder.slice(1) : requestedOrder
+    const orderDirection = descendingOrder ? "DESC" : "ASC"
+    const sortOrder: Record<string, "ASC" | "DESC"> = ["value", "created_at", "updated_at"].includes(orderKey)
+      ? { [orderKey]: orderDirection }
+      : { value: "ASC" }
+
     // List product types with pagination
     const [productTypes, count] = await productModuleService.listAndCountProductTypes(
       filters,
       {
         skip: parseInt(offset as string, 10) || 0,
         take: parseInt(limit as string, 10) || 20,
-        order: order ? { [order as string]: "ASC" } : { value: "ASC" },
+        order: sortOrder,
       }
     )
 
